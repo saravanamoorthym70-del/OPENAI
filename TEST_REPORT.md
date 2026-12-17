@@ -5,8 +5,8 @@
 ## PASS
 
 - Frontend production build completes; existing large-chunk and ineffective dynamic-import warnings remain.
-- Frontend test suite: **138 passed** (includes speech result, microphone selection and error handling tests).
-- Backend server, speech, and security suites: **1,393 passed, 115 skipped**. This includes bridge authentication, provider status, Linux input policy, reminder CRUD/persistence, reply streaming, HTTP Host/origin protections, keyless WebSocket origin rejection, and API auth middleware. External services and hardware are mocked or not exercised where noted.
+- Frontend test suite: **146 passed** in the latest complete frontend run (29 test files). Focused control, speech-result, and microphone tests: **15 passed**. Build/type-check passed, with existing chunk-size and dynamic-import warnings.
+- Prior backend server, speech, and security run: **1,393 passed, 115 skipped**. A broader full-repository run below is more recent but did not complete.
 - Python compilation, shell syntax, and `git diff --check` passed for reviewed files.
 - Local `/health` and `/ultron` returned HTTP 200 during the session; a live OmniRoute reply returned HTTP 200.
 - GNOME guidance overlay is stopped/disabled; private `ydotoold` service/socket were active at last host check.
@@ -41,6 +41,21 @@
 - Frontend build reports existing large bundle and dynamic import warnings.
 
 Do not interpret mocked route or provider tests as live provider/account/hardware tests; live service checks above are separately identified.
+
+## Stop and interruption work (2026-12-17)
+
+- Added a server interruption endpoint scoped to the conversation. It invalidates the active reply generation, optionally clears only that conversation's pending approval, and stops model/tool loops at safe checkpoints. Starting a fresh turn supersedes older work for that conversation.
+- Added UI routing for explicit stop/cancel phrases, typed stop, Escape/emergency stop, and a typed “change direction” prefix. The UI clears active audio and screen sharing on emergency stop. The backend returns a plain stop result rather than leaving a stale ellipsis.
+- Backend regression tests: **23 passed** across reply events and the HTTP interrupt route. Frontend control/speech/microphone focus tests: **15 passed**. Full frontend suite: **146 passed**; production build and TypeScript check passed.
+- Live browser check: with the restored local page open, typed `stop` and sent it; the transcript showed `Stopped. You have control.` Local API health and frontend page returned HTTP 200 afterward.
+- A broader full-repository Python suite was attempted; final status and counts are recorded below. The run was interrupted while stalled at 41%, so it is incomplete and not a full-suite pass.
+- Not verified: live microphone barge-in, physical emergency shortcut, actual desktop-wide mouse takeover, interruption during a blocking tool invocation, or screen video/audio-token streaming. Pointer movement detection only observes movement over the Ultron browser page. Screen vision remains opt-in sampled still frames; the native overlay remains disabled because Wayland cursor pass-through is unproven.
+
+### Broader Python suite result
+
+- `.venv/bin/python -m pytest -q --tb=short` ran for 183 seconds and was interrupted after it stopped progressing at 41%, inside an SSL wait. At interruption it reported **4,147 passed, 23 failed, 60 skipped**; this is not a completed full-suite pass.
+- Failures included the loop guard, WhatsApp channel contract, memory CLI/context, optional live connectors, Rust/Gemma live engine tests, and subprocess runner tests. These are not evidence of failure in the new interruption route; focused interruption tests passed separately. The run was interrupted while stalled, so the remaining tests were not executed.
+- Rerun only the relevant full suite in an environment with optional live services and network cases configured or skipped, and investigate the listed regressions before claiming repository-wide green status.
 # WhatsApp action lifecycle regression run (2026-12-17)
 
 - `tests/server/test_ultron_whatsapp_actions.py`, `tests/server/test_ultron_reply_events.py`, `tests/channels/test_whatsapp_baileys.py`: **44 passed**.
@@ -48,5 +63,5 @@ Do not interpret mocked route or provider tests as live provider/account/hardwar
 - WhatsApp bridge tests use a controlled acknowledgment event. No real WhatsApp account was connected and no message was sent during validation.
 - Live runtime check after restarting the API: `GET /v1/channels` returned `{"channels":[],"message":"Channel bridge not configured"}`; `GET /v1/channels/status` returned `not_configured`; the API replied to the exact WhatsApp request that WhatsApp is not connected. `~/.openjarvis/config.toml` and installed Baileys dependencies are absent. This is a setup blocker, not a successful live integration test.
 - The Ultron UI was reloaded and a fresh typed `hello` received a reply. The earlier interrupted `hi` had remained as a stale ellipsis until reload.
-- Existing full-suite counts below are unchanged; the full suite was not rerun for this change.
+- These WhatsApp counts are from the focused regression run. A broader full-repository attempt and its incomplete result are recorded above; no live WhatsApp account was available.
 

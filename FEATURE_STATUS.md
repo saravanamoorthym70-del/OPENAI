@@ -6,7 +6,7 @@ Legend: **Fully working** = validated for the stated scope; **Partially working*
 
 | Area | Status | Evidence / limits |
 |---|---|---|
-| React voice HUD and local API | Partially working | Build succeeds; `/ultron` and `/health` returned 200. Browser UI response behavior not inspected through an attached browser tool. |
+| React voice HUD and local API | Partially working | Build succeeds; restored local `/ultron` and `/health` returned 200. A typed stop command was exercised in the live browser page and showed “Stopped. You have control.” Microphone capture and audible interruption remain untested. |
 | OmniRoute cloud chat | Requires external service | A live `ultron-free` reply succeeded in this session; depends on OmniRoute, internet, quota, and configured provider key. HUD reports gateway health separately from provider/model success. |
 | Groq as OmniRoute chat provider | Requires external service | Routing comes from OmniRoute configuration; current live response succeeded, but provider/model diagnostics are not yet exposed in Ultron. |
 | Ollama/local LLM | Fully working for text chat | Installed `openultron-ollama.service` binds loopback only. A live Ultron reply succeeds using `qwen3.5:2b`; local requests disable extended reasoning because it previously consumed the response budget. CPU inference is used; GPU acceleration is not enabled. |
@@ -18,7 +18,7 @@ Legend: **Fully working** = validated for the stated scope; **Partially working*
 | VAD and endpointing | Partially working | Browser HUD fallback has RMS thresholds, silence endpoint, and maximum utterance. Browser SpeechRecognition uses its own segmentation; calibration/noise behavior untested. |
 | Duplicate transcript prevention | Partially working | Cumulative result indices are consumed once; an exact replay is gated for 0.9 seconds across recognizer restarts. Unit tests pass. Live mic testing remains. |
 | Conversation turn management / follow-up | Partially working | Wake word, follow-up window, interruption, and resume logic present; real conversation test not run. |
-| Barge-in and interruption | Partially working | Browser path has stop/interrupt logic; behavior with echo/noisy mic not hardware tested. |
+| Barge-in and interruption | Partially working | Stop now reaches the backend and invalidates the active conversation generation; a new turn supersedes the old one, and stopping can cancel that conversation's pending approval. UI stop was verified live in the browser. Hardware voice barge-in, global GNOME hotkey, and interruption during a live tool execution remain untested. |
 | TTS options | Partially working | Browser speech, Ultron server voice, Kokoro and framework backends exist. Actual device playback and all failure recovery paths not tested. |
 | Streaming AI replies | Partially working | Brain uses streaming events and sentences can be spoken incrementally; time-to-first-audio and cancellation were not measured. |
 | Microphone selection/diagnostics | Partially working | HUD now lists browser audio inputs after permission, supports selecting a device, reports connection/permission errors, and falls back to default if a saved device disappears. Build and helper tests pass; the browser device selector itself is not manually UI-verified. A one-second ALSA capture to `/dev/null` succeeded. |

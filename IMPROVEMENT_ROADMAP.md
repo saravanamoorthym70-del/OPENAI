@@ -17,7 +17,8 @@ This roadmap translates the supplied 13-phase prompt to the existing OpenUltron 
 - [x] Add tests for interim/final/cumulative results and short-window recognizer replay protection.
 - [x] Reduce only the legacy default speech pause from 1.6 s to 0.9 s.
 - [x] Keep the GNOME overlay service disabled after correcting its GTK3/Cairo startup faults.
-- [ ] Test/listen to API errors, duplicate model submits, and stream cancellation under simulated recognizer events.
+- [x] Propagate stop/cancel from the HUD to the backend, invalidate an active turn, stop between tool rounds, and let a new user turn supersede the previous turn. Verify typed stop once in the live page; voice/hotkey/tool-in-progress cases remain pending.
+- [ ] Test/listen to API errors, duplicate model submits, and stream cancellation under simulated recognizer events; cancellation is covered by focused tests, but the complete recognizer/error matrix remains pending.
 - [x] Bundle Sentinel's Three.js dependencies and GLB locally, precache them for PWA offline use, and verify local HTTP delivery. Embedded visual/offline launch remains unverified.
 - [ ] Verify private `ydotool` socket use through a harmless end-to-end action.
 
@@ -55,7 +56,7 @@ This roadmap translates the supplied 13-phase prompt to the existing OpenUltron 
 - [x] Verify keyboard typing into a temporary Wayland dialog and verify the emergency-stop signal increments the live Ultron interrupt generation.
 - [x] Add a repo-local Linux startup script, health check, and desktop icon installer.
 - [ ] Add daemon/device permission health checks and reconnect behavior.
-- [ ] Test launch, mouse click, scroll, cancel, and the registered physical emergency shortcut on Wayland using harmless targets; click test remains inconclusive.
+- [ ] Test launch, mouse click, scroll, and the registered physical emergency shortcut on Wayland using harmless targets; click test remains inconclusive. Typed stop cancels the server generation and is verified in the browser; physical hotkey still needs validation.
 - [ ] Audit all task categories, confirmation previews, pending action expiration, and execution logs.
 - [ ] Implement or explicitly document unsupported window management and clipboard tasks.
 - [ ] Run multi-step input only after user-selected screen analysis and with action safeguards.
