@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "Ultron Tab Control",
+  "version": "1.0.0",
+  "description": "Lets your local Ultron assistant close tabs you ask it to close.",
+  "permissions": ["tabs"],
+  "host_permissions": ["http://127.0.0.1:8000/*"],
+  "background": { "scripts": ["background.js"] },
+  "browser_specific_settings": { "gecko": { "id": "ultron-tab-control@localhost" } }
+}

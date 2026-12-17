@@ -1,0 +1,38 @@
+import { describe, expect, it } from 'vitest';
+import { RecentUtteranceGate, SpeechResultAccumulator } from './speech-results';
+
+const result = (transcript: string) => ({ 0: { transcript } });
+
+describe('SpeechResultAccumulator', () => {
+  it('does not append cumulative final results more than once', () => {
+    const accumulator = new SpeechResultAccumulator();
+    expect(accumulator.update(0, [result('open settings')])).toBe('open settings');
+    expect(accumulator.consume()).toBe('open settings');
+    expect(accumulator.consume()).toBe('');
+    expect(accumulator.update(0, [result('open settings'), result('display')])).toBe('display');
+    expect(accumulator.consume()).toBe('display');
+  });
+
+  it('replaces an interim segment when the engine finalizes it', () => {
+    const accumulator = new SpeechResultAccumulator();
+    expect(accumulator.update(0, [result('open setting')])).toBe('open setting');
+    expect(accumulator.update(0, [result('open settings')])).toBe('open settings');
+    expect(accumulator.consume()).toBe('open settings');
+  });
+
+  it('keeps multiple slots in order and consumes them as one turn', () => {
+    const accumulator = new SpeechResultAccumulator();
+    accumulator.update(0, [result('open'), result('the'), result('browser')]);
+    expect(accumulator.pendingText()).toBe('open the browser');
+    expect(accumulator.consume()).toBe('open the browser');
+    expect(accumulator.pendingText()).toBe('');
+  });
+
+  it('blocks an exact recognizer replay briefly, then allows an intentional repeat', () => {
+    const gate = new RecentUtteranceGate(900);
+    expect(gate.accept('Open the browser', 1000)).toBe(true);
+    expect(gate.accept(' open   the browser! ', 1500)).toBe(false);
+    expect(gate.accept('Open the browser', 2000)).toBe(true);
+    expect(gate.accept('close the browser', 2050)).toBe(true);
+  });
+});

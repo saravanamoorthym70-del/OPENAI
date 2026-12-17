@@ -1,0 +1,4 @@
+Three.js v0.170.0 modules: MIT License. See LICENSE.
+Lee Perry-Smith head scan: CC BY 3.0, by Lee Perry-Smith / Triplegangers / IR-LTD.
+Source asset: examples/models/gltf/LeePerrySmith/LeePerrySmith.glb from three.js r170.
+The Sentinel visual intentionally renders the scan as a featureless procedural hologram.
