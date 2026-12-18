@@ -1,0 +1,5 @@
+{
+  "name": "Ultron",
+  "description": "Ultron (OpenJarvis) — on-device AI assistant web studio with chat, deep research, managed agents, telemetry dashboard, data sources, and Sentinel voice HUD.",
+  "requestFramePermissions": []
+}

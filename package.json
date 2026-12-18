@@ -1,0 +1,23 @@
+{
+  "name": "ultron-app",
+  "private": true,
+  "version": "1.0.1",
+  "type": "module",
+  "workspaces": [
+    "frontend"
+  ],
+  "scripts": {
+    "dev": "tsx server.ts",
+    "build": "./frontend/node_modules/.bin/tsc --noEmit -p frontend/tsconfig.json && ./frontend/node_modules/.bin/vite build frontend",
+    "start": "node server.ts",
+    "lint": "./frontend/node_modules/.bin/tsc --noEmit -p frontend/tsconfig.json"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "tsx": "^4.19.3"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.1",
+    "@types/node": "^22.14.0"
+  }
+}

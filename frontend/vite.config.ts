@@ -7,11 +7,6 @@ import { VitePWA } from 'vite-plugin-pwa';
 // VITE_SUPABASE_ANON_KEY is intentionally NOT required here: a missing key
 // disables the savings leaderboard at runtime (see src/lib/supabase.ts) rather
 // than failing the build, so the package/app stays publishable without it.
-// ultron gui sets the proxy target without exposing an absolute API URL to the
-// browser, so requests stay on Vite's origin even on a custom frontend port.
-const apiTarget = process.env.OPENJARVIS_VITE_PROXY_TARGET
-  || process.env.VITE_API_URL
-  || 'http://localhost:8000';
 
 export default defineConfig({
   resolve: {
@@ -43,7 +38,7 @@ export default defineConfig({
     }),
   ],
   build: {
-    outDir: '../src/ultron/server/static',
+    outDir: 'dist',
     emptyOutDir: true,
     // Preserve the Vite 6 browser baseline for existing desktop webviews.
     target: ['es2020', 'edge88', 'firefox78', 'chrome87', 'safari14'],
@@ -64,26 +59,8 @@ export default defineConfig({
     },
   },
   server: {
-    port: 5173,
-    proxy: {
-      // ws: true is required for the /v1/agents/events WebSocket. Without it
-      // Vite proxies the HTTP request but not the upgrade, so the socket never
-      // opens — no error, no close event, just silence — and every live agent
-      // view sits empty in dev while working in a production build.
-      '/v1': {
-        target: apiTarget,
-        changeOrigin: true,
-        ws: true,
-      },
-      '/health': apiTarget,
-      '/api': apiTarget,
-      // Voice mode talks to the local OmniRoute gateway directly: ~0.3s to
-      // first token vs ~4.6s through the agent server's tool-laden prompt.
-      '/omni': {
-        target: process.env.OMNIROUTE_URL || 'http://127.0.0.1:20128',
-        changeOrigin: true,
-        rewrite: (p) => p.replace(/^\/omni/, ''),
-      },
-    },
+    host: '0.0.0.0',
+    port: 3000,
+    allowedHosts: true,
   },
 });
