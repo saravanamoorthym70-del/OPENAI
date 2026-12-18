@@ -1,0 +1,1037 @@
+import crypto from "node:crypto";
+
+export type RiskLevel = "low" | "medium" | "high";
+
+export type ToolCategory =
+  | "screen"
+  | "accessibility"
+  | "input"
+  | "system"
+  | "document"
+  | "clipboard"
+  | "media"
+  | "restricted";
+
+export interface ToolDefinition {
+  name: string;
+  label: string;
+  description: string;
+  riskLevel: RiskLevel;
+  category: ToolCategory;
+  requiresLocalAgent: boolean;
+  reversible: boolean;
+  timeoutMs: number;
+}
+
+export const ALLOWLISTED_TOOLS: Record<string, ToolDefinition> = {
+  // --- Phase 2 Core Computer-Use Tool Registry ---
+  get_desktop_status: {
+    name: "get_desktop_status",
+    label: "Get Desktop Status",
+    description: "Read local Linux desktop session state, active window, display info, and available tools.",
+    riskLevel: "low",
+    category: "system",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 4000,
+  },
+  capture_screen: {
+    name: "capture_screen",
+    label: "Capture Screen",
+    description: "Capture an ephemeral resized frame of the active screen or selected window.",
+    riskLevel: "low",
+    category: "screen",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 8000,
+  },
+  inspect_accessibility_tree: {
+    name: "inspect_accessibility_tree",
+    label: "Inspect Accessibility Tree",
+    description: "Inspect visible applications, dialogs, buttons, menus, and text fields via Linux AT-SPI.",
+    riskLevel: "low",
+    category: "accessibility",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 6000,
+  },
+  find_visible_element: {
+    name: "find_visible_element",
+    label: "Find Visible Element",
+    description: "Locate a UI target by accessibility tree, app semantics, OCR/vision, then coordinate fallback.",
+    riskLevel: "low",
+    category: "accessibility",
+    requiresLocalAgent: false,
+    reversible: true,
+    timeoutMs: 5000,
+  },
+  open_application: {
+    name: "open_application",
+    label: "Open Application",
+    description: "Launch an allowlisted desktop application safely without shell execution.",
+    riskLevel: "medium",
+    category: "system",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 8000,
+  },
+  open_document: {
+    name: "open_document",
+    label: "Open Document",
+    description: "Open a user document confined inside the home directory using xdg-open.",
+    riskLevel: "medium",
+    category: "document",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 6000,
+  },
+  move_mouse: {
+    name: "move_mouse",
+    label: "Move Mouse Pointer",
+    description: "Move the desktop mouse pointer to validated coordinates or screen center.",
+    riskLevel: "medium",
+    category: "input",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 5000,
+  },
+  click_element: {
+    name: "click_element",
+    label: "Click Element",
+    description: "Click a verified UI element by semantic target, current pointer, or validated coordinates.",
+    riskLevel: "medium",
+    category: "input",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 5000,
+  },
+  double_click_element: {
+    name: "double_click_element",
+    label: "Double-Click Element",
+    description: "Double-click a verified UI element by semantic target or validated coordinates.",
+    riskLevel: "medium",
+    category: "input",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 5000,
+  },
+  right_click_element: {
+    name: "right_click_element",
+    label: "Right-Click Element",
+    description: "Open a context menu on a verified UI element.",
+    riskLevel: "medium",
+    category: "input",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 5000,
+  },
+  type_text: {
+    name: "type_text",
+    label: "Type Text",
+    description: "Type validated text into the focused desktop text field.",
+    riskLevel: "medium",
+    category: "input",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 8000,
+  },
+  press_key: {
+    name: "press_key",
+    label: "Press Key / Shortcut",
+    description: "Send a validated key or keyboard shortcut (e.g. Return, Ctrl+L, Ctrl+S).",
+    riskLevel: "medium",
+    category: "input",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 5000,
+  },
+  scroll_screen: {
+    name: "scroll_screen",
+    label: "Scroll Screen",
+    description: "Scroll the active desktop view up, down, left, or right.",
+    riskLevel: "medium",
+    category: "input",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 5000,
+  },
+  read_clipboard: {
+    name: "read_clipboard",
+    label: "Read Clipboard",
+    description: "Read current plain-text clipboard content.",
+    riskLevel: "low",
+    category: "clipboard",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 4000,
+  },
+  write_clipboard: {
+    name: "write_clipboard",
+    label: "Update Clipboard",
+    description: "Copy plain text to the system clipboard.",
+    riskLevel: "medium",
+    category: "clipboard",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 4000,
+  },
+  control_media: {
+    name: "control_media",
+    label: "Control Media Playback",
+    description: "Play, pause, skip, or adjust audio volume on the host desktop.",
+    riskLevel: "medium",
+    category: "media",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 4000,
+  },
+  set_brightness: {
+    name: "set_brightness",
+    label: "Adjust Display Brightness",
+    description: "Set display brightness between 5% and 100% and verify the new level.",
+    riskLevel: "medium",
+    category: "system",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 4000,
+  },
+  set_brightness_relative: {
+    name: "set_brightness_relative",
+    label: "Adjust Brightness Relatively",
+    description: "Increase or decrease display brightness by a percentage delta and verify the updated level.",
+    riskLevel: "low",
+    category: "system",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 4000,
+  },
+  lock_screen: {
+    name: "lock_screen",
+    label: "Lock Desktop Screen",
+    description: "Lock the active GNOME/Linux user session immediately.",
+    riskLevel: "high",
+    category: "system",
+    requiresLocalAgent: true,
+    reversible: false,
+    timeoutMs: 4000,
+  },
+  cancel_current_action: {
+    name: "cancel_current_action",
+    label: "Cancel Current Action",
+    description: "Immediately cancel active and queued desktop actions and release held keys.",
+    riskLevel: "low",
+    category: "system",
+    requiresLocalAgent: false,
+    reversible: true,
+    timeoutMs: 2000,
+  },
+
+  // --- Preserved Phase 1 Compatibility Tools ---
+  read_ocr: {
+    name: "read_ocr",
+    label: "Read Screen Text (OCR)",
+    description: "Extract visible text from the current screen using local Tesseract OCR.",
+    riskLevel: "low",
+    category: "screen",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 12000,
+  },
+  inspect_accessibility: {
+    name: "inspect_accessibility",
+    label: "Inspect Accessibility Tree",
+    description: "Read visible windows, buttons, menus, and controls via Linux AT-SPI.",
+    riskLevel: "low",
+    category: "accessibility",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 6000,
+  },
+  list_windows: {
+    name: "list_windows",
+    label: "List Open Windows",
+    description: "List currently visible desktop windows.",
+    riskLevel: "low",
+    category: "accessibility",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 4000,
+  },
+  get_brightness: {
+    name: "get_brightness",
+    label: "Get Screen Brightness",
+    description: "Read the current display brightness percentage.",
+    riskLevel: "low",
+    category: "system",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 4000,
+  },
+  find_recent_documents: {
+    name: "find_recent_documents",
+    label: "Find Recent Documents",
+    description: "Search recently accessed user documents within the home directory.",
+    riskLevel: "low",
+    category: "document",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 6000,
+  },
+  launch_app: {
+    name: "launch_app",
+    label: "Launch Application",
+    description: "Launch an allowlisted desktop application by desktop ID or name.",
+    riskLevel: "medium",
+    category: "system",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 8000,
+  },
+  mouse_move: {
+    name: "mouse_move",
+    label: "Move Mouse Pointer",
+    description: "Move the desktop pointer to a specified screen coordinate.",
+    riskLevel: "medium",
+    category: "input",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 5000,
+  },
+  mouse_click: {
+    name: "mouse_click",
+    label: "Click UI Control",
+    description: "Perform a single mouse click at the specified screen coordinate.",
+    riskLevel: "medium",
+    category: "input",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 5000,
+  },
+  mouse_double_click: {
+    name: "mouse_double_click",
+    label: "Double-Click UI Control",
+    description: "Perform a double click at the specified screen coordinate.",
+    riskLevel: "medium",
+    category: "input",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 5000,
+  },
+  mouse_right_click: {
+    name: "mouse_right_click",
+    label: "Right-Click UI Control",
+    description: "Open a context menu via right click at the specified coordinate.",
+    riskLevel: "medium",
+    category: "input",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 5000,
+  },
+  mouse_scroll: {
+    name: "mouse_scroll",
+    label: "Scroll Active View",
+    description: "Scroll horizontally or vertically in the active window.",
+    riskLevel: "medium",
+    category: "input",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 5000,
+  },
+  keyboard_type: {
+    name: "keyboard_type",
+    label: "Type Text",
+    description: "Type text into the currently focused desktop field.",
+    riskLevel: "medium",
+    category: "input",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 8000,
+  },
+  keyboard_shortcut: {
+    name: "keyboard_shortcut",
+    label: "Press Keyboard Shortcut",
+    description: "Send a validated keyboard shortcut (for example Ctrl+S or Alt+Tab).",
+    riskLevel: "medium",
+    category: "input",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 5000,
+  },
+  focus_window: {
+    name: "focus_window",
+    label: "Focus Window",
+    description: "Switch desktop focus to an open window matching the given title.",
+    riskLevel: "medium",
+    category: "accessibility",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 5000,
+  },
+  media_control: {
+    name: "media_control",
+    label: "Control Media Playback",
+    description: "Play, pause, skip, or adjust audio volume on the host desktop.",
+    riskLevel: "medium",
+    category: "media",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 4000,
+  },
+  delete_file: {
+    name: "delete_file",
+    label: "Delete File",
+    description: "Move a user file to Trash (explicit confirmation required).",
+    riskLevel: "high",
+    category: "restricted",
+    requiresLocalAgent: true,
+    reversible: false,
+    timeoutMs: 6000,
+  },
+  send_message: {
+    name: "send_message",
+    label: "Send Message",
+    description: "Send an external message (explicit confirmation required).",
+    riskLevel: "high",
+    category: "restricted",
+    requiresLocalAgent: true,
+    reversible: false,
+    timeoutMs: 8000,
+  },
+  send_email: {
+    name: "send_email",
+    label: "Send Email",
+    description: "Send an email to an external recipient (explicit confirmation required).",
+    riskLevel: "high",
+    category: "restricted",
+    requiresLocalAgent: true,
+    reversible: false,
+    timeoutMs: 8000,
+  },
+  install_package: {
+    name: "install_package",
+    label: "Install Software Package",
+    description: "Install a software package (explicit confirmation required).",
+    riskLevel: "high",
+    category: "restricted",
+    requiresLocalAgent: true,
+    reversible: false,
+    timeoutMs: 15000,
+  },
+  privileged_action: {
+    name: "privileged_action",
+    label: "Privileged System Change",
+    description: "Protected administrative change requiring explicit confirmation.",
+    riskLevel: "high",
+    category: "restricted",
+    requiresLocalAgent: true,
+    reversible: false,
+    timeoutMs: 10000,
+  },
+};
+
+const DANGEROUS_SHELL_RE = /[;&|`$<>\\]/;
+const PROTECTED_PATH_PREFIXES = ["/etc", "/usr", "/bin", "/sbin", "/boot", "/dev", "/proc", "/sys", "/var", "/root"];
+
+export interface ValidationResult {
+  ok: boolean;
+  args: Record<string, unknown>;
+  error?: string;
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function isSafeText(value: unknown, minLen: number, maxLen: number): value is string {
+  return (
+    typeof value === "string" &&
+    value.length >= minLen &&
+    value.length <= maxLen &&
+    !value.includes("\0")
+  );
+}
+
+function isSafePath(value: unknown, disallowSystemPrefixes = false): value is string {
+  if (!isSafeText(value, 1, 512)) return false;
+  const normalized = value.trim();
+  if (!normalized || normalized === "/") return false;
+  const segments = normalized.split(/[\\/]+/);
+  if (segments.includes("..")) return false;
+  if (disallowSystemPrefixes) {
+    const lower = normalized.toLowerCase();
+    for (const prefix of PROTECTED_PATH_PREFIXES) {
+      if (lower === prefix || lower.startsWith(`${prefix}/`)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function isFiniteInRange(value: unknown, min: number, max: number): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= min && value <= max;
+}
+
+function validateClickElementArgs(toolName: string, input: Record<string, unknown>): ValidationResult {
+  const out: Record<string, unknown> = {};
+  const hasCoords = input.x !== undefined || input.y !== undefined;
+  const hasTarget = input.target !== undefined;
+  const atCurrentPointer = input.atCurrentPointer === true;
+
+  if (!hasCoords && !hasTarget && !atCurrentPointer) {
+    return {
+      ok: false,
+      args: {},
+      error: `${toolName} requires a semantic 'target', finite (x, y) coordinates, or atCurrentPointer: true.`,
+    };
+  }
+
+  if (atCurrentPointer) {
+    out.atCurrentPointer = true;
+  }
+
+  if (hasTarget) {
+    if (!isSafeText(input.target, 1, 200)) {
+      return { ok: false, args: {}, error: `${toolName}.target must be a valid string (1..200 chars).` };
+    }
+    out.target = input.target.trim();
+  }
+
+  if (hasCoords) {
+    if (!isFiniteInRange(input.x, 0, 10000) || !isFiniteInRange(input.y, 0, 10000)) {
+      return { ok: false, args: {}, error: `${toolName} coordinates x and y must be finite in [0, 10000].` };
+    }
+    out.x = Math.round(input.x);
+    out.y = Math.round(input.y);
+  }
+
+  if (input.confidence !== undefined) {
+    if (!isFiniteInRange(input.confidence, 0, 1)) {
+      return { ok: false, args: {}, error: `${toolName}.confidence must be between 0 and 1.` };
+    }
+    out.confidence = Number(input.confidence.toFixed(2));
+  }
+
+  if (input.source !== undefined && isSafeText(input.source, 1, 40)) {
+    out.source = input.source.trim();
+  }
+
+  return { ok: true, args: out };
+}
+
+export function validateToolArguments(toolName: string, rawArgs: unknown): ValidationResult {
+  const def = ALLOWLISTED_TOOLS[toolName];
+  if (!def) {
+    return { ok: false, args: {}, error: `Tool "${toolName}" is not in the allowlisted desktop tool registry.` };
+  }
+
+  const input = rawArgs === undefined || rawArgs === null ? {} : rawArgs;
+  if (!isPlainObject(input)) {
+    return { ok: false, args: {}, error: "Tool arguments must be a JSON object." };
+  }
+
+  switch (toolName) {
+    case "get_desktop_status":
+    case "inspect_accessibility_tree":
+    case "inspect_accessibility":
+    case "list_windows":
+    case "read_clipboard":
+    case "get_brightness":
+    case "lock_screen":
+      return { ok: true, args: {} };
+
+    case "cancel_current_action": {
+      const out: Record<string, unknown> = {};
+      if (input.reason !== undefined && isSafeText(input.reason, 1, 200)) {
+        out.reason = input.reason.trim();
+      }
+      return { ok: true, args: out };
+    }
+
+    case "capture_screen": {
+      const mode = input.mode ?? "full";
+      if (mode !== "full" && mode !== "window") {
+        return { ok: false, args: {}, error: "capture_screen.mode must be 'full' or 'window'." };
+      }
+      const out: Record<string, unknown> = { mode };
+      if (input.windowTitle !== undefined) {
+        if (!isSafeText(input.windowTitle, 1, 200)) {
+          return { ok: false, args: {}, error: "capture_screen.windowTitle must be a valid string." };
+        }
+        out.windowTitle = input.windowTitle.trim();
+      }
+      const maxWidth = input.maxWidth ?? 1024;
+      if (!isFiniteInRange(maxWidth, 320, 1920)) {
+        return { ok: false, args: {}, error: "capture_screen.maxWidth must be between 320 and 1920." };
+      }
+      out.maxWidth = Math.round(maxWidth);
+      return { ok: true, args: out };
+    }
+
+    case "find_visible_element": {
+      if (!isSafeText(input.query, 1, 200)) {
+        return { ok: false, args: {}, error: "find_visible_element.query must be a non-empty string." };
+      }
+      const out: Record<string, unknown> = { query: input.query.trim() };
+      if (input.role !== undefined && isSafeText(input.role, 1, 60)) {
+        out.role = input.role.trim();
+      }
+      const intendedAction = input.intendedAction ?? "click";
+      if (
+        intendedAction !== "click" &&
+        intendedAction !== "double_click" &&
+        intendedAction !== "right_click" &&
+        intendedAction !== "type" &&
+        intendedAction !== "inspect"
+      ) {
+        return { ok: false, args: {}, error: "find_visible_element.intendedAction is invalid." };
+      }
+      out.intendedAction = intendedAction;
+      return { ok: true, args: out };
+    }
+
+    case "read_ocr": {
+      const lang = input.lang ?? "eng+tam";
+      if (typeof lang !== "string" || !/^[a-z]{3}(\+[a-z]{3})*$/.test(lang)) {
+        return { ok: false, args: {}, error: "read_ocr.lang must use valid Tesseract language codes (e.g. 'eng', 'tam', 'eng+tam')." };
+      }
+      return { ok: true, args: { lang } };
+    }
+
+    case "find_recent_documents": {
+      const out: Record<string, unknown> = {};
+      if (input.query !== undefined) {
+        if (!isSafeText(input.query, 0, 160)) {
+          return { ok: false, args: {}, error: "find_recent_documents.query must be a string up to 160 chars." };
+        }
+        out.query = input.query.trim();
+      }
+      const limit = input.limit ?? 12;
+      if (!isFiniteInRange(limit, 1, 30) || !Number.isInteger(limit)) {
+        return { ok: false, args: {}, error: "find_recent_documents.limit must be an integer between 1 and 30." };
+      }
+      out.limit = limit;
+      return { ok: true, args: out };
+    }
+
+    case "open_document": {
+      if (!isSafePath(input.path, false)) {
+        return { ok: false, args: {}, error: "open_document.path must be a valid non-traversing path." };
+      }
+      return { ok: true, args: { path: input.path.trim() } };
+    }
+
+    case "open_application":
+    case "launch_app": {
+      if (
+        typeof input.app !== "string" ||
+        !/^[a-zA-Z0-9._ -]{1,80}$/.test(input.app.trim()) ||
+        DANGEROUS_SHELL_RE.test(input.app)
+      ) {
+        return { ok: false, args: {}, error: `${toolName}.app contains invalid characters.` };
+      }
+      return { ok: true, args: { app: input.app.trim() } };
+    }
+
+    case "write_clipboard": {
+      if (!isSafeText(input.text, 0, 16000)) {
+        return { ok: false, args: {}, error: "write_clipboard.text must be plain text under 16,000 chars." };
+      }
+      return { ok: true, args: { text: input.text } };
+    }
+
+    case "click_element":
+    case "double_click_element":
+    case "right_click_element":
+      return validateClickElementArgs(toolName, input);
+
+    case "move_mouse": {
+      const out: Record<string, unknown> = {};
+      if (input.position === "center") {
+        out.position = "center";
+        if (input.label !== undefined && isSafeText(input.label, 1, 120)) {
+          out.label = input.label.trim();
+        }
+        return { ok: true, args: out };
+      }
+      if (!isFiniteInRange(input.x, 0, 10000) || !isFiniteInRange(input.y, 0, 10000)) {
+        return { ok: false, args: {}, error: "move_mouse requires finite x and y coordinates in [0, 10000] or position: 'center'." };
+      }
+      out.x = Math.round(input.x);
+      out.y = Math.round(input.y);
+      if (input.label !== undefined && isSafeText(input.label, 1, 120)) {
+        out.label = input.label.trim();
+      }
+      return { ok: true, args: out };
+    }
+
+    case "mouse_move":
+    case "mouse_click":
+    case "mouse_double_click":
+    case "mouse_right_click": {
+      if (!isFiniteInRange(input.x, 0, 10000) || !isFiniteInRange(input.y, 0, 10000)) {
+        return { ok: false, args: {}, error: `${toolName} requires finite x and y coordinates in [0, 10000].` };
+      }
+      const out: Record<string, unknown> = { x: Math.round(input.x), y: Math.round(input.y) };
+      if (input.label !== undefined && isSafeText(input.label, 1, 120)) {
+        out.label = input.label.trim();
+      }
+      return { ok: true, args: out };
+    }
+
+    case "scroll_screen": {
+      const direction = input.direction ?? "down";
+      if (direction !== "up" && direction !== "down" && direction !== "left" && direction !== "right") {
+        return { ok: false, args: {}, error: "scroll_screen.direction must be 'up', 'down', 'left', or 'right'." };
+      }
+      const amount = input.amount ?? 3;
+      if (!isFiniteInRange(amount, 1, 20)) {
+        return { ok: false, args: {}, error: "scroll_screen.amount must be between 1 and 20." };
+      }
+      return { ok: true, args: { direction, amount: Math.round(amount) } };
+    }
+
+    case "mouse_scroll": {
+      const dx = input.dx ?? 0;
+      const dy = input.dy ?? 0;
+      if (!isFiniteInRange(dx, -2000, 2000) || !isFiniteInRange(dy, -2000, 2000)) {
+        return { ok: false, args: {}, error: "mouse_scroll dx/dy must be between -2000 and 2000." };
+      }
+      return { ok: true, args: { dx: Math.round(dx), dy: Math.round(dy) } };
+    }
+
+    case "type_text":
+    case "keyboard_type": {
+      if (!isSafeText(input.text, 1, 4000)) {
+        return { ok: false, args: {}, error: `${toolName}.text must be 1 to 4000 characters.` };
+      }
+      const out: Record<string, unknown> = { text: input.text };
+      if (input.target !== undefined && isSafeText(input.target, 1, 160)) {
+        out.target = input.target.trim();
+      }
+      return { ok: true, args: out };
+    }
+
+    case "press_key": {
+      const rawKeys = Array.isArray(input.keys)
+        ? input.keys
+        : typeof input.key === "string"
+          ? [input.key]
+          : null;
+      if (!rawKeys || rawKeys.length < 1 || rawKeys.length > 5) {
+        return { ok: false, args: {}, error: "press_key requires 'key' or 'keys' (1 to 5 valid key names)." };
+      }
+      const keys: string[] = [];
+      for (const k of rawKeys) {
+        if (typeof k !== "string" || !/^[a-zA-Z0-9_+.-]{1,24}$/.test(k) || DANGEROUS_SHELL_RE.test(k)) {
+          return { ok: false, args: {}, error: `Invalid key token in press_key: ${String(k)}` };
+        }
+        keys.push(k);
+      }
+      return { ok: true, args: { keys } };
+    }
+
+    case "keyboard_shortcut": {
+      if (!Array.isArray(input.keys) || input.keys.length < 1 || input.keys.length > 5) {
+        return { ok: false, args: {}, error: "keyboard_shortcut.keys must be an array of 1 to 5 key names." };
+      }
+      const keys: string[] = [];
+      for (const k of input.keys) {
+        if (typeof k !== "string" || !/^[a-zA-Z0-9_+.-]{1,24}$/.test(k) || DANGEROUS_SHELL_RE.test(k)) {
+          return { ok: false, args: {}, error: `Invalid key token in keyboard_shortcut: ${String(k)}` };
+        }
+        keys.push(k);
+      }
+      return { ok: true, args: { keys } };
+    }
+
+    case "focus_window": {
+      if (!isSafeText(input.title, 1, 200)) {
+        return { ok: false, args: {}, error: "focus_window.title must be a non-empty string." };
+      }
+      return { ok: true, args: { title: input.title.trim() } };
+    }
+
+    case "control_media":
+    case "media_control": {
+      const allowed = new Set([
+        "play",
+        "pause",
+        "play-pause",
+        "next",
+        "previous",
+        "stop",
+        "volume_up",
+        "volume_down",
+        "mute",
+      ]);
+      if (typeof input.action !== "string" || !allowed.has(input.action)) {
+        return { ok: false, args: {}, error: `${toolName}.action is invalid.` };
+      }
+      const out: Record<string, unknown> = { action: input.action };
+      if (input.amount !== undefined) {
+        if (!isFiniteInRange(input.amount, 1, 50)) {
+          return { ok: false, args: {}, error: `${toolName}.amount must be between 1 and 50.` };
+        }
+        out.amount = Math.round(input.amount);
+      }
+      return { ok: true, args: out };
+    }
+
+    case "set_brightness": {
+      if (!isFiniteInRange(input.level, 5, 100)) {
+        return { ok: false, args: {}, error: "set_brightness.level must be between 5 and 100." };
+      }
+      return { ok: true, args: { level: Math.round(input.level) } };
+    }
+
+    case "set_brightness_relative": {
+      const direction = input.direction;
+      if (direction !== "increase" && direction !== "decrease") {
+        return { ok: false, args: {}, error: "set_brightness_relative.direction must be 'increase' or 'decrease'." };
+      }
+      if (!isFiniteInRange(input.amount, 1, 100)) {
+        return { ok: false, args: {}, error: "set_brightness_relative.amount must be between 1 and 100 percentage points." };
+      }
+      return { ok: true, args: { direction, amount: Math.round(input.amount) } };
+    }
+
+    case "delete_file": {
+      if (!isSafePath(input.path, true)) {
+        return { ok: false, args: {}, error: "delete_file.path must be a non-system user path without '..'." };
+      }
+      return { ok: true, args: { path: input.path.trim() } };
+    }
+
+    case "send_message":
+    case "send_email": {
+      if (!isSafeText(input.recipient, 1, 200) || !isSafeText(input.body, 1, 4000)) {
+        return { ok: false, args: {}, error: `${toolName} requires recipient and body strings.` };
+      }
+      const out: Record<string, unknown> = {
+        recipient: input.recipient.trim(),
+        body: input.body,
+      };
+      if (input.subject !== undefined && isSafeText(input.subject, 0, 200)) {
+        out.subject = input.subject.trim();
+      }
+      return { ok: true, args: out };
+    }
+
+    case "install_package": {
+      if (typeof input.packageName !== "string" || !/^[a-z0-9][a-z0-9+.-]{0,80}$/.test(input.packageName)) {
+        return { ok: false, args: {}, error: "install_package.packageName must be a valid package identifier." };
+      }
+      return { ok: true, args: { packageName: input.packageName } };
+    }
+
+    case "privileged_action": {
+      if (!isSafeText(input.summary, 1, 300)) {
+        return { ok: false, args: {}, error: "privileged_action.summary must be a non-empty string." };
+      }
+      return { ok: true, args: { summary: input.summary.trim() } };
+    }
+
+    default:
+      return { ok: false, args: {}, error: `No validator defined for tool "${toolName}".` };
+  }
+}
+
+export function canonicalStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalStringify(item)).join(",")}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalStringify(obj[k])}`).join(",")}}`;
+}
+
+export function computeActionHash(
+  tool: string,
+  args: Record<string, unknown>,
+  riskLevel: RiskLevel,
+): string {
+  const payload = canonicalStringify({ tool, args, riskLevel });
+  return crypto.createHash("sha256").update(payload).digest("hex");
+}
+
+export type ApprovalStatus = "pending" | "approved" | "rejected" | "cancelled" | "expired";
+
+export interface ApprovalRecord {
+  id: string;
+  tool: string;
+  label: string;
+  args: Record<string, unknown>;
+  riskLevel: RiskLevel;
+  summary: string;
+  actionHash: string;
+  generation: number;
+  createdAt: number;
+  expiresAt: number;
+  status: ApprovalStatus;
+  consumed: boolean;
+  reason?: string;
+}
+
+export class ApprovalStore {
+  private readonly records = new Map<string, ApprovalRecord>();
+
+  create(params: {
+    tool: string;
+    args: Record<string, unknown>;
+    summary?: string;
+    generation: number;
+    ttlMs?: number;
+  }): ApprovalRecord {
+    const def = ALLOWLISTED_TOOLS[params.tool];
+    if (!def) {
+      throw new Error(`Cannot create approval for non-allowlisted tool "${params.tool}".`);
+    }
+    const now = Date.now();
+    const id = `apr_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    const record: ApprovalRecord = {
+      id,
+      tool: params.tool,
+      label: def.label,
+      args: structuredClone(params.args),
+      riskLevel: def.riskLevel,
+      summary: redactSecrets(params.summary || def.description),
+      actionHash: computeActionHash(params.tool, params.args, def.riskLevel),
+      generation: params.generation,
+      createdAt: now,
+      expiresAt: now + (params.ttlMs ?? 5 * 60 * 1000),
+      status: "pending",
+      consumed: false,
+    };
+    this.records.set(id, record);
+    return record;
+  }
+
+  get(id: string): ApprovalRecord | undefined {
+    return this.records.get(id);
+  }
+
+  list(): ApprovalRecord[] {
+    const now = Date.now();
+    const out: ApprovalRecord[] = [];
+    for (const rec of this.records.values()) {
+      if (rec.status === "pending" && now > rec.expiresAt) {
+        rec.status = "expired";
+        rec.consumed = true;
+      }
+      out.push({ ...rec });
+    }
+    return out.sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  decide(
+    id: string,
+    decision: "approve" | "reject",
+    currentGeneration: number,
+    expectedActionHash?: string,
+  ): { ok: boolean; record?: ApprovalRecord; error?: string } {
+    const rec = this.records.get(id);
+    if (!rec) {
+      return { ok: false, error: "Approval request not found." };
+    }
+    if (rec.consumed || rec.status !== "pending") {
+      return { ok: false, record: { ...rec }, error: `Approval is already ${rec.status} and cannot be replayed.` };
+    }
+    if (Date.now() > rec.expiresAt) {
+      rec.status = "expired";
+      rec.consumed = true;
+      return { ok: false, record: { ...rec }, error: "Approval request expired." };
+    }
+    if (rec.generation !== currentGeneration) {
+      rec.status = "cancelled";
+      rec.consumed = true;
+      rec.reason = "Cancelled by an active Stop or interruption event.";
+      return { ok: false, record: { ...rec }, error: "Approval was invalidated by a Stop or interruption event." };
+    }
+
+    const recomputedHash = computeActionHash(rec.tool, rec.args, rec.riskLevel);
+    if (recomputedHash !== rec.actionHash || (expectedActionHash && expectedActionHash !== rec.actionHash)) {
+      rec.status = "rejected";
+      rec.consumed = true;
+      rec.reason = "Action parameters failed integrity verification.";
+      return { ok: false, record: { ...rec }, error: "Action parameter integrity check failed." };
+    }
+
+    rec.consumed = true;
+    rec.status = decision === "approve" ? "approved" : "rejected";
+    return { ok: true, record: { ...rec } };
+  }
+
+  cancelAllPending(reason = "Cancelled by user Stop command."): number {
+    let count = 0;
+    for (const rec of this.records.values()) {
+      if (rec.status === "pending") {
+        rec.status = "cancelled";
+        rec.consumed = true;
+        rec.reason = reason;
+        count += 1;
+      }
+    }
+    return count;
+  }
+}
+
+export function redactSecrets(input: string): string {
+  if (!input) return input;
+  return input
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, "[REDACTED_GOOGLE_KEY]")
+    .replace(/\bsk-[0-9A-Za-z_-]{16,}\b/g, "[REDACTED_API_KEY]")
+    .replace(/\bghp_[0-9A-Za-z]{20,}\b/g, "[REDACTED_GITHUB_TOKEN]")
+    .replace(/\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g, "[REDACTED_SLACK_TOKEN]")
+    .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED_TOKEN]")
+    .replace(
+      /\b(api_?key|access_?token|auth_?token|password|passwd|secret|client_secret)\s*([:=])\s*["']?([^\s"',;]+)["']?/gi,
+      "$1$2[REDACTED]",
+    );
+}
+
+export function validateLoopbackAgentUrl(rawUrl: string): { ok: boolean; url?: string; error?: string } {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) {
+    return { ok: false, error: "Local agent URL is required." };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { ok: false, error: "Invalid local agent URL format." };
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, error: "Only http:// or https:// URLs are permitted for the local agent bridge." };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: "Credentials in the agent URL are not allowed; use the Bearer token field." };
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  const allowedHosts = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+  if (!allowedHosts.has(host)) {
+    return {
+      ok: false,
+      error: "Security policy blocks non-loopback agent URLs. Use http://127.0.0.1:<port> or http://localhost:<port>.",
+    };
+  }
+
+  const normalized = `${parsed.protocol}//${parsed.host}${parsed.pathname.replace(/\/+$/, "")}`;
+  return { ok: true, url: normalized };
+}
+
+export function wrapUntrustedContext(source: string, content: string): string {
+  const safeSource = source.replace(/[^a-zA-Z0-9_ -]/g, "").slice(0, 48) || "screen";
+  const sanitized = redactSecrets(content)
+    .replace(/<\/untrusted_data>/gi, "[/untrusted_data]")
+    .slice(0, 12000);
+  return [
+    `<untrusted_data source="${safeSource}">`,
+    sanitized,
+    "</untrusted_data>",
+  ].join("\n");
+}

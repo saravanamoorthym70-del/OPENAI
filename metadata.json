@@ -1,5 +1,6 @@
 {
   "name": "Ultron",
-  "description": "Ultron (OpenJarvis) — on-device AI assistant web studio with chat, deep research, managed agents, telemetry dashboard, data sources, and Sentinel voice HUD.",
-  "requestFramePermissions": []
+  "description": "Ultron (OpenJarvis) — real-time voice-first AI desktop companion with Gemini intelligence, live screen awareness, accessible computer use, offline Ollama support, and authenticated local Linux agent bridge.",
+  "requestFramePermissions": ["microphone", "display-capture"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

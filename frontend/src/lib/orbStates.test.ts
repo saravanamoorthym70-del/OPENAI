@@ -77,6 +77,20 @@ describe('splitStatusFrames', () => {
   it('drops a malformed frame instead of speaking it', () => {
     expect(splitStatusFrames('a\x1e{oops\nb')).toEqual({ text: 'ab', events: [], rest: '' });
   });
+
+  it('extracts desktop execution status frames without leaking them into spoken text', () => {
+    const chunk =
+      '\x1e{"type":"status","stage":"command_understood","label":"Command understood","tool":"set_brightness_relative"}\n' +
+      '\x1e{"type":"status","stage":"completed","label":"Completed","detail":"Brightness increased from 50% to 60%."}\n' +
+      'Brightness increased from 50% to 60%.';
+    const out = splitStatusFrames(chunk);
+    expect(out.text).toBe('Brightness increased from 50% to 60%.');
+    expect(out.events).toEqual([
+      { type: 'status', stage: 'command_understood', label: 'Command understood', tool: 'set_brightness_relative' },
+      { type: 'status', stage: 'completed', label: 'Completed', detail: 'Brightness increased from 50% to 60%.' },
+    ]);
+    expect(out.rest).toBe('');
+  });
 });
 
 describe('demoFrame', () => {

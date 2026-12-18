@@ -1,0 +1,2028 @@
+import { Router, type Request, type Response } from "express";
+import {
+  ALLOWLISTED_TOOLS,
+  ApprovalStore,
+  redactSecrets,
+  validateLoopbackAgentUrl,
+  validateToolArguments,
+  type RiskLevel,
+} from "./safety.ts";
+import {
+  analyzeScreenFrame,
+  checkOllamaStatus,
+  isGeminiConfigured,
+  planCompanionTask,
+  streamCompanionReply,
+  streamOllamaReply,
+  synthesizeGeminiSpeech,
+  transcribeGeminiAudio,
+  type CompanionChatMessage,
+  type CompanionLanguage,
+} from "./gemini.ts";
+import {
+  DesktopSessionManager,
+  buildDeterministicDesktopSteps,
+  resolveSemanticElement,
+  type AccessibilityNode,
+  type LiveTaskStep,
+  type SemanticElementCandidate,
+} from "./desktopEngine.ts";
+import {
+  parseDesktopVoiceCommand,
+  type ExecutionStage,
+  type ParsedDesktopVoiceCommand,
+} from "./voiceCommandRouter.ts";
+
+export interface VoiceCommandStageEvent {
+  stage: ExecutionStage;
+  label: string;
+  detail?: string;
+  tool?: string;
+  args?: Record<string, unknown>;
+}
+
+export interface VoiceCommandExecutionReport {
+  matched: boolean;
+  parsed?: ParsedDesktopVoiceCommand;
+  finalStage: ExecutionStage;
+  ok: boolean;
+  executed: boolean;
+  verified: boolean;
+  reply: string;
+  stages: VoiceCommandStageEvent[];
+  approvalId?: string;
+  result?: Record<string, unknown>;
+}
+
+export interface CompanionRuntime {
+  router: Router;
+  isLocalAgentConnected: () => boolean;
+  executeVoiceDesktopCommand: (
+    rawText: string,
+    onStage?: (ev: VoiceCommandStageEvent) => void,
+  ) => Promise<VoiceCommandExecutionReport>;
+}
+
+export interface CompanionActivityEntry {
+  id: string;
+  ts: number;
+  kind: "chat" | "vision" | "tool" | "approval" | "stop" | "bridge" | "reader" | "task" | "session";
+  summary: string;
+  status: "ok" | "pending" | "blocked" | "cancelled" | "error";
+  riskLevel?: RiskLevel;
+}
+
+interface LocalAgentConfig {
+  url: string;
+  token: string;
+  connectedAt: number;
+  capabilities: Record<string, unknown> | null;
+  platform: string;
+  desktopSession: string;
+}
+
+export interface CompanionRouterDeps {
+  getInterruptGeneration: () => number;
+  bumpInterruptGeneration: () => number;
+  recordUltronAction: (tool: string, args: Record<string, unknown>, result: string, channel?: string) => void;
+}
+
+function parseLanguage(raw: unknown): CompanionLanguage {
+  if (raw === "en-IN" || raw === "en-US" || raw === "ta-IN" || raw === "ta-Latn" || raw === "hi-IN") {
+    return raw;
+  }
+  return "en-IN";
+}
+
+function splitReadableSections(text: string): Array<{ heading: string; text: string; sentences: string[] }> {
+  const cleaned = redactSecrets(text).replace(/\r\n/g, "\n").trim();
+  if (!cleaned) return [];
+
+  const blocks = cleaned.split(/\n{2,}/).map((b) => b.trim()).filter(Boolean);
+  const sections: Array<{ heading: string; text: string; sentences: string[] }> = [];
+
+  for (let i = 0; i < blocks.length; i += 1) {
+    const block = blocks[i];
+    const lines = block.split("\n").map((l) => l.trim()).filter(Boolean);
+    let heading = `Section ${i + 1}`;
+    let body = block;
+
+    if (lines.length > 1 && lines[0].length <= 80 && !/[.!?]$/.test(lines[0])) {
+      heading = lines[0].replace(/^#+\s*/, "");
+      body = lines.slice(1).join(" ");
+    } else if (/^#+\s+/.test(lines[0])) {
+      heading = lines[0].replace(/^#+\s*/, "");
+      body = lines.slice(1).join(" ") || heading;
+    }
+
+    const sentences = body
+      .split(/(?<=[.!?।])\s+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    sections.push({
+      heading,
+      text: body,
+      sentences: sentences.length > 0 ? sentences : [body],
+    });
+  }
+
+  return sections;
+}
+
+export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRuntime {
+  const router = Router();
+  const approvalStore = new ApprovalStore();
+  const sessionManager = new DesktopSessionManager();
+  const activeControllers = new Set<AbortController>();
+  const activityHistory: CompanionActivityEntry[] = [];
+  let localAgent: LocalAgentConfig | null = null;
+
+  const pushActivity = (entry: Omit<CompanionActivityEntry, "id" | "ts">) => {
+    activityHistory.unshift({
+      id: `act_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      ts: Date.now(),
+      ...entry,
+      summary: redactSecrets(entry.summary).slice(0, 280),
+    });
+    if (activityHistory.length > 120) activityHistory.length = 120;
+  };
+
+  // Optional env-configured loopback agent initialization (token kept server-side)
+  const envAgentUrl = process.env.ULTRON_AGENT_URL?.trim();
+  const envAgentToken = process.env.ULTRON_AGENT_TOKEN?.trim();
+  if (envAgentUrl && envAgentToken) {
+    const checked = validateLoopbackAgentUrl(envAgentUrl);
+    if (checked.ok && checked.url) {
+      localAgent = {
+        url: checked.url,
+        token: envAgentToken,
+        connectedAt: Date.now(),
+        capabilities: null,
+        platform: "linux",
+        desktopSession: "unknown",
+      };
+      sessionManager.setSessionState("connected");
+    }
+  }
+
+  async function callLocalAgent(
+    agent: { url: string; token: string },
+    endpoint: string,
+    options: { method?: "GET" | "POST"; body?: unknown; timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<{ ok: boolean; status: number; data?: Record<string, unknown>; error?: string }> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 8000);
+    const onParentAbort = () => controller.abort();
+    options.signal?.addEventListener("abort", onParentAbort, { once: true });
+
+    try {
+      const res = await fetch(`${agent.url}${endpoint}`, {
+        method: options.method ?? "GET",
+        headers: {
+          Authorization: `Bearer ${agent.token}`,
+          "Content-Type": "application/json",
+        },
+        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+        signal: controller.signal,
+      });
+
+      let data: Record<string, unknown> | undefined;
+      try {
+        data = (await res.json()) as Record<string, unknown>;
+      } catch {
+        data = undefined;
+      }
+
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          data,
+          error: typeof data?.error === "string" ? data.error : `Local agent returned HTTP ${res.status}`,
+        };
+      }
+      return { ok: true, status: res.status, data };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 0,
+        error: err instanceof Error ? err.message : "Could not reach local Linux agent.",
+      };
+    } finally {
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onParentAbort);
+    }
+  }
+
+  async function triggerGlobalStop(reason: string) {
+    const generation = deps.bumpInterruptGeneration();
+    let abortedStreams = 0;
+    for (const controller of activeControllers) {
+      try {
+        controller.abort();
+        abortedStreams += 1;
+      } catch {
+        // Ignore already-aborted controller
+      }
+    }
+    activeControllers.clear();
+
+    const cancelledApprovals = approvalStore.cancelAllPending(reason);
+    sessionManager.cancelAll(reason);
+
+    let agentNotified = false;
+    if (localAgent) {
+      const stopResp = await callLocalAgent(localAgent, "/v1/stop", {
+        method: "POST",
+        body: { generation, reason },
+        timeoutMs: 1500,
+      });
+      agentNotified = stopResp.ok;
+    }
+
+    pushActivity({
+      kind: "stop",
+      summary: `Priority Stop (gen ${generation}): aborted ${abortedStreams} stream(s), cancelled ${cancelledApprovals} approval(s).`,
+      status: "cancelled",
+    });
+
+    return {
+      ok: true,
+      generation,
+      abortedStreams,
+      cancelledApprovals,
+      agentNotified,
+    };
+  }
+
+  async function executeOnLocalAgent(
+    tool: string,
+    args: Record<string, unknown>,
+    generation: number,
+  ): Promise<{
+    status: "executed" | "requires_local_agent" | "permission_required" | "verification_failed" | "error" | "cancelled";
+    executed: boolean;
+    verified: boolean;
+    detail: string;
+    result?: Record<string, unknown>;
+  }> {
+    if (generation !== deps.getInterruptGeneration()) {
+      return {
+        status: "cancelled",
+        executed: false,
+        verified: false,
+        detail: "Action was cancelled before execution because Stop was triggered.",
+      };
+    }
+
+    if (tool === "cancel_current_action") {
+      const stopped = await triggerGlobalStop(String(args.reason || "cancel_current_action tool invoked."));
+      return {
+        status: "executed",
+        executed: true,
+        verified: true,
+        detail: `Cancelled active/queued operations (gen #${stopped.generation}).`,
+        result: stopped,
+      };
+    }
+
+    if (tool === "find_visible_element") {
+      const match = resolveSemanticElement({
+        query: String(args.query || ""),
+        role: typeof args.role === "string" ? args.role : undefined,
+        intendedAction: typeof args.intendedAction === "string" ? args.intendedAction : "click",
+        accessibilityNodes: sessionManager.visual.getAccessibilityNodes(),
+        appSemanticNodes: sessionManager.visual.getAppSemanticNodes(),
+        visionControls: sessionManager.visual.getVisionControls(),
+        ocrText: sessionManager.visual.getOcrText(),
+      });
+      sessionManager.updateTaskState({ activeTarget: match });
+      return {
+        status: "executed",
+        executed: true,
+        verified: match.found,
+        detail: match.found
+          ? `Found "${match.description}" via ${match.tier} (${Math.round(match.confidence * 100)}% confidence).`
+          : match.clarificationPrompt || match.description,
+        result: { target: match },
+      };
+    }
+
+    if (!localAgent) {
+      return {
+        status: "requires_local_agent",
+        executed: false,
+        verified: false,
+        detail: `Local Linux desktop agent is disconnected. Cannot execute "${tool}" until you run python3 local_agent/ultron_linux_agent.py on your Linux host and pair it in Companion → Linux Bridge.`,
+      };
+    }
+
+    const def = ALLOWLISTED_TOOLS[tool];
+    const timeoutMs = def?.timeoutMs ?? 12000;
+    const controller = new AbortController();
+    activeControllers.add(controller);
+    sessionManager.setSessionState("executing_action");
+    try {
+      const resp = await callLocalAgent(localAgent, "/v1/execute", {
+        method: "POST",
+        body: { tool, args, generation },
+        timeoutMs,
+        signal: controller.signal,
+      });
+
+      if (generation !== deps.getInterruptGeneration()) {
+        return {
+          status: "cancelled",
+          executed: false,
+          verified: false,
+          detail: "Action interrupted by Stop.",
+        };
+      }
+
+      if (!resp.ok) {
+        const errText = redactSecrets(resp.error || "Local desktop agent execution failed.");
+        const isUnreachable = resp.status === 0;
+        sessionManager.setSessionState("error", { error: errText });
+        return {
+          status: isUnreachable ? "requires_local_agent" : "error",
+          executed: false,
+          verified: false,
+          detail: isUnreachable
+            ? `Local Linux agent at ${localAgent.url} is unreachable (${errText}). Ensure ultron_linux_agent.py is running on your host.`
+            : errText,
+          result: resp.data,
+        };
+      }
+
+      // Strictly inspect agent payload: NEVER report executed/completed if ok===false or verified===false
+      const agentOk = resp.data?.ok !== false;
+      const agentVerified = resp.data?.verified !== false;
+      const agentStatus = typeof resp.data?.status === "string" ? resp.data.status : "";
+
+      if (!agentOk || !agentVerified) {
+        const errDetail = redactSecrets(
+          typeof resp.data?.error === "string"
+            ? resp.data.error
+            : typeof resp.data?.message === "string"
+              ? resp.data.message
+              : `Desktop operation "${tool}" failed verification.`,
+        );
+        const mappedStatus =
+          agentStatus === "permission_required"
+            ? "permission_required"
+            : agentStatus === "verification_failed"
+              ? "verification_failed"
+              : "error";
+        sessionManager.setSessionState(mappedStatus === "permission_required" ? "permission_required" : "error", {
+          error: errDetail,
+        });
+        deps.recordUltronAction(tool, args, `FAILED: ${errDetail}`, "companion");
+        return {
+          status: mappedStatus,
+          executed: false,
+          verified: false,
+          detail: errDetail,
+          result: resp.data,
+        };
+      }
+
+      // Synchronize fresh visual context returned by local Linux agent
+      if (tool === "capture_screen" && resp.data) {
+        sessionManager.setScreenPermission(true);
+        sessionManager.visual.ingestFrame({
+          imageDataUrl: typeof resp.data.imageDataUrl === "string" ? resp.data.imageDataUrl : undefined,
+          frameSha256: typeof resp.data.frame_sha256 === "string" ? resp.data.frame_sha256 : undefined,
+          source: "local_agent",
+          mode: args.mode === "window" ? "window" : "full",
+        });
+      } else if (tool === "read_ocr" && typeof resp.data?.ocrText === "string") {
+        sessionManager.visual.updateOcrText(resp.data.ocrText);
+      } else if (
+        (tool === "inspect_accessibility_tree" || tool === "inspect_accessibility") &&
+        Array.isArray(resp.data?.controls)
+      ) {
+        sessionManager.visual.updateAccessibilityNodes(resp.data.controls as AccessibilityNode[]);
+      }
+
+      sessionManager.resume(true);
+      const detail =
+        typeof resp.data?.message === "string"
+          ? redactSecrets(resp.data.message)
+          : `Executed and verified ${tool} via local Linux agent.`;
+
+      deps.recordUltronAction(tool, args, detail, "companion");
+      return {
+        status: "executed",
+        executed: true,
+        verified: true,
+        detail,
+        result: resp.data,
+      };
+    } finally {
+      activeControllers.delete(controller);
+    }
+  }
+
+  async function executeVoiceDesktopCommand(
+    rawText: string,
+    onStage?: (ev: VoiceCommandStageEvent) => void,
+  ): Promise<VoiceCommandExecutionReport> {
+    const stages: VoiceCommandStageEvent[] = [];
+    const emit = (ev: VoiceCommandStageEvent) => {
+      stages.push(ev);
+      onStage?.(ev);
+    };
+
+    const parsed = parseDesktopVoiceCommand(rawText);
+    if (!parsed) {
+      return {
+        matched: false,
+        finalStage: "command_received",
+        ok: false,
+        executed: false,
+        verified: false,
+        reply: "",
+        stages,
+      };
+    }
+
+    emit({
+      stage: "command_received",
+      label: "Command received",
+      detail: redactSecrets(rawText.trim()),
+    });
+
+    emit({
+      stage: "command_understood",
+      label: "Command understood",
+      detail: `${parsed.intentSummary} (${parsed.tool})`,
+      tool: parsed.tool,
+      args: parsed.args,
+    });
+
+    if (parsed.validationError) {
+      emit({
+        stage: "failed",
+        label: "Failed",
+        detail: parsed.validationError,
+        tool: parsed.tool,
+      });
+      pushActivity({
+        kind: "tool",
+        summary: `Voice command "${parsed.tool}" rejected: ${parsed.validationError}`,
+        status: "blocked",
+      });
+      return {
+        matched: true,
+        parsed,
+        finalStage: "failed",
+        ok: false,
+        executed: false,
+        verified: false,
+        reply: `Could not execute "${parsed.intentSummary}": ${parsed.validationError}`,
+        stages,
+      };
+    }
+
+    const startGen = deps.getInterruptGeneration();
+
+    // High-risk actions (e.g. lock_screen) require explicit parameter-bound confirmation first
+    if (parsed.requiresConfirmation) {
+      const approval = approvalStore.create({
+        tool: parsed.tool,
+        args: parsed.args,
+        summary: parsed.intentSummary,
+        generation: startGen,
+      });
+      emit({
+        stage: "permission_required",
+        label: "Permission required",
+        detail: `Confirmation required for "${parsed.intentSummary}" (ID: ${approval.id}).`,
+        tool: parsed.tool,
+        args: parsed.args,
+      });
+      pushActivity({
+        kind: "approval",
+        summary: `Voice command queued confirmation for ${parsed.tool}: ${parsed.intentSummary}`,
+        status: "pending",
+        riskLevel: approval.riskLevel,
+      });
+      return {
+        matched: true,
+        parsed,
+        finalStage: "permission_required",
+        ok: false,
+        executed: false,
+        verified: false,
+        approvalId: approval.id,
+        reply: `Confirmation required before running "${parsed.intentSummary}". Approve it in Companion → Tasks & Approvals to execute.`,
+        stages,
+      };
+    }
+
+    // Check local desktop agent connectivity BEFORE claiming execution
+    emit({
+      stage: "connecting_to_desktop",
+      label: "Connecting to desktop",
+      detail: localAgent ? `Reaching local Linux agent at ${localAgent.url}` : "Checking local Linux desktop agent...",
+      tool: parsed.tool,
+    });
+
+    if (!localAgent) {
+      emit({
+        stage: "local_agent_disconnected",
+        label: "Local agent disconnected",
+        detail: "Start python3 local_agent/ultron_linux_agent.py on your Linux host and pair it in Companion → Linux Bridge.",
+        tool: parsed.tool,
+      });
+      pushActivity({
+        kind: "tool",
+        summary: `Voice command "${parsed.tool}" blocked: local Linux agent disconnected`,
+        status: "blocked",
+      });
+      return {
+        matched: true,
+        parsed,
+        finalStage: "local_agent_disconnected",
+        ok: false,
+        executed: false,
+        verified: false,
+        reply: `Local Linux agent is disconnected, so I did not change your desktop. To execute "${parsed.intentSummary}", start python3 local_agent/ultron_linux_agent.py on your Linux machine and pair it in Companion → Linux Bridge.`,
+        stages,
+      };
+    }
+
+    const stepsToRun = parsed.steps && parsed.steps.length > 0 ? parsed.steps : [parsed];
+    const isNamedClickTool = (toolName: string, argsObj: Record<string, unknown>) =>
+      (toolName === "click_element" || toolName === "double_click_element" || toolName === "right_click_element") &&
+      !argsObj.atCurrentPointer &&
+      typeof argsObj.target === "string" &&
+      argsObj.x === undefined &&
+      argsObj.y === undefined;
+
+    let lastOutcome: {
+      status: string;
+      executed: boolean;
+      verified: boolean;
+      detail: string;
+      result?: Record<string, unknown>;
+    } | null = null;
+    const completedDetails: string[] = [];
+
+    for (let stepIdx = 0; stepIdx < stepsToRun.length; stepIdx += 1) {
+      const step = stepsToRun[stepIdx];
+      let effectiveArgs = { ...step.args };
+
+      if (deps.getInterruptGeneration() !== startGen) {
+        emit({
+          stage: "failed",
+          label: "Failed",
+          detail: "Action cancelled by Stop.",
+          tool: step.tool,
+        });
+        return {
+          matched: true,
+          parsed,
+          finalStage: "failed",
+          ok: false,
+          executed: false,
+          verified: false,
+          reply: "Action cancelled by Stop.",
+          stages,
+        };
+      }
+
+      // Section 4: Screen Understanding pipeline BEFORE clicking a named target
+      if (isNamedClickTool(step.tool, effectiveArgs)) {
+        const targetQuery = String(effectiveArgs.target);
+
+        emit({
+          stage: "executing_action",
+          label: "Capturing screen",
+          detail: `Capturing authorized desktop frame to locate "${targetQuery}"`,
+          tool: "capture_screen",
+        });
+
+        const capOutcome = await executeOnLocalAgent("capture_screen", { mode: "full", maxWidth: 1024 }, startGen);
+        const capturedHash =
+          typeof capOutcome.result?.frame_sha256 === "string" ? capOutcome.result.frame_sha256 : null;
+
+        // Inspect AT-SPI tree (best effort; degrades gracefully if pyatspi not installed)
+        await executeOnLocalAgent("inspect_accessibility_tree", {}, startGen);
+
+        // Run OCR if AT-SPI tree didn't already supply nodes
+        if (sessionManager.visual.getAccessibilityNodes().length === 0) {
+          await executeOnLocalAgent("read_ocr", { lang: "eng+tam" }, startGen);
+        }
+
+        const intendedAction =
+          step.tool === "double_click_element"
+            ? "double_click"
+            : step.tool === "right_click_element"
+              ? "right_click"
+              : "click";
+
+        const match = resolveSemanticElement({
+          query: targetQuery,
+          intendedAction,
+          accessibilityNodes: sessionManager.visual.getAccessibilityNodes(),
+          appSemanticNodes: sessionManager.visual.getAppSemanticNodes(),
+          visionControls: sessionManager.visual.getVisionControls(),
+          ocrText: sessionManager.visual.getOcrText(),
+        });
+        sessionManager.updateTaskState({ activeTarget: match });
+
+        if (!match.found || match.needsClarification || match.x === undefined || match.y === undefined) {
+          const prompt =
+            match.clarificationPrompt ||
+            `I could not confidently resolve screen coordinates for "${targetQuery}". Please clarify the target or hover over it and say "Click here".`;
+          emit({
+            stage: "permission_required",
+            label: "Permission required",
+            detail: prompt,
+            tool: step.tool,
+            args: effectiveArgs,
+          });
+          return {
+            matched: true,
+            parsed,
+            finalStage: "permission_required",
+            ok: false,
+            executed: false,
+            verified: false,
+            reply: prompt,
+            stages,
+            result: { target: match },
+          };
+        }
+
+        // Sensitive target confirmation gate (delete/send/pay/submit/install/etc.)
+        if (!match.safe && match.requiresApproval) {
+          const approval = approvalStore.create({
+            tool: step.tool,
+            args: { ...effectiveArgs, x: match.x, y: match.y, confidence: match.confidence, source: match.tier },
+            summary: `${step.intentSummary} (${match.description})`,
+            generation: startGen,
+          });
+          emit({
+            stage: "permission_required",
+            label: "Permission required",
+            detail: `Sensitive target "${match.description}" requires confirmation (${approval.id}).`,
+            tool: step.tool,
+          });
+          return {
+            matched: true,
+            parsed,
+            finalStage: "permission_required",
+            ok: false,
+            executed: false,
+            verified: false,
+            approvalId: approval.id,
+            reply: `Confirmation required before clicking sensitive target "${match.description}". Approve it in Companion → Tasks & Approvals.`,
+            stages,
+            result: { target: match },
+          };
+        }
+
+        // Stale-frame check: verify screen hash has not changed before dispatching coordinates
+        if (capturedHash) {
+          const recheck = await executeOnLocalAgent("capture_screen", { mode: "full", maxWidth: 1024 }, startGen);
+          const recheckHash =
+            typeof recheck.result?.frame_sha256 === "string" ? recheck.result.frame_sha256 : null;
+          if (recheckHash && recheckHash !== capturedHash) {
+            const staleMsg = `Screen changed while locating "${targetQuery}". Rejected stale coordinates (${match.x}, ${match.y}) — please repeat the command.`;
+            emit({
+              stage: "failed",
+              label: "Failed",
+              detail: staleMsg,
+              tool: step.tool,
+            });
+            return {
+              matched: true,
+              parsed,
+              finalStage: "failed",
+              ok: false,
+              executed: false,
+              verified: false,
+              reply: staleMsg,
+              stages,
+              result: { target: match, staleFrame: true },
+            };
+          }
+        }
+
+        effectiveArgs = {
+          ...effectiveArgs,
+          x: match.x,
+          y: match.y,
+          confidence: match.confidence,
+          source: match.tier,
+        };
+      }
+
+      emit({
+        stage: "executing_action",
+        label: "Executing action",
+        detail: stepsToRun.length > 1 ? `Step ${stepIdx + 1}/${stepsToRun.length}: ${step.intentSummary}` : step.intentSummary,
+        tool: step.tool,
+        args: effectiveArgs,
+      });
+
+      const stepOutcome = await executeOnLocalAgent(step.tool, effectiveArgs, startGen);
+      lastOutcome = stepOutcome;
+
+      if (!(stepOutcome.status === "executed" && stepOutcome.executed && stepOutcome.verified)) {
+        break;
+      }
+      completedDetails.push(stepOutcome.detail);
+
+      // Brief delay between compound browser launch -> shortcut -> typing steps on real host
+      if (stepsToRun.length > 1 && stepIdx < stepsToRun.length - 1) {
+        const delayMs = step.tool === "open_application" ? 1200 : 180;
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    }
+
+    const outcome = lastOutcome ?? {
+      status: "error",
+      executed: false,
+      verified: false,
+      detail: "No executable desktop step ran.",
+    };
+    if (stepsToRun.length > 1 && completedDetails.length === stepsToRun.length && outcome.executed && outcome.verified) {
+      outcome.detail = `${parsed.intentSummary}: ${completedDetails.join(" → ")}`;
+    }
+
+    emit({
+      stage: "verifying_result",
+      label: "Verifying result",
+      detail: outcome.detail,
+      tool: parsed.tool,
+    });
+
+    if (outcome.status === "executed" && outcome.executed && outcome.verified) {
+      emit({
+        stage: "completed",
+        label: "Completed",
+        detail: outcome.detail,
+        tool: parsed.tool,
+      });
+      pushActivity({
+        kind: "tool",
+        summary: `Voice command verified (${parsed.tool}): ${outcome.detail}`,
+        status: "ok",
+      });
+      return {
+        matched: true,
+        parsed,
+        finalStage: "completed",
+        ok: true,
+        executed: true,
+        verified: true,
+        reply: outcome.detail,
+        stages,
+        result: outcome.result,
+      };
+    }
+
+    if (outcome.status === "requires_local_agent") {
+      emit({
+        stage: "local_agent_disconnected",
+        label: "Local agent disconnected",
+        detail: outcome.detail,
+        tool: parsed.tool,
+      });
+      return {
+        matched: true,
+        parsed,
+        finalStage: "local_agent_disconnected",
+        ok: false,
+        executed: false,
+        verified: false,
+        reply: outcome.detail,
+        stages,
+        result: outcome.result,
+      };
+    }
+
+    if (outcome.status === "permission_required") {
+      emit({
+        stage: "permission_required",
+        label: "Permission required",
+        detail: outcome.detail,
+        tool: parsed.tool,
+      });
+      pushActivity({
+        kind: "tool",
+        summary: `Voice command "${parsed.tool}" permission required: ${outcome.detail}`,
+        status: "blocked",
+      });
+      return {
+        matched: true,
+        parsed,
+        finalStage: "permission_required",
+        ok: false,
+        executed: false,
+        verified: false,
+        reply: outcome.detail,
+        stages,
+        result: outcome.result,
+      };
+    }
+
+    emit({
+      stage: "failed",
+      label: "Failed",
+      detail: outcome.detail,
+      tool: parsed.tool,
+    });
+    pushActivity({
+      kind: "tool",
+      summary: `Voice command "${parsed.tool}" failed: ${outcome.detail}`,
+      status: outcome.status === "cancelled" ? "cancelled" : "error",
+    });
+    return {
+      matched: true,
+      parsed,
+      finalStage: "failed",
+      ok: false,
+      executed: false,
+      verified: false,
+      reply: outcome.detail,
+      stages,
+      result: outcome.result,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Status, Desktop Session & Capabilities
+  // -------------------------------------------------------------------------
+
+  router.get("/status", async (_req: Request, res: Response) => {
+    const geminiConfigured = isGeminiConfigured();
+    const ollamaUrl = process.env.OLLAMA_BASE_URL?.trim() || "http://127.0.0.1:11434";
+    const ollamaModel = process.env.OLLAMA_MODEL?.trim() || "qwen3.5:2b";
+    const ollama = await checkOllamaStatus(ollamaUrl);
+
+    let agentHealthy = false;
+    let agentError: string | undefined;
+    if (localAgent) {
+      const probe = await callLocalAgent(localAgent, "/v1/health", { timeoutMs: 1800 });
+      agentHealthy = probe.ok;
+      if (probe.ok && probe.data) {
+        localAgent.platform = String(probe.data.platform || "linux");
+        localAgent.desktopSession = String(probe.data.desktop_session || "unknown");
+      } else {
+        agentError = probe.error;
+      }
+    }
+
+    const mode = agentHealthy
+      ? "hybrid"
+      : geminiConfigured
+        ? "browser-only"
+        : ollama.reachable
+          ? "offline-ollama"
+          : "browser-only";
+
+    res.json({
+      mode,
+      interruptGeneration: deps.getInterruptGeneration(),
+      activeStreams: activeControllers.size,
+      pendingApprovals: approvalStore.list().filter((a) => a.status === "pending").length,
+      session: sessionManager.getSessionSnapshot(agentHealthy),
+      task: sessionManager.getTaskSnapshot(),
+      gemini: {
+        configured: geminiConfigured,
+        textModel: "gemini-4-hydrogen",
+        visionModel: "gemini-4-hydrogen",
+        transcribeModel: "gemini-3.5-transcribe",
+        ttsModel: "gemini-3.8-flash-lite-tts",
+      },
+      ollama: {
+        reachable: ollama.reachable,
+        baseUrl: ollama.baseUrl,
+        configuredModel: ollamaModel,
+        models: ollama.models,
+        error: ollama.error,
+      },
+      localAgent: {
+        configured: Boolean(localAgent),
+        connected: agentHealthy,
+        url: localAgent?.url ?? null,
+        platform: localAgent?.platform ?? null,
+        desktopSession: localAgent?.desktopSession ?? null,
+        capabilities: localAgent?.capabilities ?? null,
+        error: agentError,
+      },
+      allowlistedTools: Object.values(ALLOWLISTED_TOOLS),
+    });
+  });
+
+  router.get("/session", (_req: Request, res: Response) => {
+    res.json({
+      session: sessionManager.getSessionSnapshot(Boolean(localAgent)),
+      task: sessionManager.getTaskSnapshot(),
+    });
+  });
+
+  router.post("/session", (req: Request, res: Response) => {
+    const action = String(req.body?.action || "");
+    const connected = Boolean(localAgent);
+
+    switch (action) {
+      case "request_permission":
+        sessionManager.setSessionState("permission_required");
+        pushActivity({ kind: "session", summary: "Requested explicit screen-capture permission from user.", status: "pending" });
+        break;
+      case "grant_permission": {
+        const allowGemini = req.body?.geminiVisionAuthorized !== false;
+        sessionManager.setScreenPermission(true, allowGemini);
+        sessionManager.setSessionState("screen_sharing_active");
+        pushActivity({
+          kind: "session",
+          summary: `Screen permission granted (Gemini vision ${allowGemini ? "authorized" : "local-only"}).`,
+          status: "ok",
+        });
+        break;
+      }
+      case "deny_permission":
+        sessionManager.setScreenPermission(false, false);
+        sessionManager.setSessionState(connected ? "connected" : "disconnected", {
+          error: "Screen capture permission denied by user.",
+        });
+        pushActivity({ kind: "session", summary: "Screen capture permission denied by user.", status: "blocked" });
+        break;
+      case "set_gemini_vision":
+        sessionManager.setGeminiVisionAuthorized(Boolean(req.body?.authorized));
+        pushActivity({
+          kind: "session",
+          summary: `Updated Gemini screen-frame authorization: ${Boolean(req.body?.authorized) ? "enabled" : "disabled"}.`,
+          status: "ok",
+        });
+        break;
+      case "set_capture_interval":
+        sessionManager.setCaptureInterval(Number(req.body?.seconds) || 0);
+        pushActivity({
+          kind: "session",
+          summary: `Updated capture interval to ${Number(req.body?.seconds) || 0}s.`,
+          status: "ok",
+        });
+        break;
+      case "pause":
+        sessionManager.setSessionState("paused", {
+          pausedReason: String(req.body?.reason || "Paused by user."),
+        });
+        pushActivity({ kind: "session", summary: "Desktop companion paused by user.", status: "cancelled" });
+        break;
+      case "manual_takeover":
+        sessionManager.pauseForManualTakeover(
+          String(req.body?.reason || "Manual keyboard or pointer takeover detected."),
+        );
+        pushActivity({
+          kind: "session",
+          summary: "Automation paused cleanly after manual user takeover.",
+          status: "cancelled",
+        });
+        break;
+      case "resume":
+        sessionManager.resume(connected);
+        pushActivity({ kind: "session", summary: "Resumed desktop companion session.", status: "ok" });
+        break;
+      case "end_session":
+        sessionManager.endSession();
+        pushActivity({ kind: "session", summary: "Ended desktop session and released ephemeral frame memory.", status: "ok" });
+        break;
+      default:
+        return res.status(400).json({ ok: false, error: `Unsupported session action "${action}".` });
+    }
+
+    res.json({
+      ok: true,
+      session: sessionManager.getSessionSnapshot(connected),
+      task: sessionManager.getTaskSnapshot(),
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Ephemeral Visual Context & Identical-Frame Deduplication
+  // -------------------------------------------------------------------------
+
+  router.post("/context/frame", (req: Request, res: Response) => {
+    const authorizeNow = Boolean(req.body?.authorizeNow);
+    const geminiVisionAuthorized = req.body?.geminiVisionAuthorized !== false;
+    if (authorizeNow) {
+      sessionManager.setScreenPermission(true, geminiVisionAuthorized);
+      sessionManager.setSessionState("screen_sharing_active");
+    }
+
+    const snap = sessionManager.getSessionSnapshot(Boolean(localAgent));
+    if (!snap.screenPermissionGranted) {
+      return res.status(403).json({
+        ok: false,
+        error: "Screen sharing permission has not been granted. Authorize screen capture first.",
+      });
+    }
+
+    const imageDataUrl = typeof req.body?.imageDataUrl === "string" ? req.body.imageDataUrl : undefined;
+    const ocrText = typeof req.body?.ocrText === "string" ? req.body.ocrText : undefined;
+    const mode = req.body?.mode === "window" ? "window" : "full";
+    const source = req.body?.source === "local_agent" ? "local_agent" : "browser";
+    const accessibilityNodes = Array.isArray(req.body?.accessibilityNodes)
+      ? (req.body.accessibilityNodes as AccessibilityNode[])
+      : undefined;
+    const appSemanticNodes = Array.isArray(req.body?.appSemanticNodes)
+      ? (req.body.appSemanticNodes as SemanticElementCandidate[])
+      : undefined;
+
+    const ingested = sessionManager.visual.ingestFrame({
+      imageDataUrl,
+      source,
+      mode,
+      ocrText,
+      accessibilityNodes,
+      appSemanticNodes,
+    });
+
+    res.json({
+      ok: true,
+      ...ingested,
+      session: sessionManager.getSessionSnapshot(Boolean(localAgent)),
+    });
+  });
+
+  router.delete("/context/frame", (_req: Request, res: Response) => {
+    sessionManager.visual.release();
+    res.json({
+      ok: true,
+      released: true,
+      session: sessionManager.getSessionSnapshot(Boolean(localAgent)),
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Semantic 4-Tier Element Targeting
+  // -------------------------------------------------------------------------
+
+  router.post("/elements/find", (req: Request, res: Response) => {
+    const query = String(req.body?.query || "").trim();
+    if (!query) {
+      return res.status(400).json({ ok: false, error: "Element search query is required." });
+    }
+    const requireFresh = Boolean(req.body?.requireFresh);
+    const fresh = sessionManager.visual.isFresh();
+    if (requireFresh && !fresh) {
+      return res.status(409).json({
+        ok: false,
+        staleFrame: true,
+        error: "Current visual context is stale or empty. Capture a fresh screen frame before targeting elements.",
+      });
+    }
+
+    const fallbackCoordinates =
+      typeof req.body?.fallbackX === "number" && typeof req.body?.fallbackY === "number"
+        ? { x: req.body.fallbackX, y: req.body.fallbackY }
+        : undefined;
+
+    const match = resolveSemanticElement({
+      query,
+      role: typeof req.body?.role === "string" ? req.body.role : undefined,
+      intendedAction: typeof req.body?.intendedAction === "string" ? req.body.intendedAction : "click",
+      accessibilityNodes: sessionManager.visual.getAccessibilityNodes(),
+      appSemanticNodes: sessionManager.visual.getAppSemanticNodes(),
+      visionControls: sessionManager.visual.getVisionControls(),
+      ocrText: sessionManager.visual.getOcrText(),
+      fallbackCoordinates,
+    });
+
+    sessionManager.updateTaskState({ activeTarget: match });
+    pushActivity({
+      kind: "vision",
+      summary: match.found
+        ? `Target "${query}" matched via ${match.tier} (${Math.round(match.confidence * 100)}%)`
+        : `Target "${query}" requires clarification (0% match)`,
+      status: match.found && !match.needsClarification ? "ok" : "pending",
+    });
+
+    res.json({
+      ok: true,
+      frameFresh: fresh,
+      target: match,
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Live Task Execution State Machine
+  // -------------------------------------------------------------------------
+
+  router.get("/tasks/current", (_req: Request, res: Response) => {
+    res.json({
+      task: sessionManager.getTaskSnapshot(),
+      session: sessionManager.getSessionSnapshot(Boolean(localAgent)),
+    });
+  });
+
+  router.post("/tasks/run", async (req: Request, res: Response) => {
+    const requestText = String(req.body?.request || "").trim();
+    if (!requestText) {
+      return res.status(400).json({ ok: false, error: "Task request text is required." });
+    }
+    const language = parseLanguage(req.body?.language);
+    const startGen = deps.getInterruptGeneration();
+
+    sessionManager.setSessionState("processing");
+    sessionManager.updateTaskState({
+      request: redactSecrets(requestText),
+      state: "UNDERSTANDING",
+      verificationStatus: "Understanding request and checking desktop context...",
+      error: null,
+      recoverySuggestion: null,
+    });
+
+    let steps: LiveTaskStep[] = [];
+    let planSource: "gemini" | "deterministic" = "deterministic";
+
+    if (isGeminiConfigured()) {
+      try {
+        const plan = await planCompanionTask({
+          request: requestText,
+          screenSummary: sessionManager.visual.getOcrText().slice(0, 600) || undefined,
+          localAgentConnected: Boolean(localAgent),
+          language,
+        });
+        if (plan.steps.length > 0) {
+          planSource = "gemini";
+          steps = plan.steps.map((s) => ({
+            id: s.id,
+            title: s.title,
+            tool: s.tool,
+            args: s.args,
+            riskLevel: s.riskLevel,
+            verification: s.verification,
+            requiresFreshScreen: /click|type|find|element|press|scroll/i.test(s.tool),
+            requiresApproval: s.requiresApproval,
+            status: "pending",
+          }));
+        }
+      } catch {
+        // Fall through transparently to deterministic safe planner
+      }
+    }
+
+    if (steps.length === 0) {
+      steps = buildDeterministicDesktopSteps(requestText);
+    }
+
+    let task = sessionManager.startTask(requestText, steps, planSource);
+
+    // Execute safe low-risk inspection steps automatically; pause at first medium/high approval step or disconnected agent
+    for (let i = 0; i < task.steps.length; i += 1) {
+      if (deps.getInterruptGeneration() !== startGen) {
+        sessionManager.cancelAll("Cancelled during task execution.");
+        break;
+      }
+      const step = task.steps[i];
+      const def = ALLOWLISTED_TOOLS[step.tool];
+      if (!def) continue;
+
+      // Fresh screen requirement check before interacting visually
+      if (step.requiresFreshScreen && !sessionManager.visual.isFresh() && step.tool !== "capture_screen" && step.tool !== "inspect_accessibility_tree") {
+        if (!localAgent) {
+          step.status = "failed";
+          step.error = "Screen context is stale or unavailable in Browser-Only Mode.";
+          task = sessionManager.updateTaskState({
+            state: "FAILED",
+            currentStepIndex: i,
+            steps: task.steps,
+            error: "Cannot interact with UI elements without a fresh authorized screen capture or connected local Linux agent.",
+            recoverySuggestion: "Share a window/screen or connect local_agent/ultron_linux_agent.py, then re-run.",
+            verificationStatus: "Blocked by stale-frame safety guard",
+          });
+          sessionManager.setSessionState("error", { error: task.error });
+          break;
+        }
+      }
+
+      if (step.requiresApproval) {
+        const validation = validateToolArguments(step.tool, step.args);
+        if (!validation.ok) {
+          step.status = "failed";
+          step.error = validation.error;
+          task = sessionManager.updateTaskState({
+            state: "FAILED",
+            currentStepIndex: i,
+            steps: task.steps,
+            error: validation.error || "Invalid tool arguments.",
+            recoverySuggestion: "Edit the task parameters or clarify your target.",
+            verificationStatus: "Validation failed",
+          });
+          break;
+        }
+        const approval = approvalStore.create({
+          tool: step.tool,
+          args: validation.args,
+          summary: `${step.title} — ${step.verification}`,
+          generation: startGen,
+        });
+        step.status = "awaiting_approval";
+        step.approvalId = approval.id;
+        task = sessionManager.updateTaskState({
+          state: "AWAITING_APPROVAL",
+          currentStepIndex: i,
+          steps: task.steps,
+          verificationStatus: `Awaiting confirmation for step ${i + 1}: ${step.title}`,
+          recoverySuggestion: localAgent
+            ? "Approve or reject this step in Action Confirmations."
+            : "Approve once local Linux agent is paired (Browser-Only Mode cannot execute host desktop actions).",
+        });
+        pushActivity({
+          kind: "task",
+          summary: `Task paused at step ${i + 1} (${step.title}) awaiting confirmation.`,
+          status: "pending",
+          riskLevel: step.riskLevel,
+        });
+        break;
+      }
+
+      // Low-risk harmless step executes immediately with verification
+      step.status = "executing";
+      sessionManager.updateTaskState({
+        state: "EXECUTING",
+        currentStepIndex: i,
+        steps: task.steps,
+        verificationStatus: `Executing step ${i + 1}: ${step.title}`,
+      });
+
+      const outcome = await executeOnLocalAgent(step.tool, step.args, startGen);
+      step.status = "verifying";
+      sessionManager.updateTaskState({
+        state: "VERIFYING",
+        currentStepIndex: i,
+        steps: task.steps,
+        verificationStatus: `Verifying step ${i + 1}: ${step.verification}`,
+      });
+
+      if (outcome.executed) {
+        step.status = "completed";
+        step.verificationResult = outcome.detail;
+        task = sessionManager.updateTaskState({
+          currentStepIndex: i,
+          steps: task.steps,
+          verificationStatus: `Verified: ${outcome.detail}`,
+        });
+      } else {
+        step.status = outcome.status === "cancelled" ? "cancelled" : "failed";
+        step.error = outcome.detail;
+        task = sessionManager.updateTaskState({
+          state: outcome.status === "cancelled" ? "CANCELLED" : "FAILED",
+          currentStepIndex: i,
+          steps: task.steps,
+          error: outcome.detail,
+          recoverySuggestion:
+            outcome.status === "requires_local_agent"
+              ? "Run `python3 local_agent/ultron_linux_agent.py` on your Linux machine and pair it in Linux Bridge."
+              : "Check local agent permissions or retry with fresh screen context.",
+          verificationStatus: `Step ${i + 1} failed`,
+        });
+        break;
+      }
+
+      if (i === task.steps.length - 1) {
+        task = sessionManager.updateTaskState({
+          state: "COMPLETED",
+          currentStepIndex: i,
+          steps: task.steps,
+          verificationStatus: `All ${task.steps.length} step(s) verified and completed.`,
+        });
+      }
+    }
+
+    res.json({
+      ok: true,
+      task: sessionManager.getTaskSnapshot(),
+      session: sessionManager.getSessionSnapshot(Boolean(localAgent)),
+      approvals: approvalStore.list(),
+    });
+  });
+
+  router.post("/tasks/cancel", async (req: Request, res: Response) => {
+    const reason = String(req.body?.reason || "Task cancelled by user.");
+    const stopped = await triggerGlobalStop(reason);
+    res.json({
+      ...stopped,
+      task: sessionManager.getTaskSnapshot(),
+      session: sessionManager.getSessionSnapshot(Boolean(localAgent)),
+    });
+  });
+
+  router.get("/capabilities", async (_req: Request, res: Response) => {
+    const geminiConfigured = isGeminiConfigured();
+    const ollamaUrl = process.env.OLLAMA_BASE_URL?.trim() || "http://127.0.0.1:11434";
+    const ollama = await checkOllamaStatus(ollamaUrl);
+    const agentConnected = Boolean(localAgent);
+
+    res.json({
+      matrix: [
+        {
+          capability: "Live Conversation & Reasoning",
+          browserOnly: geminiConfigured ? "Available (Gemini 4 Hydrogen)" : "Requires GEMINI_API_KEY or Offline Ollama",
+          withLocalAgent: geminiConfigured ? "Available (Gemini 4 Hydrogen)" : "Uses Offline Ollama if reachable",
+          offlineOllama: ollama.reachable ? `Available (${ollama.models.length} local model(s))` : "Not reachable on loopback",
+          status: geminiConfigured || ollama.reachable ? "ready" : "needs_config",
+        },
+        {
+          capability: "Voice Input (English / Tamil / Tanglish)",
+          browserOnly: "Browser Web Speech API (Chrome/Edge) + Push-to-Talk / Continuous mode",
+          withLocalAgent: "Browser Speech + Gemini 3.5 Transcribe when GEMINI_API_KEY is set",
+          offlineOllama: "Browser Web Speech API or local Whisper (host setup)",
+          status: "ready",
+        },
+        {
+          capability: "Natural Voice Output & Smart Screen Reader",
+          browserOnly: geminiConfigured
+            ? "Gemini 3.8 Flash-Lite TTS + Browser SpeechSynthesis fallback"
+            : "Browser SpeechSynthesis (speed, pause/resume, repeat, Tamil/English voices)",
+          withLocalAgent: "Same + AT-SPI & OCR screen text ingestion",
+          offlineOllama: "Browser SpeechSynthesis (zero cloud calls)",
+          status: "ready",
+        },
+        {
+          capability: "Live Screen Awareness & Semantic Targeting",
+          browserOnly: "Authorized getDisplayMedia preview + identical-frame dedup + in-app overlay",
+          withLocalAgent: "GNOME/Wayland portal capture + Tesseract OCR + AT-SPI 4-tier targeting",
+          offlineOllama: "OCR text reasoning via Ollama (no cloud vision)",
+          status: agentConnected ? "ready" : "partial",
+        },
+        {
+          capability: "Computer Use Engine (18 Structured Desktop Tools)",
+          browserOnly: "Host control blocked honestly — find_visible_element & cancel_current_action work in-app",
+          withLocalAgent: "Full validated tool registry with risk tiers, confirmations, and verification",
+          offlineOllama: "Requires local Linux agent paired on 127.0.0.1",
+          status: agentConnected ? "ready" : "requires_local_agent",
+        },
+        {
+          capability: "Live Task State Machine & Manual Takeover",
+          browserOnly: "IDLE → UNDERSTANDING → PLANNING → AWAITING_APPROVAL → EXECUTING → VERIFYING",
+          withLocalAgent: "Full step verification + Pause/Resume/Takeover + stuck-key-free Stop",
+          offlineOllama: "Deterministic planning & state tracking work offline",
+          status: "ready",
+        },
+        {
+          capability: "Accessibility Controls & Instant Stop",
+          browserOnly: "High contrast, font scaling, large controls, reduced motion, switch access, Esc Stop",
+          withLocalAgent: "Global Stop aborts server streams AND halts local desktop agent cleanly",
+          offlineOllama: "Fully available offline",
+          status: "ready",
+        },
+      ],
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Local Linux Agent Bridge (Loopback-only, Bearer authenticated)
+  // -------------------------------------------------------------------------
+
+  router.post("/agent/connect", async (req: Request, res: Response) => {
+    const rawUrl = String(req.body?.url || "");
+    const token = String(req.body?.token || "").trim();
+
+    const urlCheck = validateLoopbackAgentUrl(rawUrl);
+    if (!urlCheck.ok || !urlCheck.url) {
+      pushActivity({ kind: "bridge", summary: `Blocked invalid agent URL: ${urlCheck.error}`, status: "blocked" });
+      return res.status(400).json({ ok: false, error: urlCheck.error });
+    }
+
+    if (token.length < 12) {
+      return res.status(400).json({
+        ok: false,
+        error: "Pairing token must be at least 12 characters (copy the token printed by ultron_linux_agent.py).",
+      });
+    }
+
+    sessionManager.setSessionState("connecting");
+    const health = await callLocalAgent({ url: urlCheck.url, token }, "/v1/health", { timeoutMs: 2500 });
+    if (!health.ok) {
+      sessionManager.setSessionState("error", { error: health.error || "Connection refused" });
+      pushActivity({
+        kind: "bridge",
+        summary: `Failed to pair local Linux agent at ${urlCheck.url}: ${health.error}`,
+        status: "error",
+      });
+      return res.status(502).json({
+        ok: false,
+        error: `Could not authenticate with local agent at ${urlCheck.url}: ${health.error}`,
+      });
+    }
+
+    const caps = await callLocalAgent({ url: urlCheck.url, token }, "/v1/capabilities", { timeoutMs: 2500 });
+    localAgent = {
+      url: urlCheck.url,
+      token,
+      connectedAt: Date.now(),
+      capabilities: caps.ok ? caps.data ?? null : null,
+      platform: String(health.data?.platform || "linux"),
+      desktopSession: String(health.data?.desktop_session || "unknown"),
+    };
+    sessionManager.setSessionState("connected", { error: null });
+
+    pushActivity({
+      kind: "bridge",
+      summary: `Paired with local Linux agent at ${urlCheck.url} (${localAgent.desktopSession})`,
+      status: "ok",
+    });
+
+    res.json({
+      ok: true,
+      connected: true,
+      url: localAgent.url,
+      platform: localAgent.platform,
+      desktopSession: localAgent.desktopSession,
+      capabilities: localAgent.capabilities,
+      session: sessionManager.getSessionSnapshot(true),
+    });
+  });
+
+  router.post("/agent/disconnect", (_req: Request, res: Response) => {
+    const prev = localAgent?.url;
+    localAgent = null;
+    sessionManager.endSession();
+    pushActivity({
+      kind: "bridge",
+      summary: prev ? `Disconnected local Linux agent (${prev})` : "Local Linux agent disconnected",
+      status: "ok",
+    });
+    res.json({
+      ok: true,
+      connected: false,
+      session: sessionManager.getSessionSnapshot(false),
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Priority Global Stop & Interruption
+  // -------------------------------------------------------------------------
+
+  router.post("/stop", async (req: Request, res: Response) => {
+    const reason = redactSecrets(String(req.body?.reason || "User triggered priority Stop."));
+    const result = await triggerGlobalStop(reason);
+    res.json({
+      ...result,
+      session: sessionManager.getSessionSnapshot(Boolean(localAgent)),
+      task: sessionManager.getTaskSnapshot(),
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Real-time Companion Streaming Chat (Gemini + Offline Ollama)
+  // -------------------------------------------------------------------------
+
+  router.post("/chat/stream", async (req: Request, res: Response) => {
+    const rawMessages = Array.isArray(req.body?.messages) ? req.body.messages : [];
+    const messages: CompanionChatMessage[] = rawMessages
+      .filter((m: unknown) => typeof m === "object" && m !== null)
+      .map((m: Record<string, unknown>) => ({
+        role: (m.role === "assistant" ? "assistant" : "user") as "user" | "assistant",
+        content: String(m.content || "").slice(0, 6000),
+      }))
+      .filter((m: CompanionChatMessage) => m.content.trim().length > 0);
+
+    if (messages.length === 0) {
+      return res.status(400).json({ error: "At least one message is required." });
+    }
+
+    const language = parseLanguage(req.body?.language);
+    const providerMode = String(req.body?.provider || "auto");
+    // Respect strict screen-privacy rule: attach screen frame only when explicitly authorized
+    const allowScreenForGemini =
+      req.body?.geminiVisionAuthorized === true || sessionManager.isGeminiVisionAuthorized();
+    const screenFrameDataUrl =
+      allowScreenForGemini && typeof req.body?.screenFrameDataUrl === "string"
+        ? req.body.screenFrameDataUrl
+        : undefined;
+    const ocrText =
+      allowScreenForGemini && typeof req.body?.ocrText === "string" ? req.body.ocrText : undefined;
+    const accessibilitySummary =
+      allowScreenForGemini && typeof req.body?.accessibilitySummary === "string"
+        ? req.body.accessibilitySummary
+        : undefined;
+    const screenReaderMode = Boolean(req.body?.screenReaderMode);
+
+    const controller = new AbortController();
+    activeControllers.add(controller);
+    const startGen = deps.getInterruptGeneration();
+    sessionManager.setSessionState("processing");
+
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache");
+    res.setHeader("Connection", "keep-alive");
+    res.flushHeaders?.();
+
+    const writeEvent = (payload: Record<string, unknown>) => {
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      }
+    };
+
+    req.on("close", () => {
+      controller.abort();
+      activeControllers.delete(controller);
+    });
+
+    try {
+      const useOllama =
+        providerMode === "ollama" || (providerMode === "auto" && !isGeminiConfigured());
+
+      if (!useOllama && isGeminiConfigured()) {
+        writeEvent({ meta: { provider: "gemini", model: "gemini-4-hydrogen", generation: startGen } });
+        for await (const chunk of streamCompanionReply({
+          messages,
+          language,
+          screenFrameDataUrl,
+          ocrText,
+          accessibilitySummary,
+          localAgentConnected: Boolean(localAgent),
+          screenReaderMode,
+          signal: controller.signal,
+        })) {
+          if (controller.signal.aborted || deps.getInterruptGeneration() !== startGen) {
+            writeEvent({ interrupted: true, done: true });
+            break;
+          }
+          if (chunk.delta) {
+            writeEvent({ delta: chunk.delta });
+          }
+        }
+        pushActivity({
+          kind: "chat",
+          summary: `Gemini reply (${language}${screenFrameDataUrl ? ", with authorized screen frame" : ""})`,
+          status: "ok",
+        });
+        writeEvent({ done: true, provider: "gemini" });
+      } else {
+        const ollamaUrl = process.env.OLLAMA_BASE_URL?.trim() || "http://127.0.0.1:11434";
+        const ollamaModel =
+          typeof req.body?.ollamaModel === "string" && req.body.ollamaModel.trim()
+            ? req.body.ollamaModel.trim()
+            : process.env.OLLAMA_MODEL?.trim() || "qwen3.5:2b";
+        const ollamaStatus = await checkOllamaStatus(ollamaUrl);
+
+        if (ollamaStatus.reachable) {
+          const activeModel = ollamaStatus.models.includes(ollamaModel)
+            ? ollamaModel
+            : ollamaStatus.models[0] || ollamaModel;
+          writeEvent({ meta: { provider: "ollama", model: activeModel, generation: startGen } });
+          for await (const chunk of streamOllamaReply({
+            baseUrl: ollamaUrl,
+            model: activeModel,
+            messages,
+            language,
+            ocrText,
+            localAgentConnected: Boolean(localAgent),
+            signal: controller.signal,
+          })) {
+            if (controller.signal.aborted || deps.getInterruptGeneration() !== startGen) {
+              writeEvent({ interrupted: true, done: true });
+              break;
+            }
+            if (chunk.delta) {
+              writeEvent({ delta: chunk.delta });
+            }
+          }
+          pushActivity({
+            kind: "chat",
+            summary: `Offline Ollama reply (${activeModel}, ${language})`,
+            status: "ok",
+          });
+          writeEvent({ done: true, provider: "ollama" });
+        } else {
+          const notice =
+            language === "ta-IN"
+              ? "சர்வரில் GEMINI_API_KEY அமைக்கப்படவில்லை மற்றும் உள்ளூர் Ollama இயங்கவில்லை. சோதனை செய்ய GEMINI_API_KEY ஐ சர்வரில் அமைக்கவும் அல்லது உள்ளூர் Ollama ஐ இயக்கவும். குரல் நிறுத்தம், அணுகல்தன்மை அமைப்புகள் மற்றும் Smart Screen Reader உலாவியில் நேரடியாக செயல்படுகின்றன."
+              : language === "ta-Latn"
+                ? "Server-la GEMINI_API_KEY set pannala, offline Ollama-um reachable illa. Live Gemini intelligence-ku server environment-la GEMINI_API_KEY set pannunga, illati local Ollama run pannunga. Voice Stop, Accessibility controls, Smart Screen Reader browser-laye work aagum."
+                : "Neither GEMINI_API_KEY (server environment) nor a local Ollama server is currently reachable, so live LLM generation is unavailable. Configure GEMINI_API_KEY on the server or start local Ollama for offline chat. Desktop Session Controls, Task State Machine, Smart Screen Reader, Accessibility settings, and the Local Linux Agent bridge remain ready.";
+          writeEvent({
+            meta: { provider: "unconfigured", model: "none", generation: startGen },
+          });
+          writeEvent({ delta: notice, warning: "No live AI provider configured" });
+          writeEvent({ done: true, provider: "unconfigured" });
+          pushActivity({
+            kind: "chat",
+            summary: "Reported unconfigured AI provider honestly (no GEMINI_API_KEY or Ollama)",
+            status: "blocked",
+          });
+        }
+      }
+    } catch (err) {
+      const msg = redactSecrets(err instanceof Error ? err.message : "Streaming error");
+      if (!controller.signal.aborted) {
+        writeEvent({ error: msg, done: true });
+        pushActivity({ kind: "chat", summary: `Stream error: ${msg}`, status: "error" });
+      }
+    } finally {
+      activeControllers.delete(controller);
+      if (deps.getInterruptGeneration() === startGen) {
+        sessionManager.resume(Boolean(localAgent));
+      }
+      if (!res.writableEnded) {
+        res.write("data: [DONE]\n\n");
+        res.end();
+      }
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Multimodal Screen Analysis (ephemeral — requires explicit user authorization)
+  // -------------------------------------------------------------------------
+
+  router.post("/vision/analyze", async (req: Request, res: Response) => {
+    const explicitlyAuthorized = req.body?.authorized === true || sessionManager.isGeminiVisionAuthorized();
+    if (!explicitlyAuthorized) {
+      pushActivity({
+        kind: "vision",
+        summary: "Blocked sending private screen frame to Gemini without explicit user authorization.",
+        status: "blocked",
+      });
+      return res.status(403).json({
+        error: "Screen analysis requires explicit user authorization before sending frames to Gemini.",
+      });
+    }
+
+    const language = parseLanguage(req.body?.language);
+    const imageDataUrl = typeof req.body?.imageDataUrl === "string" ? req.body.imageDataUrl : undefined;
+    const ocrText = typeof req.body?.ocrText === "string" ? req.body.ocrText : undefined;
+    const accessibilitySummary =
+      typeof req.body?.accessibilitySummary === "string" ? req.body.accessibilitySummary : undefined;
+    const prompt = typeof req.body?.prompt === "string" ? req.body.prompt : undefined;
+
+    sessionManager.setSessionState("processing");
+    try {
+      const analysis = await analyzeScreenFrame({
+        imageDataUrl,
+        ocrText,
+        accessibilitySummary,
+        prompt,
+        language,
+      });
+
+      if (analysis.controls.length > 0) {
+        sessionManager.visual.updateVisionControls(
+          analysis.controls.map((c) => ({
+            label: c.label,
+            description: c.description,
+            tier: "ocr_visual",
+            x: c.x,
+            y: c.y,
+          })),
+        );
+      }
+
+      sessionManager.resume(Boolean(localAgent));
+      pushActivity({
+        kind: "vision",
+        summary: `Ephemeral screen analysis (${analysis.source}): ${analysis.visibleApp}`,
+        status: analysis.source === "gemini" ? "ok" : "blocked",
+      });
+      res.json(analysis);
+    } catch (err) {
+      const msg = redactSecrets(err instanceof Error ? err.message : "Vision analysis failed.");
+      sessionManager.setSessionState("error", { error: msg });
+      pushActivity({ kind: "vision", summary: `Vision error: ${msg}`, status: "error" });
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Structured Task Planner (allowlisted tools only)
+  // -------------------------------------------------------------------------
+
+  router.post("/plan", async (req: Request, res: Response) => {
+    const requestText = String(req.body?.request || "").trim();
+    if (!requestText) {
+      return res.status(400).json({ error: "Task request text is required." });
+    }
+    const language = parseLanguage(req.body?.language);
+    const screenSummary = typeof req.body?.screenSummary === "string" ? req.body.screenSummary : undefined;
+
+    try {
+      const plan = await planCompanionTask({
+        request: requestText,
+        screenSummary,
+        localAgentConnected: Boolean(localAgent),
+        language,
+      });
+
+      const validatedSteps = plan.steps.map((step) => {
+        const validation = validateToolArguments(step.tool, step.args);
+        return {
+          ...step,
+          args: validation.ok ? validation.args : step.args,
+          validationError: validation.ok ? undefined : validation.error,
+        };
+      });
+
+      pushActivity({
+        kind: "tool",
+        summary: `Planned ${validatedSteps.length} step(s) for: ${requestText.slice(0, 80)}`,
+        status: plan.source === "gemini" ? "ok" : "pending",
+      });
+
+      res.json({ ...plan, steps: validatedSteps });
+    } catch (err) {
+      const msg = redactSecrets(err instanceof Error ? err.message : "Task planning failed.");
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Allowlisted Tool Execution & Parameter-Bound Approvals
+  // -------------------------------------------------------------------------
+
+  router.post("/tools/execute", async (req: Request, res: Response) => {
+    const tool = String(req.body?.tool || "").trim();
+    const rawArgs = req.body?.args;
+    const summary = typeof req.body?.summary === "string" ? req.body.summary : undefined;
+    const autoApproveMedium = Boolean(req.body?.autoApproveMedium);
+    const requireFreshScreen = Boolean(req.body?.requireFreshScreen);
+
+    const validation = validateToolArguments(tool, rawArgs);
+    if (!validation.ok) {
+      pushActivity({
+        kind: "tool",
+        summary: `Blocked invalid tool request (${tool}): ${validation.error}`,
+        status: "blocked",
+      });
+      return res.status(400).json({ ok: false, status: "blocked", error: validation.error });
+    }
+
+    // Stale-screen safety guard: never act visually on stale frames without rechecking
+    if (requireFreshScreen && !sessionManager.visual.isFresh()) {
+      return res.status(409).json({
+        ok: false,
+        status: "stale_screen",
+        executed: false,
+        detail: "Screen context is stale or empty. Capture a fresh screen frame before executing visual actions.",
+      });
+    }
+
+    const def = ALLOWLISTED_TOOLS[tool];
+    const currentGen = deps.getInterruptGeneration();
+
+    // Low-confidence click guard: always require clarification/confirmation if confidence < 0.65
+    const isClickTool = tool === "click_element" || tool === "double_click_element" || tool === "right_click_element";
+    const confidence = typeof validation.args.confidence === "number" ? validation.args.confidence : undefined;
+    const lowConfidence = isClickTool && confidence !== undefined && confidence < 0.65;
+
+    // High-risk actions ALWAYS require explicit parameter-bound confirmation.
+    // Medium-risk actions require confirmation unless explicitly trusted AND not low-confidence.
+    const needsApproval =
+      def.riskLevel === "high" || lowConfidence || (def.riskLevel === "medium" && !autoApproveMedium);
+
+    if (needsApproval) {
+      const approval = approvalStore.create({
+        tool,
+        args: validation.args,
+        summary: lowConfidence
+          ? `${summary || def.label} — Low target confidence (${Math.round((confidence || 0) * 100)}%). Clarify or approve explicitly.`
+          : summary || `${def.label} (${def.riskLevel} risk)`,
+        generation: currentGen,
+      });
+      pushActivity({
+        kind: "approval",
+        summary: `Confirmation required for ${def.label} (${def.riskLevel} risk)`,
+        status: "pending",
+        riskLevel: def.riskLevel,
+      });
+      return res.status(202).json({
+        ok: true,
+        status: "approval_required",
+        executed: false,
+        needsClarification: lowConfidence,
+        approval,
+      });
+    }
+
+    const outcome = await executeOnLocalAgent(tool, validation.args, currentGen);
+    pushActivity({
+      kind: "tool",
+      summary: `${def.label}: ${outcome.detail}`,
+      status: outcome.status === "executed" ? "ok" : outcome.status === "cancelled" ? "cancelled" : "blocked",
+      riskLevel: def.riskLevel,
+    });
+    res.json({ ok: outcome.executed, ...outcome });
+  });
+
+  router.get("/approvals", (_req: Request, res: Response) => {
+    res.json({ approvals: approvalStore.list() });
+  });
+
+  router.post("/approvals/:id/decide", async (req: Request, res: Response) => {
+    const decision = req.body?.decision === "approve" ? "approve" : req.body?.decision === "reject" ? "reject" : null;
+    if (!decision) {
+      return res.status(400).json({ ok: false, error: "decision must be 'approve' or 'reject'." });
+    }
+    const expectedHash = typeof req.body?.actionHash === "string" ? req.body.actionHash : undefined;
+    const currentGen = deps.getInterruptGeneration();
+    const verdict = approvalStore.decide(req.params.id, decision, currentGen, expectedHash);
+
+    if (!verdict.ok || !verdict.record) {
+      pushActivity({
+        kind: "approval",
+        summary: `Approval decision rejected: ${verdict.error}`,
+        status: "blocked",
+      });
+      return res.status(409).json({ ok: false, error: verdict.error, approval: verdict.record });
+    }
+
+    const currentTask = sessionManager.getTaskSnapshot();
+    const linkedStepIndex = currentTask.steps.findIndex((s) => s.approvalId === req.params.id);
+
+    if (decision === "reject") {
+      if (linkedStepIndex >= 0) {
+        currentTask.steps[linkedStepIndex].status = "cancelled";
+        sessionManager.updateTaskState({
+          state: "CANCELLED",
+          steps: currentTask.steps,
+          verificationStatus: `Step ${linkedStepIndex + 1} rejected by user.`,
+        });
+      }
+      pushActivity({
+        kind: "approval",
+        summary: `User rejected ${verdict.record.label}`,
+        status: "cancelled",
+        riskLevel: verdict.record.riskLevel,
+      });
+      return res.json({
+        ok: true,
+        status: "rejected",
+        executed: false,
+        approval: verdict.record,
+        task: sessionManager.getTaskSnapshot(),
+      });
+    }
+
+    if (linkedStepIndex >= 0) {
+      currentTask.steps[linkedStepIndex].status = "executing";
+      sessionManager.updateTaskState({
+        state: "EXECUTING",
+        currentStepIndex: linkedStepIndex,
+        steps: currentTask.steps,
+        verificationStatus: `Executing approved step ${linkedStepIndex + 1}...`,
+      });
+    }
+
+    const outcome = await executeOnLocalAgent(verdict.record.tool, verdict.record.args, currentGen);
+
+    if (linkedStepIndex >= 0) {
+      const step = currentTask.steps[linkedStepIndex];
+      if (outcome.executed) {
+        step.status = "completed";
+        step.verificationResult = outcome.detail;
+        const allDone = currentTask.steps.every((s) => s.status === "completed");
+        sessionManager.updateTaskState({
+          state: allDone ? "COMPLETED" : "VERIFYING",
+          currentStepIndex: linkedStepIndex,
+          steps: currentTask.steps,
+          verificationStatus: `Verified: ${outcome.detail}`,
+        });
+      } else {
+        step.status = "failed";
+        step.error = outcome.detail;
+        sessionManager.updateTaskState({
+          state: "FAILED",
+          currentStepIndex: linkedStepIndex,
+          steps: currentTask.steps,
+          error: outcome.detail,
+          recoverySuggestion:
+            outcome.status === "requires_local_agent"
+              ? "Pair local_agent/ultron_linux_agent.py in Linux Bridge to execute approved desktop actions."
+              : "Review the error message and retry when ready.",
+          verificationStatus: `Step ${linkedStepIndex + 1} failed`,
+        });
+      }
+    }
+
+    pushActivity({
+      kind: "tool",
+      summary: `Approved ${verdict.record.label}: ${outcome.detail}`,
+      status: outcome.executed ? "ok" : "blocked",
+      riskLevel: verdict.record.riskLevel,
+    });
+    res.json({
+      ok: outcome.executed,
+      approval: verdict.record,
+      task: sessionManager.getTaskSnapshot(),
+      session: sessionManager.getSessionSnapshot(Boolean(localAgent)),
+      ...outcome,
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Gemini Speech (TTS + STT) & Smart Screen Reader
+  // -------------------------------------------------------------------------
+
+  router.post("/tts", async (req: Request, res: Response) => {
+    if (!isGeminiConfigured()) {
+      return res.status(503).json({
+        fallback: "browser",
+        detail: "GEMINI_API_KEY is not configured on the server. Using browser voice synthesis fallback.",
+      });
+    }
+    const text = String(req.body?.text || "").trim();
+    if (!text) {
+      return res.status(400).json({ detail: "Text is required." });
+    }
+    const language = parseLanguage(req.body?.language);
+    const voice = typeof req.body?.voice === "string" ? req.body.voice : undefined;
+
+    try {
+      const audio = await synthesizeGeminiSpeech({ text, language, voice });
+      res.json(audio);
+    } catch (err) {
+      const msg = redactSecrets(err instanceof Error ? err.message : "Gemini TTS failed.");
+      res.status(502).json({ fallback: "browser", detail: msg });
+    }
+  });
+
+  router.post("/transcribe", async (req: Request, res: Response) => {
+    if (!isGeminiConfigured()) {
+      return res.status(503).json({
+        fallback: "browser",
+        detail: "GEMINI_API_KEY is not configured on the server. Use browser Web Speech recognition.",
+      });
+    }
+    const audioBase64 = String(req.body?.audioBase64 || "");
+    const mimeType = String(req.body?.mimeType || "audio/webm");
+    const language = parseLanguage(req.body?.language);
+
+    try {
+      const result = await transcribeGeminiAudio({ audioBase64, mimeType, language });
+      res.json(result);
+    } catch (err) {
+      const msg = redactSecrets(err instanceof Error ? err.message : "Gemini transcription failed.");
+      res.status(502).json({ detail: msg });
+    }
+  });
+
+  router.post("/read-aloud", async (req: Request, res: Response) => {
+    const rawText = String(req.body?.text || "").trim();
+    if (!rawText) {
+      return res.status(400).json({ error: "Provide screen text, OCR text, or selected text to read aloud." });
+    }
+    const sections = splitReadableSections(rawText);
+    const totalSentences = sections.reduce((sum, s) => sum + s.sentences.length, 0);
+
+    pushActivity({
+      kind: "reader",
+      summary: `Prepared Smart Screen Reader queue (${sections.length} section(s), ${totalSentences} sentence(s))`,
+      status: "ok",
+    });
+
+    res.json({
+      sections,
+      totalSections: sections.length,
+      totalSentences,
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Direct Natural-Language Voice Command Execution (Verified Linux Actions)
+  // -------------------------------------------------------------------------
+
+  router.post("/voice-command", async (req: Request, res: Response) => {
+    const command = String(req.body?.command || "").trim();
+    if (!command) {
+      return res.status(400).json({ ok: false, error: "Command text is required." });
+    }
+    const report = await executeVoiceDesktopCommand(command);
+    res.json({
+      ...report,
+      session: sessionManager.getSessionSnapshot(Boolean(localAgent)),
+      approvals: approvalStore.list(),
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Ephemeral Session Activity History (Secrets & Screenshots Never Stored)
+  // -------------------------------------------------------------------------
+
+  router.get("/history", (_req: Request, res: Response) => {
+    res.json({ history: activityHistory });
+  });
+
+  router.delete("/history", (_req: Request, res: Response) => {
+    activityHistory.length = 0;
+    res.json({ ok: true, cleared: true });
+  });
+
+  return {
+    router,
+    isLocalAgentConnected: () => Boolean(localAgent),
+    executeVoiceDesktopCommand,
+  };
+}
+
+export function createCompanionRouter(deps: CompanionRouterDeps): Router {
+  return createCompanionRuntime(deps).router;
+}

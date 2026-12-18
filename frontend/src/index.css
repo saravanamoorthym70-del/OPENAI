@@ -754,3 +754,67 @@
   background: var(--color-accent);
   text-decoration: none;
 }
+
+/* =========================================================================
+   Ultron Accessibility-First Modes (User-Controlled)
+   ========================================================================= */
+
+:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+html.a11y-font-lg {
+  font-size: 112.5%;
+}
+
+html.a11y-font-xl {
+  font-size: 125%;
+}
+
+html.a11y-high-contrast {
+  --color-bg: #000000;
+  --color-bg-secondary: #0a0a0a;
+  --color-bg-tertiary: #141414;
+  --color-surface: #000000;
+  --color-sidebar: #000000;
+  --color-border: #ffffff;
+  --color-border-subtle: rgba(255, 255, 255, 0.55);
+  --color-text: #ffffff;
+  --color-text-secondary: #e5e5e5;
+  --color-text-tertiary: #d4d4d4;
+  --color-accent: #ffe600;
+  --color-accent-hover: #fff36b;
+  --color-accent-subtle: rgba(255, 230, 0, 0.16);
+  --color-on-accent: #000000;
+  --color-input-bg: #000000;
+  --color-input-border: #ffffff;
+  --color-success: #4ade80;
+  --color-warning: #fde047;
+  --color-error: #ff5c5c;
+  color-scheme: dark;
+}
+
+html.a11y-high-contrast :focus-visible,
+html.a11y-switch-access :focus-visible {
+  outline: 3px solid #ffe600;
+  outline-offset: 3px;
+}
+
+html.a11y-large-controls button,
+html.a11y-large-controls select,
+html.a11y-large-controls input[type="text"],
+html.a11y-large-controls input[type="url"],
+html.a11y-large-controls input[type="password"] {
+  min-height: 46px;
+}
+
+html.a11y-reduced-motion *,
+html.a11y-reduced-motion *::before,
+html.a11y-reduced-motion *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+  scroll-behavior: auto !important;
+}
+

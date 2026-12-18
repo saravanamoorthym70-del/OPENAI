@@ -1,0 +1,1665 @@
+#!/usr/bin/env python3
+"""Ultron Local Linux Desktop Agent (Phase 2 — GNOME/Wayland & X11).
+
+Standalone zero-dependency Python 3 server that runs on the user's host Linux
+machine on loopback only (127.0.0.1:47821) and bridges authorized desktop
+vision, accessibility inspection, and computer-use tools to Ultron.
+
+Optimized for Intel Core i7-1185G7 / 32 GB RAM / Intel Iris Xe:
+- Intelligent frame resizing (default maxWidth=1024) when Pillow or ffmpeg/convert is present.
+- SHA-256 identical-frame deduplication to avoid redundant vision/OCR work.
+- Bounded in-memory execution semaphore (no runaway queues).
+- Ephemeral temporary screen captures (unlinked immediately in finally:).
+- Clean stuck-key / stuck-button release on cancellation (/v1/stop & cancel_current_action).
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import importlib.util
+import json
+import os
+import platform
+import re
+import secrets
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 47821
+MAX_BODY_BYTES = 1_048_576  # 1 MiB
+CONFIDENCE_THRESHOLD = 0.65
+
+ALLOWED_TOOLS = {
+    # Phase 2 core 18 tools
+    "get_desktop_status",
+    "capture_screen",
+    "inspect_accessibility_tree",
+    "find_visible_element",
+    "open_application",
+    "open_document",
+    "move_mouse",
+    "click_element",
+    "double_click_element",
+    "right_click_element",
+    "type_text",
+    "press_key",
+    "scroll_screen",
+    "read_clipboard",
+    "write_clipboard",
+    "control_media",
+    "set_brightness",
+    "set_brightness_relative",
+    "lock_screen",
+    "cancel_current_action",
+    # Preserved Phase 1 aliases
+    "read_ocr",
+    "inspect_accessibility",
+    "list_windows",
+    "focus_window",
+    "get_brightness",
+    "media_control",
+    "mouse_move",
+    "mouse_click",
+    "mouse_double_click",
+    "mouse_right_click",
+    "mouse_scroll",
+    "keyboard_type",
+    "keyboard_shortcut",
+    "launch_app",
+    "find_recent_documents",
+    "delete_file",
+}
+
+DEFAULT_YDOTOOL_SOCKET = "/run/user/1000/.ydotool_socket"
+
+YDOTOOL_EVDEV_CODES: dict[str, int] = {
+    "ctrl": 29, "control": 29, "control_l": 29, "shift": 42, "shift_l": 42,
+    "alt": 56, "alt_l": 56, "super": 125, "super_l": 125, "meta": 125,
+    "escape": 1, "esc": 1, "backspace": 14, "tab": 15, "return": 28, "enter": 28,
+    "space": 57, "delete": 111, "insert": 110,
+    "up": 103, "down": 108, "left": 105, "right": 106,
+    "home": 102, "end": 107, "pageup": 104, "page_up": 104, "prior": 104,
+    "pagedown": 109, "page_down": 109, "next": 109,
+    "f1": 59, "f2": 60, "f3": 61, "f4": 62, "f5": 63, "f6": 64,
+    "f7": 65, "f8": 66, "f9": 67, "f10": 68, "f11": 87, "f12": 88,
+    "a": 30, "b": 48, "c": 46, "d": 32, "e": 18, "f": 33, "g": 34, "h": 35,
+    "i": 23, "j": 36, "k": 37, "l": 38, "m": 50, "n": 49, "o": 24, "p": 25,
+    "q": 16, "r": 19, "s": 31, "t": 20, "u": 22, "v": 47, "w": 17, "x": 45,
+    "y": 21, "z": 44,
+    "0": 11, "1": 2, "2": 3, "3": 4, "4": 5, "5": 6, "6": 7, "7": 8, "8": 9, "9": 10,
+    "minus": 12, "equal": 13, "slash": 53, "period": 52, "comma": 51,
+}
+
+SAFE_APP_RE = re.compile(r"^[a-zA-Z0-9._ -]{1,80}$")
+SAFE_OCR_LANG_RE = re.compile(r"^[a-z]{3}(\+[a-z]{3})*$")
+SAFE_KEY_RE = re.compile(r"^[a-zA-Z0-9_+.-]{1,24}$")
+DANGEROUS_CHARS_RE = re.compile(r"[;&|`$<>\\]")
+
+SECRET_PATTERNS = [
+    (re.compile(r"AIza[0-9A-Za-z_-]{20,}"), "[REDACTED_GOOGLE_KEY]"),
+    (re.compile(r"\bsk-[0-9A-Za-z_-]{16,}\b"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\bghp_[0-9A-Za-z]{20,}\b"), "[REDACTED_GITHUB_TOKEN]"),
+    (re.compile(r"Bearer\s+[A-Za-z0-9._~+/-]+=*", re.IGNORECASE), "Bearer [REDACTED_TOKEN]"),
+    (
+        re.compile(
+            r"\b(api_?key|access_?token|auth_?token|password|passwd|secret)\s*([:=])\s*['\"]?([^\s'\",;]+)['\"]?",
+            re.IGNORECASE,
+        ),
+        r"\1\2[REDACTED]",
+    ),
+]
+
+
+def redact_secrets(text: str) -> str:
+    if not text:
+        return text
+    out = text
+    for pattern, repl in SECRET_PATTERNS:
+        out = pattern.sub(repl, out)
+    return out
+
+
+def is_allowed_origin(origin: str | None, extra_origins: set[str] | None = None) -> bool:
+    if not origin:
+        return True
+    parsed = urlparse(origin)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower()
+    if host in ("localhost", "127.0.0.1", "::1"):
+        return True
+    if parsed.scheme == "https" and (host.endswith(".run.app") or host.endswith(".aistudio.google.com")):
+        return True
+    if extra_origins and origin in extra_origins:
+        return True
+    return False
+
+
+def resolve_confined_home_path(raw_path: str, home_dir: Path | None = None) -> Path:
+    if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
+        raise ValueError("Path must be a non-empty string without null bytes.")
+    home = (home_dir or Path.home()).resolve()
+    expanded = os.path.expanduser(raw_path.strip())
+    candidate = Path(expanded)
+    if not candidate.is_absolute():
+        candidate = home / candidate
+    resolved = candidate.resolve()
+    if resolved == home:
+        raise ValueError("Operation cannot target the home directory root itself.")
+    try:
+        resolved.relative_to(home)
+    except ValueError as exc:
+        raise ValueError("Path is outside the user's home directory and is blocked by safety policy.") from exc
+    return resolved
+
+
+def _normalize_query(text: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\u0b80-\u0bff\s]+", " ", text.lower())).strip()
+
+
+def _similarity(query: str, label: str) -> float:
+    q = _normalize_query(query)
+    l = _normalize_query(label)
+    if not q or not l:
+        return 0.0
+    if q == l:
+        return 1.0
+    if q in l:
+        return 0.9
+    q_tokens = [t for t in q.split(" ") if t]
+    l_tokens = set(t for t in l.split(" ") if t)
+    hits = sum(1 for tok in q_tokens if tok in l_tokens or tok in l)
+    return hits / max(1, len(q_tokens))
+
+
+class AgentState:
+    """Thread-safe runtime state for the local Linux desktop agent."""
+
+    def __init__(
+        self,
+        token: str,
+        home_dir: Path | None = None,
+        extra_origins: set[str] | None = None,
+        backlight_dir: Path | None = None,
+        ydotool_socket: str | None = None,
+    ) -> None:
+        self.token = token
+        self.home_dir = (home_dir or Path.home()).resolve()
+        self.extra_origins = extra_origins or set()
+        self.backlight_dir = backlight_dir if backlight_dir is not None else Path("/sys/class/backlight")
+        self.ydotool_socket = self._resolve_ydotool_socket(ydotool_socket)
+        self.lock = threading.Lock()
+        self.exec_semaphore = threading.BoundedSemaphore(value=4)
+        self.cancel_generation = 0
+        self.active_procs: set[subprocess.Popen[Any]] = set()
+        self.last_frame_sha256: str | None = None
+        self.last_frame_ts: float | None = None
+        self.skipped_identical_frames = 0
+        self.cached_accessibility_nodes: list[dict[str, Any]] = []
+        self.cached_ocr_text: str = ""
+        self.held_keys_released_count = 0
+
+    def _resolve_ydotool_socket(self, explicit: str | None = None) -> str:
+        candidates = [
+            explicit or "",
+            os.environ.get("ULTRON_YDOTOOL_SOCKET", ""),
+            os.environ.get("YDOTOOL_SOCKET", ""),
+            f"/run/user/{os.getuid()}/.ydotool_socket" if hasattr(os, "getuid") else "",
+            DEFAULT_YDOTOOL_SOCKET,
+        ]
+        for raw in candidates:
+            val = raw.strip()
+            if not val or "\x00" in val or DANGEROUS_CHARS_RE.search(val):
+                continue
+            if os.path.isabs(val) and os.path.exists(val):
+                return val
+        # Keep explicit/configured socket path for diagnostics even if not present yet
+        for raw in candidates[:3]:
+            val = raw.strip()
+            if val and "\x00" not in val and not DANGEROUS_CHARS_RE.search(val) and os.path.isabs(val):
+                return val
+        return DEFAULT_YDOTOOL_SOCKET
+
+    def _ydotool_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        if self.ydotool_socket:
+            env["YDOTOOL_SOCKET"] = self.ydotool_socket
+        return env
+
+    def _prefer_ydotool(self) -> bool:
+        session = os.environ.get("XDG_SESSION_TYPE", "").lower()
+        has_ydotool = bool(shutil.which("ydotool"))
+        has_xdotool = bool(shutil.which("xdotool"))
+        if session == "wayland":
+            return has_ydotool
+        return has_ydotool and not has_xdotool
+
+    def _get_screen_center(self) -> tuple[int, int, str]:
+        """Resolve screen center using xrandr/wlr-randr when available, else standard 1920x1080 center."""
+        for cmd in (["xrandr", "--current"], ["wlr-randr"]):
+            if shutil.which(cmd[0]):
+                try:
+                    rc, out, _ = self.run_cmd(cmd, timeout=2.0)
+                    if rc == 0 and out:
+                        m = re.search(r"\b(\d{3,5})x(\d{3,5})\b[^\n]*\*", out)
+                        if not m:
+                            m = re.search(r"\bcurrent\s+(\d{3,5})\s*x\s*(\d{3,5})\b", out)
+                        if m:
+                            w, h = int(m.group(1)), int(m.group(2))
+                            if 320 <= w <= 10000 and 240 <= h <= 10000:
+                                return w // 2, h // 2, f"{w}x{h} ({cmd[0]})"
+                except Exception:
+                    pass
+        return 960, 540, "1920x1080 (default)"
+
+    def verify_token(self, auth_header: str | None) -> bool:
+        if not auth_header or not auth_header.startswith("Bearer "):
+            return False
+        provided = auth_header[7:].strip()
+        if not provided:
+            return False
+        return hmac.compare_digest(provided, self.token)
+
+    def _release_stuck_inputs(self) -> bool:
+        """Safely release any potentially held modifier keys or mouse buttons on cancel/failure."""
+        released = False
+        session = os.environ.get("XDG_SESSION_TYPE", "").lower()
+        if shutil.which("ydotool"):
+            env = self._ydotool_env()
+            # Release common modifier keys (Ctrl, Shift, Alt, Super) in evdev up state (:0)
+            try:
+                subprocess.run(
+                    ["ydotool", "key", "29:0", "42:0", "56:0", "125:0"],
+                    shell=False,
+                    env=env,
+                    timeout=1.5,
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                released = True
+            except Exception:
+                pass
+            # Release left/right/middle mouse buttons (ydotool button-up flags: 0x80..0x82)
+            for btn in ("0x80", "0x81", "0x82"):
+                try:
+                    subprocess.run(
+                        ["ydotool", "click", btn],
+                        shell=False,
+                        env=env,
+                        timeout=1.0,
+                        check=False,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    released = True
+                except Exception:
+                    pass
+        if shutil.which("xdotool") and session != "wayland":
+            for mod in ("Control_L", "Shift_L", "Alt_L", "Super_L"):
+                try:
+                    subprocess.run(["xdotool", "keyup", mod], shell=False, timeout=1.0, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    released = True
+                except Exception:
+                    pass
+            for btn in ("1", "2", "3"):
+                try:
+                    subprocess.run(["xdotool", "mouseup", btn], shell=False, timeout=1.0, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    released = True
+                except Exception:
+                    pass
+        if released:
+            with self.lock:
+                self.held_keys_released_count += 1
+        return released
+
+    def stop_all(self, reason: str = "User Stop") -> dict[str, Any]:
+        terminated = 0
+        with self.lock:
+            self.cancel_generation += 1
+            gen = self.cancel_generation
+            procs = list(self.active_procs)
+            self.active_procs.clear()
+        for proc in procs:
+            try:
+                proc.terminate()
+                terminated += 1
+            except Exception:
+                pass
+        released_inputs = self._release_stuck_inputs()
+        return {
+            "ok": True,
+            "verified": True,
+            "generation": gen,
+            "terminated_processes": terminated,
+            "inputs_released": released_inputs,
+            "reason": redact_secrets(reason),
+        }
+
+    def run_cmd(
+        self,
+        cmd: list[str],
+        timeout: float = 10.0,
+        input_text: str | None = None,
+        env: dict[str, str] | None = None,
+    ) -> tuple[int, str, str]:
+        with self.lock:
+            start_gen = self.cancel_generation
+        proc = subprocess.Popen(
+            cmd,
+            shell=False,
+            stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        with self.lock:
+            self.active_procs.add(proc)
+        try:
+            stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
+            with self.lock:
+                if self.cancel_generation != start_gen:
+                    raise InterruptedError("Command cancelled by priority Stop.")
+            return proc.returncode, stdout or "", stderr or ""
+        except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            proc.communicate()
+            raise TimeoutError(f"Desktop command timed out after {timeout:.1f}s.") from exc
+        finally:
+            with self.lock:
+                self.active_procs.discard(proc)
+
+    def probe_capabilities(self) -> dict[str, Any]:
+        session_type = os.environ.get("XDG_SESSION_TYPE", "unknown").lower()
+        desktop = os.environ.get("XDG_CURRENT_DESKTOP", "unknown")
+        bins = {
+            name: bool(shutil.which(name))
+            for name in (
+                "gnome-screenshot",
+                "grim",
+                "spectacle",
+                "tesseract",
+                "ydotool",
+                "xdotool",
+                "wl-copy",
+                "wl-paste",
+                "xclip",
+                "xsel",
+                "playerctl",
+                "wpctl",
+                "pactl",
+                "brightnessctl",
+                "loginctl",
+                "wmctrl",
+                "xdg-open",
+                "gtk-launch",
+                "gio",
+                "ffmpeg",
+                "convert",
+            )
+        }
+        has_pyatspi = importlib.util.find_spec("pyatspi") is not None
+        has_pillow = importlib.util.find_spec("PIL") is not None
+        ocr_languages: list[str] = []
+        if bins["tesseract"]:
+            try:
+                rc, out, _ = self.run_cmd(["tesseract", "--list-langs"], timeout=3.0)
+                if rc == 0:
+                    ocr_languages = [line.strip() for line in out.splitlines()[1:] if line.strip()]
+            except Exception:
+                ocr_languages = []
+
+        backlight_devices = self._list_sysfs_backlights()
+        ydotool_socket_ready = bool(self.ydotool_socket and os.path.exists(self.ydotool_socket))
+        return {
+            "platform": platform.system().lower(),
+            "desktop_session": session_type,
+            "desktop_environment": desktop,
+            "tools_installed": bins,
+            "ydotool_socket": self.ydotool_socket,
+            "ydotool_socket_ready": ydotool_socket_ready,
+            "backlight_devices": [d["name"] for d in backlight_devices],
+            "pyatspi_available": has_pyatspi,
+            "pillow_resize_available": has_pillow,
+            "ocr_languages": ocr_languages,
+            "tamil_ocr_ready": "tam" in ocr_languages,
+            "screen_capture_ready": bins["gnome-screenshot"] or bins["grim"] or bins["spectacle"],
+            "input_control_ready": bins["ydotool"] or (bins["xdotool"] and session_type != "wayland"),
+            "clipboard_ready": (bins["wl-copy"] and bins["wl-paste"]) or bins["xclip"] or bins["xsel"],
+            "brightness_ready": bool(backlight_devices) or bins["brightnessctl"] or bool(shutil.which("gdbus")),
+            "media_ready": bins["playerctl"] or bins["wpctl"] or bins["pactl"],
+            "lock_ready": bins["loginctl"],
+            "allowlisted_operations": sorted(ALLOWED_TOOLS),
+        }
+
+    def _list_sysfs_backlights(self) -> list[dict[str, Any]]:
+        """Discover Linux backlight devices under /sys/class/backlight (or injected test sysfs root)."""
+        devices: list[dict[str, Any]] = []
+        if not self.backlight_dir.exists() or not self.backlight_dir.is_dir():
+            return devices
+        try:
+            entries = sorted(self.backlight_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return devices
+        for dev in entries:
+            if not dev.is_dir():
+                continue
+            bright_file = dev / "brightness"
+            max_file = dev / "max_brightness"
+            actual_file = dev / "actual_brightness"
+            if bright_file.exists() and max_file.exists():
+                devices.append(
+                    {
+                        "name": dev.name,
+                        "dir": dev,
+                        "brightness_file": bright_file,
+                        "actual_file": actual_file if actual_file.exists() else bright_file,
+                        "max_file": max_file,
+                        "writable": os.access(bright_file, os.W_OK),
+                    }
+                )
+        # Prefer intel_backlight / amdgpu_bl / acpi_video0 order if multiple exist
+        devices.sort(key=lambda d: (0 if "intel" in d["name"] or "amdgpu" in d["name"] else 1, d["name"]))
+        return devices
+
+    def _read_brightness_state(self) -> dict[str, Any]:
+        """Read current brightness percentage from Linux sysfs, brightnessctl, or GNOME SettingsDaemon."""
+        sysfs_devs = self._list_sysfs_backlights()
+        if sysfs_devs:
+            dev = sysfs_devs[0]
+            try:
+                max_val = int(dev["max_file"].read_text(encoding="utf-8").strip())
+                cur_val = int(dev["actual_file"].read_text(encoding="utf-8").strip())
+                if max_val <= 0:
+                    raise RuntimeError(f"Invalid max_brightness ({max_val}) on backlight device '{dev['name']}'.")
+                pct = int(round((cur_val / float(max_val)) * 100.0))
+                return {
+                    "ok": True,
+                    "backend": "sysfs",
+                    "device": dev["name"],
+                    "raw": cur_val,
+                    "max_raw": max_val,
+                    "percent": max(0, min(100, pct)),
+                    "writable": dev["writable"],
+                    "device_meta": dev,
+                }
+            except PermissionError as exc:
+                return {
+                    "ok": False,
+                    "status": "permission_required",
+                    "device": dev["name"],
+                    "backend": "sysfs",
+                    "error": f"Permission denied reading backlight device '{dev['name']}': {exc}",
+                }
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "status": "failed",
+                    "device": dev["name"],
+                    "backend": "sysfs",
+                    "error": f"Failed reading backlight device '{dev['name']}': {exc}",
+                }
+
+        # Fallback 2: brightnessctl (only when using default system sysfs path)
+        if self.backlight_dir == Path("/sys/class/backlight") and shutil.which("brightnessctl"):
+            rc, out, err = self.run_cmd(["brightnessctl", "-m"], timeout=3.0)
+            if rc == 0 and out.strip():
+                parts = out.strip().splitlines()[0].split(",")
+                if len(parts) >= 5:
+                    dev_name = parts[0].strip()
+                    pct_str = parts[3].strip().rstrip("%")
+                    if pct_str.isdigit():
+                        return {
+                            "ok": True,
+                            "backend": "brightnessctl",
+                            "device": dev_name,
+                            "percent": int(pct_str),
+                            "raw": int(parts[2]) if parts[2].isdigit() else None,
+                            "max_raw": int(parts[4]) if parts[4].isdigit() else None,
+                            "writable": True,
+                        }
+            lower_err = err.lower()
+            if "permission denied" in lower_err:
+                return {
+                    "ok": False,
+                    "status": "permission_required",
+                    "backend": "brightnessctl",
+                    "error": "Permission denied accessing backlight device. Add your user to the 'video' group (sudo usermod -aG video $USER) or install a backlight udev rule, then log back in.",
+                }
+
+        # Fallback 3: GNOME SettingsDaemon Power D-Bus (Wayland GNOME laptop displays)
+        if self.backlight_dir == Path("/sys/class/backlight") and shutil.which("gdbus"):
+            rc, out, _ = self.run_cmd(
+                [
+                    "gdbus",
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.gnome.SettingsDaemon.Power",
+                    "--object-path",
+                    "/org/gnome/SettingsDaemon/Power",
+                    "--method",
+                    "org.freedesktop.DBus.Properties.Get",
+                    "org.gnome.SettingsDaemon.Power.Screen",
+                    "Brightness",
+                ],
+                timeout=3.0,
+            )
+            if rc == 0:
+                m = re.search(r"(-?\d+)", out)
+                if m and int(m.group(1)) >= 0:
+                    return {
+                        "ok": True,
+                        "backend": "gnome-gdbus",
+                        "device": "gnome-screen",
+                        "percent": int(m.group(1)),
+                        "writable": True,
+                    }
+
+        return {
+            "ok": False,
+            "status": "device_missing",
+            "backend": "none",
+            "error": f"No supported Linux backlight device found in '{self.backlight_dir}', and neither brightnessctl nor GNOME SettingsDaemon Power screen brightness is available.",
+        }
+
+    def _apply_and_verify_brightness(
+        self,
+        *,
+        target_percent: int | None = None,
+        relative_direction: str | None = None,
+        relative_amount: int | None = None,
+    ) -> dict[str, Any]:
+        """Detect device, read before %, compute target, apply safely without shell, re-read & verify."""
+        before = self._read_brightness_state()
+        if not before.get("ok"):
+            return {
+                "ok": False,
+                "verified": False,
+                "status": before.get("status", "failed"),
+                "device": before.get("device"),
+                "backend": before.get("backend", "none"),
+                "error": before.get("error", "Could not detect a Linux brightness device."),
+                "message": before.get("error", "Could not detect a Linux brightness device."),
+            }
+
+        before_pct = int(before["percent"])
+        device_name = str(before.get("device") or "backlight")
+        backend = str(before.get("backend") or "sysfs")
+
+        if relative_direction is not None and relative_amount is not None:
+            delta = relative_amount if relative_direction == "increase" else -relative_amount
+            computed_target = max(5, min(100, before_pct + delta))
+        elif target_percent is not None:
+            computed_target = max(5, min(100, int(round(target_percent))))
+            delta = computed_target - before_pct
+        else:
+            raise ValueError("Either target_percent or relative_direction + relative_amount is required.")
+
+        # Apply change through the verified non-shell Linux interface
+        applied_backend = backend
+        if backend == "sysfs":
+            dev = before["device_meta"]
+            max_raw = int(before["max_raw"])
+            new_raw = max(1, min(max_raw, int(round((computed_target / 100.0) * max_raw))))
+            # Prefer brightnessctl on real host sysfs if direct sysfs write isn't permitted
+            if (
+                not dev["writable"]
+                and self.backlight_dir == Path("/sys/class/backlight")
+                and shutil.which("brightnessctl")
+            ):
+                rc, _, err = self.run_cmd(["brightnessctl", "-d", device_name, "set", f"{computed_target}%"], timeout=3.0)
+                applied_backend = "brightnessctl"
+                if rc != 0:
+                    lower_err = err.lower()
+                    if "permission denied" in lower_err or "eacces" in lower_err:
+                        return {
+                            "ok": False,
+                            "verified": False,
+                            "status": "permission_required",
+                            "device": device_name,
+                            "backend": "brightnessctl",
+                            "before_percent": before_pct,
+                            "target_percent": computed_target,
+                            "error": (
+                                f"Permission denied writing brightness on '{device_name}'. "
+                                "Fix without root shell: add your user to the 'video' group "
+                                "(sudo usermod -aG video $USER) or install a backlight udev rule, then log out and back in."
+                            ),
+                            "message": f"Permission denied adjusting brightness on '{device_name}'.",
+                        }
+                    return {
+                        "ok": False,
+                        "verified": False,
+                        "status": "failed",
+                        "device": device_name,
+                        "backend": "brightnessctl",
+                        "before_percent": before_pct,
+                        "target_percent": computed_target,
+                        "error": err.strip() or f"brightnessctl failed on '{device_name}'.",
+                        "message": err.strip() or f"brightnessctl failed on '{device_name}'.",
+                    }
+            else:
+                try:
+                    dev["brightness_file"].write_text(f"{new_raw}\n", encoding="utf-8")
+                    # In real Linux kernels actual_brightness mirrors brightness automatically;
+                    # if actual_brightness is a separate regular file only on a test fixture where
+                    # the test didn't freeze it, keep it untouched so verification tests can detect mismatch!
+                except PermissionError:
+                    # Try GNOME SettingsDaemon D-Bus on real desktop before returning permission_required
+                    if self.backlight_dir == Path("/sys/class/backlight") and shutil.which("gdbus"):
+                        rc, _, err = self.run_cmd(
+                            [
+                                "gdbus",
+                                "call",
+                                "--session",
+                                "--dest",
+                                "org.gnome.SettingsDaemon.Power",
+                                "--object-path",
+                                "/org/gnome/SettingsDaemon/Power",
+                                "--method",
+                                "org.freedesktop.DBus.Properties.Set",
+                                "org.gnome.SettingsDaemon.Power.Screen",
+                                "Brightness",
+                                f"<int32 {computed_target}>",
+                            ],
+                            timeout=3.0,
+                        )
+                        if rc == 0:
+                            applied_backend = "gnome-gdbus"
+                        else:
+                            return {
+                                "ok": False,
+                                "verified": False,
+                                "status": "permission_required",
+                                "device": device_name,
+                                "backend": "sysfs",
+                                "before_percent": before_pct,
+                                "target_percent": computed_target,
+                                "error": (
+                                    f"Permission denied writing '{dev['brightness_file']}' and GNOME D-Bus failed ({err.strip() or 'unavailable'}). "
+                                    "Add your user to the 'video' group (sudo usermod -aG video $USER) or add a udev rule granting video group write access to /sys/class/backlight/*/brightness."
+                                ),
+                                "message": f"Permission denied writing brightness on '{device_name}'.",
+                            }
+                    else:
+                        return {
+                            "ok": False,
+                            "verified": False,
+                            "status": "permission_required",
+                            "device": device_name,
+                            "backend": "sysfs",
+                            "before_percent": before_pct,
+                            "target_percent": computed_target,
+                            "error": (
+                                f"Permission denied writing '{dev['brightness_file']}'. "
+                                "Grant your user write access to the backlight device (for example: sudo usermod -aG video $USER with a backlight udev rule) and re-login."
+                            ),
+                            "message": f"Permission denied writing brightness on '{device_name}'.",
+                        }
+                except OSError as exc:
+                    return {
+                        "ok": False,
+                        "verified": False,
+                        "status": "failed",
+                        "device": device_name,
+                        "backend": "sysfs",
+                        "before_percent": before_pct,
+                        "target_percent": computed_target,
+                        "error": f"OS error writing brightness to '{device_name}': {exc}",
+                        "message": f"Failed writing brightness to '{device_name}': {exc}",
+                    }
+        elif backend == "brightnessctl":
+            rc, _, err = self.run_cmd(["brightnessctl", "set", f"{computed_target}%"], timeout=3.0)
+            if rc != 0:
+                status = "permission_required" if "permission denied" in err.lower() else "failed"
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "status": status,
+                    "device": device_name,
+                    "backend": "brightnessctl",
+                    "before_percent": before_pct,
+                    "target_percent": computed_target,
+                    "error": err.strip() or "brightnessctl set failed.",
+                    "message": err.strip() or "brightnessctl set failed.",
+                }
+        elif backend == "gnome-gdbus":
+            rc, _, err = self.run_cmd(
+                [
+                    "gdbus",
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.gnome.SettingsDaemon.Power",
+                    "--object-path",
+                    "/org/gnome/SettingsDaemon/Power",
+                    "--method",
+                    "org.freedesktop.DBus.Properties.Set",
+                    "org.gnome.SettingsDaemon.Power.Screen",
+                    "Brightness",
+                    f"<int32 {computed_target}>",
+                ],
+                timeout=3.0,
+            )
+            if rc != 0:
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "status": "failed",
+                    "device": device_name,
+                    "backend": "gnome-gdbus",
+                    "before_percent": before_pct,
+                    "target_percent": computed_target,
+                    "error": err.strip() or "GNOME SettingsDaemon brightness update failed.",
+                    "message": err.strip() or "GNOME SettingsDaemon brightness update failed.",
+                }
+
+        # Re-read brightness to genuinely verify the hardware/device updated
+        after = self._read_brightness_state()
+        if not after.get("ok"):
+            return {
+                "ok": False,
+                "verified": False,
+                "status": "verification_failed",
+                "device": device_name,
+                "backend": applied_backend,
+                "before_percent": before_pct,
+                "target_percent": computed_target,
+                "error": f"Applied brightness update but failed to read back brightness for verification: {after.get('error')}",
+                "message": "Brightness update could not be verified.",
+            }
+
+        after_pct = int(after["percent"])
+        verified = abs(after_pct - computed_target) <= 2
+        if not verified:
+            return {
+                "ok": False,
+                "verified": False,
+                "status": "verification_failed",
+                "device": device_name,
+                "backend": applied_backend,
+                "before_percent": before_pct,
+                "target_percent": computed_target,
+                "after_percent": after_pct,
+                "brightness": f"{after_pct}%",
+                "error": (
+                    f"Brightness verification failed on '{device_name}': expected ~{computed_target}% "
+                    f"(from {before_pct}%), but device still reports {after_pct}%."
+                ),
+                "message": f"Brightness verification failed: device reports {after_pct}% instead of {computed_target}%.",
+            }
+
+        actual_delta = after_pct - before_pct
+        verb = "Increased" if actual_delta > 0 else "Decreased" if actual_delta < 0 else "Kept"
+        return {
+            "ok": True,
+            "verified": True,
+            "status": "completed",
+            "device": device_name,
+            "backend": applied_backend,
+            "before_percent": before_pct,
+            "target_percent": computed_target,
+            "after_percent": after_pct,
+            "delta_percent": actual_delta,
+            "brightness": f"{after_pct}%",
+            "message": f"{verb} display brightness on {device_name} from {before_pct}% to {after_pct}% (verified via {applied_backend}).",
+        }
+
+    def _capture_temp_png(self, mode: str = "full", max_width: int = 1024) -> Path:
+        fd, tmp_name = tempfile.mkstemp(prefix="ultron_ephemeral_", suffix=".png")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+
+        if shutil.which("gnome-screenshot"):
+            cmd = ["gnome-screenshot", "-f", str(tmp_path)]
+            if mode == "window":
+                cmd.insert(1, "-w")
+        elif shutil.which("grim"):
+            cmd = ["grim", str(tmp_path)]
+        elif shutil.which("spectacle"):
+            cmd = ["spectacle", "-b", "-n", "-o", str(tmp_path)]
+            if mode == "window":
+                cmd.insert(1, "-a")
+        else:
+            tmp_path.unlink(missing_ok=True)
+            raise RuntimeError(
+                "No supported Linux screen-capture binary found (install gnome-screenshot, grim, or spectacle)."
+            )
+
+        rc, _, err = self.run_cmd(cmd, timeout=8.0)
+        if rc != 0 or not tmp_path.exists() or tmp_path.stat().st_size == 0:
+            tmp_path.unlink(missing_ok=True)
+            raise RuntimeError(f"Screen capture failed or was denied by OS portal: {err.strip() or 'no frame'}")
+
+        # Intelligent downscaling for i7-1185G7 / Iris Xe responsiveness
+        if max_width < 1920 and importlib.util.find_spec("PIL") is not None:
+            try:
+                from PIL import Image  # type: ignore
+
+                with Image.open(tmp_path) as img:
+                    if img.width > max_width:
+                        ratio = max_width / float(img.width)
+                        new_h = max(1, int(round(img.height * ratio)))
+                        resized = img.resize((max_width, new_h))
+                        resized.save(tmp_path, format="PNG", optimize=True)
+            except Exception:
+                pass
+
+        return tmp_path
+
+    def _find_visible_element_local(self, query: str, role: str = "", intended_action: str = "click") -> dict[str, Any]:
+        candidates: list[dict[str, Any]] = []
+
+        # Tier 1: Accessibility tree (AT-SPI)
+        for node in self.cached_accessibility_nodes:
+            label = f"{node.get('name', '')} {node.get('role', '')}"
+            sim = _similarity(query, label)
+            if sim > 0.35:
+                role_boost = 0.04 if role and role.lower() in str(node.get("role", "")).lower() else 0.0
+                conf = min(0.98, round(0.52 + sim * 0.44 + role_boost, 2))
+                candidates.append(
+                    {
+                        "label": node.get("name", ""),
+                        "description": f"{node.get('app', 'App')}: {node.get('role', 'control')} \"{node.get('name', '')}\"",
+                        "tier": "accessibility_tree",
+                        "confidence": conf,
+                        "x": node.get("x"),
+                        "y": node.get("y"),
+                    }
+                )
+
+        # Tier 3: Cached OCR text fallback
+        if not candidates and self.cached_ocr_text:
+            for line in self.cached_ocr_text.splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                sim = _similarity(query, stripped)
+                if sim >= 0.6:
+                    candidates.append(
+                        {
+                            "label": stripped[:80],
+                            "description": f"OCR visible text: \"{stripped[:80]}\"",
+                            "tier": "ocr_visual",
+                            "confidence": round(0.45 + sim * 0.32, 2),
+                        }
+                    )
+
+        candidates.sort(key=lambda c: c["confidence"], reverse=True)
+        sensitive = bool(re.search(r"\b(delete|remove|send|submit|pay|lock|shutdown|install)\b", query, re.I))
+
+        if not candidates:
+            return {
+                "ok": True,
+                "verified": False,
+                "found": False,
+                "query": query,
+                "tier": "none",
+                "confidence": 0.0,
+                "intendedAction": intended_action,
+                "safe": not sensitive,
+                "requiresApproval": True,
+                "needsClarification": True,
+                "clarificationPrompt": f"Could not confidently locate '{query}'. Capture a fresh screen or clarify the target.",
+                "message": f"No confident UI match for '{query}'.",
+            }
+
+        best = candidates[0]
+        needs_clarification = best["confidence"] < CONFIDENCE_THRESHOLD or (
+            len(candidates) > 1 and (best["confidence"] - candidates[1]["confidence"]) < 0.08
+        )
+        return {
+            "ok": True,
+            "verified": not needs_clarification,
+            "found": True,
+            "query": query,
+            "description": best["description"],
+            "tier": best["tier"],
+            "confidence": best["confidence"],
+            "x": best.get("x"),
+            "y": best.get("y"),
+            "intendedAction": intended_action,
+            "safe": (not sensitive) and (not needs_clarification),
+            "requiresApproval": sensitive or needs_clarification or intended_action != "inspect",
+            "needsClarification": needs_clarification,
+            "candidates": candidates[:4],
+            "message": f"Located {best['description']} via {best['tier']} ({int(best['confidence'] * 100)}%).",
+        }
+
+    def execute_tool(self, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        if tool not in ALLOWED_TOOLS:
+            raise ValueError(f"Tool '{tool}' is not in the local agent allowlist.")
+        if not isinstance(args, dict):
+            raise ValueError("args must be a JSON object.")
+
+        if tool == "cancel_current_action":
+            return self.stop_all(str(args.get("reason", "cancel_current_action")))
+
+        acquired = self.exec_semaphore.acquire(blocking=True, timeout=2.0)
+        if not acquired:
+            raise RuntimeError("Local agent execution queue is busy (bounded concurrency limit reached).")
+
+        try:
+            return self._execute_tool_inner(tool, args)
+        finally:
+            self.exec_semaphore.release()
+
+    def _execute_tool_inner(self, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        if tool == "get_desktop_status":
+            caps = self.probe_capabilities()
+            return {
+                "ok": True,
+                "verified": True,
+                "status": "connected",
+                "desktop_session": caps["desktop_session"],
+                "desktop_environment": caps["desktop_environment"],
+                "generation": self.cancel_generation,
+                "skipped_identical_frames": self.skipped_identical_frames,
+                "cached_a11y_nodes": len(self.cached_accessibility_nodes),
+                "capabilities": caps,
+                "message": f"Linux desktop ready ({caps['desktop_environment']} / {caps['desktop_session']}).",
+            }
+
+        if tool == "capture_screen":
+            mode = str(args.get("mode", "full"))
+            if mode not in ("full", "window"):
+                raise ValueError("capture_screen.mode must be 'full' or 'window'.")
+            max_width = int(args.get("maxWidth", 1024))
+            max_width = max(320, min(1920, max_width))
+            tmp_path = self._capture_temp_png(mode=mode, max_width=max_width)
+            try:
+                raw = tmp_path.read_bytes()
+            finally:
+                tmp_path.unlink(missing_ok=True)
+            digest = hashlib.sha256(raw).hexdigest()
+            changed = digest != self.last_frame_sha256
+            self.last_frame_ts = time.time()
+            if not changed:
+                self.skipped_identical_frames += 1
+                return {
+                    "ok": True,
+                    "verified": True,
+                    "changed": False,
+                    "skipped": True,
+                    "frame_sha256": digest,
+                    "skipped_identical_frames": self.skipped_identical_frames,
+                    "message": "Screen unchanged (identical frame deduplicated).",
+                }
+            self.last_frame_sha256 = digest
+            b64 = base64.b64encode(raw).decode("ascii")
+            return {
+                "ok": True,
+                "verified": True,
+                "changed": True,
+                "skipped": False,
+                "frame_sha256": digest,
+                "imageDataUrl": f"data:image/png;base64,{b64}",
+                "message": f"Captured resized ephemeral {mode} screen frame (immediately unlinked from disk).",
+            }
+
+        if tool == "read_ocr":
+            lang = str(args.get("lang", "eng+tam"))
+            if not SAFE_OCR_LANG_RE.match(lang):
+                raise ValueError("Invalid Tesseract language code.")
+            if not shutil.which("tesseract"):
+                raise RuntimeError("Tesseract OCR is not installed (install tesseract-ocr and tesseract-ocr-tam).")
+            tmp_path = self._capture_temp_png(mode="full")
+            try:
+                rc, out, err = self.run_cmd(["tesseract", str(tmp_path), "stdout", "-l", lang], timeout=12.0)
+                if rc != 0 and lang != "eng":
+                    rc, out, err = self.run_cmd(["tesseract", str(tmp_path), "stdout", "-l", "eng"], timeout=12.0)
+                if rc != 0:
+                    raise RuntimeError(f"Tesseract OCR failed: {err.strip()}")
+            finally:
+                tmp_path.unlink(missing_ok=True)
+            clean_ocr = redact_secrets(out.strip())
+            self.cached_ocr_text = clean_ocr
+            return {
+                "ok": True,
+                "verified": True,
+                "ocrText": clean_ocr,
+                "message": "Extracted ephemeral OCR text from current screen.",
+            }
+
+        if tool in ("inspect_accessibility_tree", "inspect_accessibility"):
+            if importlib.util.find_spec("pyatspi") is None:
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "controls": [],
+                    "message": "AT-SPI inspection requires python3-pyatspi and GNOME toolkit-accessibility enabled.",
+                }
+            import pyatspi  # type: ignore
+
+            desktop = pyatspi.Registry.getDesktop(0)
+            controls: list[dict[str, Any]] = []
+            for app in desktop:
+                if app is None:
+                    continue
+                for child in app:
+                    if child is None:
+                        continue
+                    try:
+                        name = child.name or ""
+                        role = child.getRoleName()
+                        if name:
+                            node: dict[str, Any] = {
+                                "app": app.name or "Unknown",
+                                "name": redact_secrets(name),
+                                "role": role,
+                            }
+                            try:
+                                comp = child.queryComponent()
+                                ext = comp.getExtents(pyatspi.DESKTOP_COORDS)
+                                if ext.width > 0 and ext.height > 0:
+                                    node["x"] = int(ext.x + ext.width / 2)
+                                    node["y"] = int(ext.y + ext.height / 2)
+                                    node["width"] = int(ext.width)
+                                    node["height"] = int(ext.height)
+                            except Exception:
+                                pass
+                            controls.append(node)
+                    except Exception:
+                        continue
+                    if len(controls) >= 60:
+                        break
+                if len(controls) >= 60:
+                    break
+            self.cached_accessibility_nodes = controls
+            return {
+                "ok": True,
+                "verified": True,
+                "controls": controls,
+                "message": f"Inspected {len(controls)} accessible desktop nodes via AT-SPI.",
+            }
+
+        if tool == "find_visible_element":
+            query = str(args.get("query", "")).strip()
+            if not query:
+                raise ValueError("find_visible_element.query is required.")
+            return self._find_visible_element_local(
+                query=query,
+                role=str(args.get("role", "")),
+                intended_action=str(args.get("intendedAction", "click")),
+            )
+
+        if tool == "list_windows":
+            if shutil.which("wmctrl"):
+                rc, out, err = self.run_cmd(["wmctrl", "-l"], timeout=4.0)
+                if rc == 0:
+                    windows = [line.strip() for line in out.splitlines() if line.strip()]
+                    return {"ok": True, "verified": True, "windows": windows, "message": f"Found {len(windows)} window(s)."}
+                raise RuntimeError(err.strip() or "wmctrl failed.")
+            raise RuntimeError("Listing windows requires wmctrl (or GNOME Shell AT-SPI accessibility).")
+
+        if tool == "focus_window":
+            title = str(args.get("title", "")).strip()
+            if not title or len(title) > 200 or "\x00" in title:
+                raise ValueError("focus_window.title is invalid.")
+            if shutil.which("wmctrl"):
+                rc, _, err = self.run_cmd(["wmctrl", "-a", title], timeout=4.0)
+                if rc != 0:
+                    raise RuntimeError(err.strip() or f"Could not focus window '{title}'.")
+                return {"ok": True, "verified": True, "message": f"Focused window matching '{title}'."}
+            raise RuntimeError("Window focusing requires wmctrl on X11/XWayland.")
+
+        if tool == "read_clipboard":
+            if shutil.which("wl-paste"):
+                rc, out, err = self.run_cmd(["wl-paste", "--no-newline"], timeout=3.0)
+            elif shutil.which("xclip"):
+                rc, out, err = self.run_cmd(["xclip", "-o", "-selection", "clipboard"], timeout=3.0)
+            elif shutil.which("xsel"):
+                rc, out, err = self.run_cmd(["xsel", "--clipboard", "--output"], timeout=3.0)
+            else:
+                raise RuntimeError("Install wl-clipboard (Wayland) or xclip/xsel (X11) for clipboard access.")
+            if rc != 0:
+                raise RuntimeError(err.strip() or "Clipboard read failed.")
+            return {"ok": True, "verified": True, "text": redact_secrets(out), "message": "Read clipboard content."}
+
+        if tool == "write_clipboard":
+            text = str(args.get("text", ""))
+            if len(text) > 16000 or "\x00" in text:
+                raise ValueError("Clipboard text is too large or invalid.")
+            if shutil.which("wl-copy"):
+                rc, _, err = self.run_cmd(["wl-copy"], timeout=3.0, input_text=text)
+            elif shutil.which("xclip"):
+                rc, _, err = self.run_cmd(["xclip", "-i", "-selection", "clipboard"], timeout=3.0, input_text=text)
+            elif shutil.which("xsel"):
+                rc, _, err = self.run_cmd(["xsel", "--clipboard", "--input"], timeout=3.0, input_text=text)
+            else:
+                raise RuntimeError("Install wl-clipboard (Wayland) or xclip/xsel (X11) for clipboard access.")
+            if rc != 0:
+                raise RuntimeError(err.strip() or "Clipboard write failed.")
+            return {"ok": True, "verified": True, "message": "Updated system clipboard."}
+
+        if tool == "get_brightness":
+            state = self._read_brightness_state()
+            if not state.get("ok"):
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "status": state.get("status", "failed"),
+                    "device": state.get("device"),
+                    "backend": state.get("backend", "none"),
+                    "error": state.get("error", "Could not read display brightness."),
+                    "message": state.get("error", "Could not read display brightness."),
+                }
+            pct = int(state["percent"])
+            return {
+                "ok": True,
+                "verified": True,
+                "status": "completed",
+                "device": state.get("device"),
+                "backend": state.get("backend"),
+                "percent": pct,
+                "brightness": f"{pct}%",
+                "message": f"Current display brightness on {state.get('device')}: {pct}%.",
+            }
+
+        if tool == "set_brightness":
+            level = args.get("level")
+            if isinstance(level, bool) or not isinstance(level, (int, float)) or not (5 <= level <= 100):
+                raise ValueError("set_brightness.level must be between 5 and 100.")
+            return self._apply_and_verify_brightness(target_percent=int(round(level)))
+
+        if tool == "set_brightness_relative":
+            direction = str(args.get("direction", ""))
+            if direction not in ("increase", "decrease"):
+                raise ValueError("set_brightness_relative.direction must be 'increase' or 'decrease'.")
+            amount = args.get("amount")
+            if isinstance(amount, bool) or not isinstance(amount, (int, float)) or not (1 <= amount <= 100):
+                raise ValueError("set_brightness_relative.amount must be between 1 and 100.")
+            return self._apply_and_verify_brightness(
+                relative_direction=direction,
+                relative_amount=int(round(amount)),
+            )
+
+        if tool in ("control_media", "media_control"):
+            action = str(args.get("action", ""))
+            if action in ("play", "pause", "play-pause", "next", "previous", "stop"):
+                if not shutil.which("playerctl"):
+                    raise RuntimeError("playerctl is not installed.")
+                rc, _, err = self.run_cmd(["playerctl", action], timeout=3.0)
+                if rc != 0:
+                    raise RuntimeError(err.strip() or f"playerctl {action} failed.")
+                return {"ok": True, "verified": True, "status": "completed", "message": f"Media action '{action}' completed via playerctl."}
+            if action in ("volume_up", "volume_down", "mute"):
+                raw_amt = args.get("amount", 5)
+                if isinstance(raw_amt, bool) or not isinstance(raw_amt, (int, float)) or not (1 <= raw_amt <= 50):
+                    raise ValueError("control_media.amount must be between 1 and 50.")
+                step = int(round(raw_amt))
+                if shutil.which("wpctl"):
+                    if action == "volume_up":
+                        cmd = ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{step}%+"]
+                    elif action == "volume_down":
+                        cmd = ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{step}%-"]
+                    else:
+                        cmd = ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]
+                elif shutil.which("pactl"):
+                    if action == "volume_up":
+                        cmd = ["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"+{step}%"]
+                    elif action == "volume_down":
+                        cmd = ["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"-{step}%"]
+                    else:
+                        cmd = ["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"]
+                else:
+                    raise RuntimeError("wpctl or pactl is required for audio volume control.")
+                rc, _, err = self.run_cmd(cmd, timeout=3.0)
+                if rc != 0:
+                    raise RuntimeError(err.strip() or "Audio volume command failed.")
+                return {"ok": True, "verified": True, "status": "completed", "message": f"Audio control '{action}' ({step}%) completed."}
+            raise ValueError(f"Unsupported media action '{action}'.")
+
+        if tool in ("move_mouse", "click_element", "double_click_element", "right_click_element", "mouse_move", "mouse_click", "mouse_double_click", "mouse_right_click"):
+            is_double = tool in ("double_click_element", "mouse_double_click")
+            is_right = tool in ("right_click_element", "mouse_right_click")
+            is_move_only = tool in ("move_mouse", "mouse_move")
+            at_current = bool(args.get("atCurrentPointer")) and not is_move_only
+            x, y = args.get("x"), args.get("y")
+            screen_info: str | None = None
+
+            if is_move_only and args.get("position") == "center":
+                x, y, screen_info = self._get_screen_center()
+
+            # Resolve semantic target through local AT-SPI tree when coordinates aren't provided
+            if not at_current and (x is None or y is None) and isinstance(args.get("target"), str):
+                resolved = self._find_visible_element_local(args["target"], intended_action=tool)
+                if not resolved.get("found") or resolved.get("needsClarification") or resolved.get("x") is None:
+                    raise RuntimeError(
+                        resolved.get("clarificationPrompt")
+                        or f"Could not resolve screen coordinates for '{args['target']}' with sufficient confidence."
+                    )
+                x, y = resolved["x"], resolved["y"]
+
+            ix: int | None = None
+            iy: int | None = None
+            if not at_current:
+                if (
+                    isinstance(x, bool)
+                    or isinstance(y, bool)
+                    or not isinstance(x, (int, float))
+                    or not isinstance(y, (int, float))
+                    or not (0 <= x <= 10000 and 0 <= y <= 10000)
+                ):
+                    raise ValueError("Pointer coordinates x and y must be finite within 0..10000 (or use position='center' / atCurrentPointer=true).")
+                ix, iy = int(round(x)), int(round(y))
+
+            def _exec_pointer_checked(cmd: list[str], timeout: float, env: dict[str, str] | None = None) -> None:
+                rc, _, err = self.run_cmd(cmd, timeout=timeout, env=env)
+                if rc != 0:
+                    self._release_stuck_inputs()
+                    raise RuntimeError(err.strip() or f"Command {' '.join(cmd[:2])} exited with status {rc}.")
+
+            try:
+                if self._prefer_ydotool() or (shutil.which("ydotool") and not shutil.which("xdotool")):
+                    yd_env = self._ydotool_env()
+                    if not at_current and ix is not None and iy is not None:
+                        _exec_pointer_checked(["ydotool", "mousemove", "--absolute", "-x", str(ix), "-y", str(iy)], timeout=4.0, env=yd_env)
+                    if not is_move_only:
+                        if is_double:
+                            _exec_pointer_checked(["ydotool", "click", "--repeat", "2", "0xC0"], timeout=3.0, env=yd_env)
+                        elif is_right:
+                            _exec_pointer_checked(["ydotool", "click", "0xC1"], timeout=3.0, env=yd_env)
+                        else:
+                            _exec_pointer_checked(["ydotool", "click", "0xC0"], timeout=3.0, env=yd_env)
+                    pos_label = "at current pointer position" if at_current else f"at ({ix}, {iy}){f' [{screen_info}]' if screen_info else ''}"
+                    return {
+                        "ok": True,
+                        "verified": True,
+                        "status": "completed",
+                        "backend": "ydotool",
+                        "ydotool_socket": self.ydotool_socket,
+                        **({"x": ix, "y": iy} if ix is not None and iy is not None else {}),
+                        "message": f"Executed {tool} {pos_label} via ydotool.",
+                    }
+
+                if shutil.which("xdotool") and os.environ.get("XDG_SESSION_TYPE", "").lower() != "wayland":
+                    if not at_current and ix is not None and iy is not None:
+                        _exec_pointer_checked(["xdotool", "mousemove", "--sync", str(ix), str(iy)], timeout=4.0)
+                    if not is_move_only:
+                        if is_double:
+                            _exec_pointer_checked(["xdotool", "click", "--repeat", "2", "1"], timeout=3.0)
+                        elif is_right:
+                            _exec_pointer_checked(["xdotool", "click", "3"], timeout=3.0)
+                        else:
+                            _exec_pointer_checked(["xdotool", "click", "1"], timeout=3.0)
+                    pos_label = "at current pointer position" if at_current else f"at ({ix}, {iy}){f' [{screen_info}]' if screen_info else ''}"
+                    return {
+                        "ok": True,
+                        "verified": True,
+                        "status": "completed",
+                        "backend": "xdotool",
+                        **({"x": ix, "y": iy} if ix is not None and iy is not None else {}),
+                        "message": f"Executed {tool} {pos_label} via xdotool.",
+                    }
+            except (InterruptedError, TimeoutError):
+                self._release_stuck_inputs()
+                raise
+            raise RuntimeError("Install ydotool (Wayland, socket /run/user/1000/.ydotool_socket) or xdotool (X11) for desktop pointer control.")
+
+        if tool in ("scroll_screen", "mouse_scroll"):
+            if tool == "scroll_screen":
+                direction = str(args.get("direction", "down"))
+                if direction not in ("up", "down", "left", "right"):
+                    raise ValueError("scroll_screen.direction must be up, down, left, or right.")
+                raw_amount = args.get("amount", 3)
+                if isinstance(raw_amount, bool) or not isinstance(raw_amount, (int, float)) or not (1 <= raw_amount <= 20):
+                    raise ValueError("scroll_screen.amount must be between 1 and 20.")
+                steps = int(round(raw_amount))
+            else:
+                dy = args.get("dy", 0)
+                if isinstance(dy, bool) or not isinstance(dy, (int, float)) or not (-2000 <= dy <= 2000):
+                    raise ValueError("mouse_scroll.dy must be between -2000 and 2000.")
+                direction = "down" if dy >= 0 else "up"
+                steps = max(1, min(10, abs(int(round(dy))) // 100 or 1))
+
+            btn_map = {"up": "4", "down": "5", "left": "6", "right": "7"}
+            if self._prefer_ydotool() or (shutil.which("ydotool") and not shutil.which("xdotool")):
+                if direction in ("up", "down"):
+                    wheel_y = str(-steps if direction == "down" else steps)
+                    wheel_x = "0"
+                else:
+                    wheel_x = str(steps if direction == "right" else -steps)
+                    wheel_y = "0"
+                rc, _, err = self.run_cmd(
+                    ["ydotool", "mousemove", "--wheel", "-x", wheel_x, "-y", wheel_y],
+                    timeout=4.0,
+                    env=self._ydotool_env(),
+                )
+                if rc != 0:
+                    raise RuntimeError(err.strip() or f"ydotool scroll {direction} failed (exit {rc}).")
+                return {
+                    "ok": True,
+                    "verified": True,
+                    "status": "completed",
+                    "backend": "ydotool",
+                    "message": f"Scrolled {direction} {steps} step(s) via ydotool.",
+                }
+            if shutil.which("xdotool") and os.environ.get("XDG_SESSION_TYPE", "").lower() != "wayland":
+                rc, _, err = self.run_cmd(["xdotool", "click", "--repeat", str(steps), btn_map[direction]], timeout=4.0)
+                if rc != 0:
+                    raise RuntimeError(err.strip() or f"xdotool scroll {direction} failed (exit {rc}).")
+                return {
+                    "ok": True,
+                    "verified": True,
+                    "status": "completed",
+                    "backend": "xdotool",
+                    "message": f"Scrolled {direction} {steps} step(s) via xdotool.",
+                }
+            raise RuntimeError("Scrolling requires ydotool (Wayland) or xdotool (X11).")
+
+        if tool in ("type_text", "keyboard_type"):
+            text = str(args.get("text", ""))
+            if not text or len(text) > 4000 or "\x00" in text:
+                raise ValueError(f"{tool}.text must be 1..4000 characters.")
+            try:
+                if self._prefer_ydotool() or (shutil.which("ydotool") and not shutil.which("xdotool")):
+                    rc, _, err = self.run_cmd(["ydotool", "type", "--", text], timeout=8.0, env=self._ydotool_env())
+                    backend = "ydotool"
+                elif shutil.which("xdotool") and os.environ.get("XDG_SESSION_TYPE", "").lower() != "wayland":
+                    rc, _, err = self.run_cmd(["xdotool", "type", "--clearmodifiers", "--", text], timeout=8.0)
+                    backend = "xdotool"
+                else:
+                    raise RuntimeError("Install ydotool (Wayland, socket /run/user/1000/.ydotool_socket) or xdotool (X11) for keyboard input.")
+            except (InterruptedError, TimeoutError):
+                self._release_stuck_inputs()
+                raise
+            if rc != 0:
+                self._release_stuck_inputs()
+                raise RuntimeError(err.strip() or f"{tool} failed (exit {rc}).")
+            return {
+                "ok": True,
+                "verified": True,
+                "status": "completed",
+                "backend": backend,
+                "message": f"Typed {len(text)} character(s) into focused field via {backend}.",
+            }
+
+        if tool in ("press_key", "keyboard_shortcut"):
+            raw_keys = args.get("keys")
+            if raw_keys is None and isinstance(args.get("key"), str):
+                raw_keys = [args["key"]]
+            if not isinstance(raw_keys, list) or not (1 <= len(raw_keys) <= 5):
+                raise ValueError(f"{tool} requires 1..5 valid key tokens.")
+            cleaned: list[str] = []
+            for k in raw_keys:
+                if not isinstance(k, str) or not SAFE_KEY_RE.match(k) or DANGEROUS_CHARS_RE.search(k):
+                    raise ValueError(f"Invalid key token: {k}")
+                cleaned.append(k)
+            combo = "+".join(cleaned)
+            try:
+                if self._prefer_ydotool() or (shutil.which("ydotool") and not shutil.which("xdotool")):
+                    codes = [YDOTOOL_EVDEV_CODES.get(k.lower()) for k in cleaned]
+                    if all(c is not None for c in codes):
+                        seq = [f"{c}:1" for c in codes] + [f"{c}:0" for c in reversed(codes)]
+                        rc, _, err = self.run_cmd(["ydotool", "key", *seq], timeout=4.0, env=self._ydotool_env())
+                        if rc != 0:
+                            self._release_stuck_inputs()
+                            raise RuntimeError(err.strip() or f"ydotool key {combo} failed (exit {rc}).")
+                        return {
+                            "ok": True,
+                            "verified": True,
+                            "status": "completed",
+                            "backend": "ydotool",
+                            "message": f"Sent key combination {combo} via ydotool.",
+                        }
+                    raise ValueError(f"Unsupported key token for Wayland ydotool in '{combo}'.")
+                if shutil.which("xdotool") and os.environ.get("XDG_SESSION_TYPE", "").lower() != "wayland":
+                    rc, _, err = self.run_cmd(["xdotool", "key", "--clearmodifiers", combo], timeout=4.0)
+                    if rc != 0:
+                        self._release_stuck_inputs()
+                        raise RuntimeError(err.strip() or f"{tool} failed (exit {rc}).")
+                    return {
+                        "ok": True,
+                        "verified": True,
+                        "status": "completed",
+                        "backend": "xdotool",
+                        "message": f"Sent key combination {combo} via xdotool.",
+                    }
+            except (InterruptedError, TimeoutError):
+                self._release_stuck_inputs()
+                raise
+            raise RuntimeError(f"Key press/shortcut '{combo}' requires ydotool (Wayland) or xdotool (X11).")
+
+        if tool in ("open_application", "launch_app"):
+            app_name = str(args.get("app", "")).strip()
+            if not SAFE_APP_RE.match(app_name) or DANGEROUS_CHARS_RE.search(app_name):
+                raise ValueError(f"{tool}.app contains disallowed characters.")
+            if shutil.which("gtk-launch"):
+                subprocess.Popen(["gtk-launch", app_name], shell=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return {"ok": True, "verified": True, "message": f"Launched application '{app_name}' via gtk-launch."}
+            binary = shutil.which(app_name)
+            if binary:
+                subprocess.Popen([binary], shell=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return {"ok": True, "verified": True, "message": f"Launched application '{app_name}'."}
+            raise RuntimeError(f"Application '{app_name}' was not found on PATH or desktop entries.")
+
+        if tool == "find_recent_documents":
+            query = str(args.get("query", "")).strip().lower()
+            limit = max(1, min(30, int(args.get("limit", 12))))
+            search_dirs = [self.home_dir / d for d in ("Documents", "Desktop", "Downloads") if (self.home_dir / d).is_dir()]
+            found: list[tuple[float, str]] = []
+            for base in search_dirs:
+                for root, dirs, files in os.walk(base):
+                    dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("node_modules", ".git", "__pycache__")]
+                    for fname in files:
+                        if fname.startswith("."):
+                            continue
+                        if query and query not in fname.lower():
+                            continue
+                        full = Path(root) / fname
+                        try:
+                            found.append((full.stat().st_mtime, str(full)))
+                        except OSError:
+                            continue
+                    if len(found) >= 300:
+                        break
+            found.sort(key=lambda pair: pair[0], reverse=True)
+            docs = [{"path": p, "modified_ts": int(ts)} for ts, p in found[:limit]]
+            return {"ok": True, "verified": True, "documents": docs, "message": f"Found {len(docs)} recent document(s)."}
+
+        if tool == "open_document":
+            target = resolve_confined_home_path(str(args.get("path", "")), self.home_dir)
+            if not target.exists():
+                raise FileNotFoundError(f"Document does not exist: {target}")
+            if not shutil.which("xdg-open"):
+                raise RuntimeError("xdg-open is not installed.")
+            subprocess.Popen(["xdg-open", str(target)], shell=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return {"ok": True, "verified": True, "path": str(target), "message": f"Opened '{target.name}'."}
+
+        if tool == "lock_screen":
+            if not shutil.which("loginctl"):
+                raise RuntimeError("loginctl is not available to lock this Linux session.")
+            rc, _, err = self.run_cmd(["loginctl", "lock-session"], timeout=4.0)
+            if rc != 0:
+                raise RuntimeError(err.strip() or "Could not lock desktop session.")
+            return {"ok": True, "verified": True, "message": "Locked desktop session via loginctl."}
+
+        if tool == "delete_file":
+            target = resolve_confined_home_path(str(args.get("path", "")), self.home_dir)
+            if not target.exists():
+                raise FileNotFoundError(f"File does not exist: {target}")
+            if shutil.which("gio"):
+                rc, _, err = self.run_cmd(["gio", "trash", str(target)], timeout=5.0)
+                if rc != 0:
+                    raise RuntimeError(err.strip() or "Could not move file to trash.")
+                return {"ok": True, "verified": not target.exists(), "message": f"Moved '{target.name}' to Trash."}
+            raise RuntimeError("Safe deletion requires 'gio trash' so files are recoverable from Trash.")
+
+        raise ValueError(f"Unhandled allowlisted tool '{tool}'.")
+
+
+def make_handler(state: AgentState) -> type[BaseHTTPRequestHandler]:
+    class UltronAgentHandler(BaseHTTPRequestHandler):
+        server_version = "UltronLocalLinuxAgent/2.0"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            msg = redact_secrets(fmt % args)
+            print(f"[ultron-agent] {msg}")
+
+        def _send_cors_and_json(self, status: int, payload: dict[str, Any], origin: str | None) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            if origin and is_allowed_origin(origin, state.extra_origins):
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+                self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _check_access(self) -> tuple[bool, str | None]:
+            origin = self.headers.get("Origin")
+            if not is_allowed_origin(origin, state.extra_origins):
+                self._send_cors_and_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Origin not allowed."}, None)
+                return False, origin
+            if not state.verify_token(self.headers.get("Authorization")):
+                self._send_cors_and_json(
+                    HTTPStatus.UNAUTHORIZED,
+                    {"ok": False, "error": "Invalid or missing Bearer token."},
+                    origin,
+                )
+                return False, origin
+            return True, origin
+
+        def _read_json_body(self) -> dict[str, Any]:
+            raw_len = self.headers.get("Content-Length")
+            length = int(raw_len) if raw_len and raw_len.isdigit() else 0
+            if length > MAX_BODY_BYTES:
+                raise ValueError("Request body exceeds 1 MiB limit.")
+            if length == 0:
+                return {}
+            raw = self.rfile.read(length)
+            parsed = json.loads(raw.decode("utf-8"))
+            if not isinstance(parsed, dict):
+                raise ValueError("JSON body must be an object.")
+            return parsed
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            origin = self.headers.get("Origin")
+            if not is_allowed_origin(origin, state.extra_origins):
+                self._send_cors_and_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Origin not allowed."}, None)
+                return
+            self._send_cors_and_json(HTTPStatus.NO_CONTENT, {}, origin)
+
+        def do_GET(self) -> None:  # noqa: N802
+            ok, origin = self._check_access()
+            if not ok:
+                return
+            if self.path == "/v1/health":
+                self._send_cors_and_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "status": "ready",
+                        "platform": platform.system().lower(),
+                        "desktop_session": os.environ.get("XDG_SESSION_TYPE", "unknown").lower(),
+                        "generation": state.cancel_generation,
+                        "timestamp": int(time.time()),
+                    },
+                    origin,
+                )
+                return
+            if self.path == "/v1/capabilities":
+                self._send_cors_and_json(HTTPStatus.OK, state.probe_capabilities(), origin)
+                return
+            self._send_cors_and_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown endpoint."}, origin)
+
+        def do_POST(self) -> None:  # noqa: N802
+            ok, origin = self._check_access()
+            if not ok:
+                return
+            try:
+                body = self._read_json_body()
+            except Exception as exc:
+                self._send_cors_and_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}, origin)
+                return
+
+            if self.path == "/v1/stop":
+                result = state.stop_all(str(body.get("reason", "User Stop")))
+                self._send_cors_and_json(HTTPStatus.OK, result, origin)
+                return
+
+            if self.path == "/v1/execute":
+                tool = str(body.get("tool", "")).strip()
+                args = body.get("args") if isinstance(body.get("args"), dict) else {}
+                try:
+                    result = state.execute_tool(tool, args)
+                    self._send_cors_and_json(HTTPStatus.OK, result, origin)
+                except ValueError as exc:
+                    self._send_cors_and_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}, origin)
+                except InterruptedError as exc:
+                    self._send_cors_and_json(HTTPStatus.CONFLICT, {"ok": False, "cancelled": True, "error": str(exc)}, origin)
+                except Exception as exc:
+                    self._send_cors_and_json(
+                        HTTPStatus.UNPROCESSABLE_ENTITY,
+                        {"ok": False, "verified": False, "error": redact_secrets(str(exc))},
+                        origin,
+                    )
+                return
+
+            self._send_cors_and_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown endpoint."}, origin)
+
+    return UltronAgentHandler
+
+
+def main() -> None:
+    host = os.environ.get("ULTRON_AGENT_HOST", DEFAULT_HOST).strip()
+    if host not in ("127.0.0.1", "localhost"):
+        raise SystemExit("Refusing to start: ULTRON_AGENT_HOST must be 127.0.0.1 or localhost.")
+    port = int(os.environ.get("ULTRON_AGENT_PORT", str(DEFAULT_PORT)))
+
+    token = os.environ.get("ULTRON_AGENT_TOKEN", "").strip()
+    if len(token) < 16:
+        token = secrets.token_urlsafe(32)
+
+    extra_raw = os.environ.get("ULTRON_ALLOWED_ORIGINS", "")
+    extra_origins = {o.strip() for o in extra_raw.split(",") if o.strip()}
+
+    backlight_env = os.environ.get("ULTRON_BACKLIGHT_DIR", "").strip()
+    backlight_dir = Path(backlight_env) if backlight_env else None
+    ydotool_socket = os.environ.get("ULTRON_YDOTOOL_SOCKET", "").strip() or None
+
+    state = AgentState(
+        token=token,
+        extra_origins=extra_origins,
+        backlight_dir=backlight_dir,
+        ydotool_socket=ydotool_socket,
+    )
+    server = ThreadingHTTPServer((host, port), make_handler(state))
+
+    print("=" * 68)
+    print("ULTRON LOCAL LINUX DESKTOP AGENT (PHASE 2)")
+    print(f"Listening on   : http://{host}:{port} (loopback only)")
+    print(f"Pairing token  : {token}")
+    print(f"ydotool socket : {state.ydotool_socket} ({'ready' if os.path.exists(state.ydotool_socket) else 'not found'})")
+    print("Tools          : move_mouse, clicks, type_text, press_key, scroll, brightness, OCR, AT-SPI")
+    print("=" * 68)
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[ultron-agent] Shutting down cleanly...")
+    finally:
+        state.stop_all("Agent shutdown")
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

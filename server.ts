@@ -2,6 +2,8 @@ import path from 'path';
 import { createRequire } from 'module';
 import { pathToFileURL } from 'url';
 import express, { type Request, type Response } from 'express';
+import { createCompanionRuntime } from './server/companionRouter.ts';
+import { analyzeScreenFrame, isGeminiConfigured } from './server/gemini.ts';
 
 const PORT = 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -185,6 +187,28 @@ const pendingApprovals: Array<Record<string, unknown>> = [];
 let sentinelLook: 'orb' | 'humanoid' = 'orb';
 let interruptGeneration = 0;
 
+interface UltronActionRecord {
+  ts: number;
+  channel: string;
+  tool: string;
+  args: string;
+  result: string;
+}
+
+const ultronActions: UltronActionRecord[] = [];
+const ultronEventQueue: Array<{ id: string; text: string; created_at: number }> = [];
+
+function recordUltronAction(tool: string, args: Record<string, unknown>, result: string, channel = 'voice') {
+  ultronActions.unshift({
+    ts: nowSec(),
+    channel,
+    tool,
+    args: JSON.stringify(args),
+    result,
+  });
+  if (ultronActions.length > 100) ultronActions.length = 100;
+}
+
 function computeSavings() {
   const promptK = stats.total_prompt_tokens / 1_000_000;
   const compK = stats.total_completion_tokens / 1_000_000;
@@ -253,6 +277,16 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '10mb' }));
   app.use(express.urlencoded({ extended: true }));
+
+  // Shared Companion + Local Linux Desktop Agent execution bridge
+  const companion = createCompanionRuntime({
+    getInterruptGeneration: () => interruptGeneration,
+    bumpInterruptGeneration: () => {
+      interruptGeneration += 1;
+      return interruptGeneration;
+    },
+    recordUltronAction,
+  });
 
   // Health
   app.get('/health', (_req, res) => {
@@ -851,24 +885,58 @@ async function startServer() {
 
   // Speech & Ultron HUD endpoints
   app.get('/v1/speech/health', (_req, res) => {
-    res.json({ available: false, backend: 'browser', reason: 'Use browser speech recognition in web preview' });
+    res.json({
+      available: true,
+      backend: 'browser',
+      reason: 'Browser continuous speech recognition active (configure local Whisper for offline STT)',
+    });
   });
 
   app.get('/v1/speech/tts/health', (_req, res) => {
-    res.json({ available: false, backend: 'browser', reason: 'Use browser speech synthesis in web preview' });
+    res.json({
+      available: true,
+      backend: 'browser',
+      reason: 'Browser neural speech synthesis active (configure Kokoro/Piper for server TTS)',
+    });
+  });
+
+  app.post('/v1/speech/transcribe', (_req, res) => {
+    res.status(422).json({
+      detail: 'Server-side Whisper is not running in web preview. Switch Ears to Instant (browser) for continuous live transcription.',
+    });
+  });
+
+  app.post('/v1/ultron/speech/transcribe', (_req, res) => {
+    res.status(422).json({
+      detail: 'Groq Whisper requires a connected Ultron backend with GROQ_API_KEY configured. Use Instant (browser) ears in web preview.',
+    });
+  });
+
+  app.post('/v1/speech/synthesize', (_req, res) => {
+    res.status(503).json({
+      detail: 'Server TTS backend (Kokoro) is not running in web preview; use browser neural voices.',
+    });
+  });
+
+  app.post('/v1/ultron/speak', (_req, res) => {
+    res.status(503).json({
+      detail: 'Server Ultron TTS backend is not running in web preview; falling back to browser voices.',
+    });
   });
 
   app.get('/v1/ultron/presence', (_req, res) => {
-    res.json({ look: sentinelLook, sentinel: sentinelLook === 'humanoid' });
+    res.json({ state: 'idle', look: sentinelLook, sentinel: sentinelLook === 'humanoid' });
   });
 
   app.post('/v1/ultron/sentinel', (req, res) => {
     sentinelLook = req.query.on === 'true' ? 'humanoid' : 'orb';
+    recordUltronAction('sentinel_look', { look: sentinelLook }, `Switched visual look to ${sentinelLook}`);
     res.json({ look: sentinelLook, sentinel: sentinelLook === 'humanoid' });
   });
 
-  app.get('/v1/ultron/actions', (_req, res) => {
-    res.json({ actions: [] });
+  app.get('/v1/ultron/actions', (req, res) => {
+    const limit = Math.max(1, Math.min(100, Number(req.query.limit) || 40));
+    res.json({ actions: ultronActions.slice(0, limit) });
   });
 
   app.get('/v1/ultron/bugbounty', (_req, res) => {
@@ -898,28 +966,196 @@ async function startServer() {
   });
 
   app.get('/v1/ultron/events', (_req, res) => {
-    res.json({ look: sentinelLook, events: [] });
+    const events = ultronEventQueue.splice(0, ultronEventQueue.length);
+    res.json({ look: sentinelLook, events });
+  });
+
+  app.post('/v1/ultron/events', (req, res) => {
+    const text = String(req.body?.text || '').trim();
+    if (!text) return res.status(400).json({ detail: 'Event text is required' });
+    const ev = { id: uid('ev'), text, created_at: nowSec() };
+    ultronEventQueue.push(ev);
+    res.status(201).json(ev);
   });
 
   app.post('/v1/ultron/reply/stream', async (req, res) => {
     const messages: Array<{ role: string; content: string }> = Array.isArray(req.body?.messages)
       ? req.body.messages
       : [];
-    const lastUser = [...messages].reverse().find((m) => m.role === 'user')?.content || '';
-    const reply = `Ultron online. I heard: ${lastUser || 'standing by'}. Web preview bridge is active.`;
+    const emitEvents = Boolean(req.body?.events);
+    const lastUser = ([...messages].reverse().find((m) => m.role === 'user')?.content || '').trim();
+    const lower = lastUser.toLowerCase();
+
+    const writeEvent = (ev: Record<string, unknown>) => {
+      if (emitEvents) res.write(`\x1e${JSON.stringify(ev)}\n`);
+    };
+
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache');
     res.flushHeaders?.();
+
+    let reply = '';
+    let toolUsed: { name: string; args: Record<string, unknown>; result: string } | null = null;
+
+    // 1. Check real allowlisted Linux desktop commands FIRST (never fake completion!)
+    const desktopReport = await companion.executeVoiceDesktopCommand(lastUser, (ev) => {
+      writeEvent({
+        type: 'status',
+        stage: ev.stage,
+        label: ev.label,
+        detail: ev.detail,
+        tool: ev.tool,
+      });
+      if (ev.stage === 'executing_action' && ev.tool) {
+        writeEvent({ type: 'tool', name: ev.tool, phase: 'start' });
+      } else if (ev.stage === 'verifying_result' && ev.tool) {
+        writeEvent({ type: 'tool', name: ev.tool, phase: 'end' });
+      } else if (
+        ev.stage === 'failed' ||
+        ev.stage === 'local_agent_disconnected' ||
+        ev.stage === 'permission_required'
+      ) {
+        writeEvent({ type: 'error' });
+      }
+    });
+
+    if (desktopReport.matched) {
+      reply = desktopReport.reply;
+      if (desktopReport.parsed) {
+        toolUsed = {
+          name: desktopReport.parsed.tool,
+          args: desktopReport.parsed.args,
+          result: `${desktopReport.finalStage}: ${desktopReport.reply}`,
+        };
+      }
+    } else {
+      const rememberMatch = lastUser.match(/^(?:please\s+)?remember(?:\s+that)?\s+(.+)$/i);
+      if (rememberMatch?.[1]) {
+        const note = rememberMatch[1].trim();
+        writeEvent({ type: 'effort', level: 'normal' });
+        writeEvent({ type: 'tool', name: 'memory_store', phase: 'start' });
+        memoryEntries.unshift({
+          id: uid('mem'),
+          content: note,
+          metadata: { source: 'voice' },
+          created_at: nowSec(),
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        writeEvent({ type: 'tool', name: 'memory_store', phase: 'end' });
+        toolUsed = { name: 'memory_store', args: { content: note }, result: `Stored (${memoryEntries.length} total)` };
+        reply = `Noted. I have saved that to memory: ${note}.`;
+      } else if (/\b(what do you remember|recall|search memory|check memory|my notes)\b/i.test(lower)) {
+        writeEvent({ type: 'effort', level: 'normal' });
+        writeEvent({ type: 'tool', name: 'memory_search', phase: 'start' });
+        const latest = memoryEntries.slice(0, 3).map((m) => m.content);
+        await new Promise((r) => setTimeout(r, 40));
+        writeEvent({ type: 'tool', name: 'memory_search', phase: 'end' });
+        toolUsed = { name: 'memory_search', args: { query: lastUser }, result: `${latest.length} entries` };
+        reply = latest.length > 0
+          ? `I have ${memoryEntries.length} items in memory. Most recent: ${latest[0]}`
+          : 'Memory is currently empty. Say "remember" followed by anything you want me to store.';
+      } else if (/\b(what time|current time|time is it|what day|today'?s date|what is the date)\b/i.test(lower)) {
+        writeEvent({ type: 'tool', name: 'clock', phase: 'start' });
+        const now = new Date();
+        const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        const dateStr = now.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
+        writeEvent({ type: 'tool', name: 'clock', phase: 'end' });
+        toolUsed = { name: 'clock', args: {}, result: `${timeStr} · ${dateStr}` };
+        reply = `It is ${timeStr} on ${dateStr}.`;
+      } else if (/\b(agents?|managed agents?)\b/i.test(lower) && /\b(list|status|how many|show|active|running)\b/i.test(lower)) {
+        writeEvent({ type: 'tool', name: 'managed_agents', phase: 'start' });
+        const list = Array.from(managedAgents.values());
+        const names = list.map((a) => `${a.name} (${a.status})`).join(', ');
+        writeEvent({ type: 'tool', name: 'managed_agents', phase: 'end' });
+        toolUsed = { name: 'managed_agents', args: {}, result: `${list.length} agent(s)` };
+        reply = list.length > 0
+          ? `You have ${list.length} managed agent${list.length === 1 ? '' : 's'}: ${names}.`
+          : 'No managed agents are configured yet.';
+      } else if (/\b(system status|telemetry|energy|power|diagnostics|how are you|status report)\b/i.test(lower)) {
+        writeEvent({ type: 'effort', level: 'normal' });
+        writeEvent({ type: 'tool', name: 'telemetry', phase: 'start' });
+        await new Promise((r) => setTimeout(r, 40));
+        writeEvent({ type: 'tool', name: 'telemetry', phase: 'end' });
+        const agentNote = companion.isLocalAgentConnected()
+          ? 'The local Linux desktop agent is paired and connected.'
+          : 'The local Linux desktop agent is currently disconnected (Browser-Only Mode).';
+        toolUsed = { name: 'telemetry', args: {}, result: `${stats.total_calls} calls, ${stats.avg_power_w.toFixed(1)}W` };
+        reply = `Systems check complete. ${agentNote} ${models.length} models are registered and ${memoryEntries.length} memory entries are indexed.`;
+      } else if (/^(hi|hello|hey|yes\??|good morning|good afternoon|good evening)\b/i.test(lower)) {
+        reply = companion.isLocalAgentConnected()
+          ? 'Online and paired with your Linux desktop agent. What desktop action or question can I help with?'
+          : 'Online in Browser-Only Mode. Pair your Local Linux Agent in Companion → Linux Bridge to run real desktop commands.';
+      } else {
+        writeEvent({ type: 'effort', level: lastUser.length > 100 ? 'hard' : 'normal' });
+        const hits = memoryEntries.filter((e) => {
+          const keywords = lower.split(/\s+/).filter((w) => w.length > 4);
+          return keywords.some((k) => e.content.toLowerCase().includes(k));
+        });
+        if (hits.length > 0) {
+          reply = `From your memory, I found this note: ${hits[0].content}`;
+        } else {
+          reply = `I heard "${lastUser || 'nothing'}", which did not match an allowlisted desktop command. No desktop action was executed. Try commands like "increase brightness by 10%", "pause music", "increase volume by 10%", "open firefox", "scroll down", or "lock screen", or switch to Companion for full Gemini/Ollama conversation.`;
+        }
+      }
+    }
+
+    if (toolUsed) {
+      recordUltronAction(toolUsed.name, toolUsed.args, toolUsed.result, 'voice');
+    }
+
+    const promptTokens = Math.max(8, Math.ceil(lastUser.length / 4));
+    const completionTokens = Math.max(8, Math.ceil(reply.length / 4));
+    stats.total_calls += 1;
+    stats.total_prompt_tokens += promptTokens;
+    stats.total_completion_tokens += completionTokens;
+    traces.unshift({
+      id: uid('trace'),
+      query: lastUser.slice(0, 120) || 'Voice command',
+      created_at: new Date().toISOString(),
+      steps: [
+        ...(toolUsed ? [{ step_type: 'tool', duration_ms: 40, data: { tool: toolUsed.name, result: toolUsed.result } }] : []),
+        { step_type: 'voice_reply', duration_ms: 90, data: { tokens: completionTokens } },
+      ],
+    });
+
     await streamWords(res, reply, (chunk) => res.write(chunk));
     res.end();
   });
 
-  app.post('/v1/ultron/screen/analyze', (_req, res) => {
-    res.json({ text: 'Screen analysis requires a connected vision model backend.', target: null });
+  app.post('/v1/ultron/screen/analyze', async (req, res) => {
+    if (!isGeminiConfigured()) {
+      return res.json({
+        text: 'Screen analysis requires GEMINI_API_KEY configured on the server or a connected local vision backend.',
+        target: null,
+      });
+    }
+    try {
+      const result = await analyzeScreenFrame({
+        imageDataUrl: typeof req.body?.image === 'string' ? req.body.image : undefined,
+        prompt: typeof req.body?.prompt === 'string' ? req.body.prompt : undefined,
+        language: 'en-IN',
+      });
+      const firstControl = result.controls[0];
+      return res.json({
+        text: result.summary,
+        target: firstControl?.x !== undefined && firstControl?.y !== undefined
+          ? { x: firstControl.x, y: firstControl.y, label: firstControl.label }
+          : null,
+      });
+    } catch (err) {
+      return res.status(502).json({
+        text: err instanceof Error ? err.message : 'Screen analysis failed.',
+        target: null,
+      });
+    }
   });
 
   app.get('/v1/channels/sendblue/health', (_req, res) => {
     res.json({ channel_connected: false, bridge_wired: false, ready: false });
   });
+
+  // Ultron Ultimate Companion API (Gemini intelligence, safety approvals, local Linux agent bridge)
+  app.use('/v1/companion', companion.router);
 
   // Fallback for any other unmatched API routes so they return JSON instead of SPA HTML
   app.use('/v1', (_req, res) => {

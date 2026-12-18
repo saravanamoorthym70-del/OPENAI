@@ -81,9 +81,21 @@ export class OrbParams {
 // The brain's reply stream can carry status frames between answer text:
 // ASCII record separator (\x1e), one JSON object, newline.
 
+export type ExecutionStage =
+  | 'command_received'
+  | 'command_understood'
+  | 'connecting_to_desktop'
+  | 'executing_action'
+  | 'verifying_result'
+  | 'completed'
+  | 'failed'
+  | 'permission_required'
+  | 'local_agent_disconnected';
+
 export type OrbEvent =
   | { type: 'effort'; level: Effort; round?: number }
   | { type: 'tool'; name: string; phase: 'start' | 'end' }
+  | { type: 'status'; stage: ExecutionStage; label: string; detail?: string; tool?: string }
   | { type: 'error' };
 
 export const FRAME_MARK = '\x1e';

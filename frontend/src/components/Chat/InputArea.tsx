@@ -1,5 +1,6 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
-import { Send, Square, Paperclip, Search } from 'lucide-react';
+import { useNavigate } from 'react-router';
+import { Send, Square, Search, Radio, AudioWaveform } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAppStore, generateId } from '../../lib/store';
 import { streamChat, streamResearch } from '../../lib/sse';
@@ -10,6 +11,8 @@ import {
   engineFromCompletionChunk,
   resolveChatEngine,
 } from '../../lib/chat-telemetry';
+import { parseCommandIntent } from '../../lib/ultronControl';
+import { useTtsStore } from '../../lib/tts';
 import { MicButton } from './MicButton';
 import { useSpeech } from '../../hooks/useSpeech';
 import type {
@@ -81,14 +84,16 @@ function useResearchCorpusSync(enabled: boolean): {
 
 export function InputArea() {
   const [input, setInput] = useState('');
+  const [continuousVoice, setContinuousVoice] = useState(false);
+  const navigate = useNavigate();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const dispatchCommandRef = useRef<(raw: string, fromVoice?: boolean) => void>(() => {});
 
   const activeId = useAppStore((s) => s.activeId);
   const selectedModel = useAppStore((s) => s.selectedModel);
   const streamState = useAppStore((s) => s.streamState);
-  const messages = useAppStore((s) => s.messages);
   const speechEnabled = useAppStore((s) => s.settings.speechEnabled);
   const maxTokens = useAppStore((s) => s.settings.maxTokens);
   const temperature = useAppStore((s) => s.settings.temperature);
@@ -105,11 +110,18 @@ export function InputArea() {
 
   const {
     state: speechState,
+    mode: speechMode,
     error: speechError,
     available: speechAvailable,
+    liveTranscript,
     startRecording,
     stopRecording,
-  } = useSpeech();
+  } = useSpeech({
+    continuous: continuousVoice,
+    onUtterance: (utterance) => {
+      dispatchCommandRef.current(utterance, true);
+    },
+  });
 
   // Abort in-flight stream when the user switches models mid-generation.
   // This prevents errors from trying to continue a stream with a stale model.
@@ -127,11 +139,11 @@ export function InputArea() {
     prevModelRef.current = selectedModel;
   }, [selectedModel, streamState.isStreaming, resetStream]);
 
-  const micDisabled = !speechEnabled || !speechAvailable || streamState.isStreaming;
+  const micDisabled = !speechEnabled || !speechAvailable || (streamState.isStreaming && !continuousVoice);
   const micReason: 'not-enabled' | 'no-backend' | 'streaming' | undefined =
     !speechEnabled ? 'not-enabled'
     : !speechAvailable ? 'no-backend'
-    : streamState.isStreaming ? 'streaming'
+    : streamState.isStreaming && !continuousVoice ? 'streaming'
     : undefined;
 
   useEffect(() => {
@@ -144,16 +156,35 @@ export function InputArea() {
     if (speechState === 'recording') {
       try {
         const text = await stopRecording();
+        setContinuousVoice(false);
         if (text) {
           setInput((prev) => (prev ? prev + ' ' + text : text));
         }
       } catch {
-        // Error is captured in useSpeech
+        setContinuousVoice(false);
       }
     } else {
       await startRecording();
     }
   }, [speechState, startRecording, stopRecording]);
+
+  const toggleContinuousVoice = useCallback(async () => {
+    if (continuousVoice) {
+      setContinuousVoice(false);
+      if (speechState === 'recording') {
+        await stopRecording().catch(() => '');
+      }
+      return;
+    }
+    if (!speechEnabled || !speechAvailable) {
+      toast.error(!speechEnabled ? 'Enable voice input in Settings' : 'Speech recognition unavailable in this browser');
+      return;
+    }
+    setContinuousVoice(true);
+    if (speechState !== 'recording') {
+      await startRecording();
+    }
+  }, [continuousVoice, speechAvailable, speechEnabled, speechState, startRecording, stopRecording]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -171,15 +202,18 @@ export function InputArea() {
     resetStream();
   }, [resetStream]);
 
-  const sendMessage = useCallback(async () => {
-    const content = input.trim();
-    if (!content || streamState.isStreaming) return;
+  const sendMessage = useCallback(async (overrideContent?: string, overrideResearch?: boolean) => {
+    const content = (overrideContent ?? input).trim();
+    const useResearch = overrideResearch ?? deepResearch;
+    if (!content || useAppStore.getState().streamState.isStreaming) return;
     if (!selectedModel) {
       toast.error('Pick a model first (⌘K)');
       return;
     }
 
-    setInput('');
+    if (overrideContent === undefined) {
+      setInput('');
+    }
 
     let convId = activeId;
     if (!convId) {
@@ -206,7 +240,7 @@ export function InputArea() {
       role: 'assistant',
       content: '',
       timestamp: Date.now(),
-      isResearch: deepResearch || undefined,
+      isResearch: useResearch || undefined,
     };
     addMessage(convId, assistantMsg);
 
@@ -235,7 +269,7 @@ export function InputArea() {
     setStreamState({
       conversationId: convId,
       isStreaming: true,
-      phase: deepResearch ? 'Researching...' : 'Generating...',
+      phase: useResearch ? 'Researching...' : 'Generating...',
       elapsedMs: 0,
       activeToolCalls: [],
       content: '',
@@ -244,13 +278,13 @@ export function InputArea() {
       timestamp: Date.now(),
       level: 'info',
       category: 'chat',
-      message: deepResearch
+      message: useResearch
         ? `Research: "${content.slice(0, 80)}${content.length > 80 ? '...' : ''}"`
         : `Request: "${content.slice(0, 80)}${content.length > 80 ? '...' : ''}" → ${selectedModel}`,
     });
 
     try {
-      if (deepResearch) {
+      if (useResearch) {
         for await (const ev of streamResearch(
           content,
           selectedModel,
@@ -533,7 +567,7 @@ export function InputArea() {
       // `done` event's usage payload — re-fetching here would overwrite
       // it with a potentially stale snapshot if the server's research
       // telemetry hasn't been merged into /v1/savings yet.
-      if (!deepResearch) {
+      if (!useResearch) {
         fetchSavings()
           .then((data) => useAppStore.getState().setSavings(data))
           .catch(() => {});
@@ -543,7 +577,6 @@ export function InputArea() {
     input,
     activeId,
     selectedModel,
-    streamState.isStreaming,
     createConversation,
     addMessage,
     updateLastAssistant,
@@ -554,17 +587,107 @@ export function InputArea() {
     maxTokens,
   ]);
 
+  /** Unified command entry point for both typed input and continuous voice dictation. */
+  const dispatchCommand = useCallback(
+    (raw: string, fromVoice = false) => {
+      const trimmed = raw.trim();
+      if (!trimmed) return;
+      const intent = parseCommandIntent(trimmed);
+
+      if (intent.kind === 'stop') {
+        stopStreaming();
+        useTtsStore.getState().stop();
+        if (intent.releaseMic && speechState === 'recording') {
+          setContinuousVoice(false);
+          void stopRecording().catch(() => '');
+          toast.info('Stopped and turned off microphone');
+        } else {
+          toast.info('Stopped playback and generation');
+        }
+        if (!fromVoice) setInput('');
+        return;
+      }
+
+      if (intent.kind === 'navigate') {
+        if (!fromVoice) setInput('');
+        if (speechState === 'recording') {
+          setContinuousVoice(false);
+          void stopRecording().catch(() => '');
+        }
+        navigate(intent.path);
+        return;
+      }
+
+      if (intent.kind === 'new_chat' || intent.kind === 'clear') {
+        if (!fromVoice) setInput('');
+        if (selectedModel) {
+          createConversation(selectedModel);
+          toast.info('Started a new chat');
+        }
+        return;
+      }
+
+      if (intent.kind === 'research') {
+        if (!fromVoice) setInput('');
+        setDeepResearch(true);
+        void sendMessage(intent.query, true);
+        return;
+      }
+
+      if (intent.kind === 'redirect') {
+        if (!fromVoice) setInput('');
+        stopStreaming();
+        useTtsStore.getState().stop();
+        void sendMessage(intent.instruction);
+        return;
+      }
+
+      if (intent.kind === 'look') {
+        if (!fromVoice) setInput('');
+        fetch(`/v1/ultron/sentinel?on=${intent.look === 'humanoid'}`, {
+          method: 'POST',
+          headers: authHeaders(),
+        }).catch(() => undefined);
+        navigate('/ultron');
+        return;
+      }
+
+      if (useAppStore.getState().streamState.isStreaming) {
+        if (fromVoice) {
+          // Stop current output cleanly and respond to the new spoken command
+          stopStreaming();
+          useTtsStore.getState().stop();
+        } else {
+          return;
+        }
+      }
+
+      void sendMessage(fromVoice ? intent.text : undefined);
+    },
+    [
+      createConversation,
+      navigate,
+      selectedModel,
+      sendMessage,
+      setDeepResearch,
+      speechState,
+      stopRecording,
+      stopStreaming,
+    ],
+  );
+  dispatchCommandRef.current = dispatchCommand;
+
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      sendMessage();
+      dispatchCommand(input, false);
     }
   };
 
   return (
     <div className="px-4 pb-4 pt-2" style={{ maxWidth: 'var(--chat-max-width)', margin: '0 auto', width: '100%' }}>
       <div className="mb-2 flex flex-col gap-1">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => setDeepResearch(!deepResearch)}
@@ -581,7 +704,51 @@ export function InputArea() {
             <Search size={12} />
             Deep Research
           </button>
+          {speechMode === 'browser' && speechEnabled && (
+            <button
+              type="button"
+              onClick={() => void toggleContinuousVoice()}
+              aria-pressed={continuousVoice}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs transition-colors cursor-pointer"
+              style={{
+                background: continuousVoice ? 'color-mix(in srgb, var(--color-error) 12%, transparent)' : 'transparent',
+                border: `1px solid ${continuousVoice ? 'var(--color-error)' : 'var(--color-border)'}`,
+                color: continuousVoice ? 'var(--color-error)' : 'var(--color-text-tertiary)',
+              }}
+              title="Keep listening continuously and send spoken commands automatically on pause"
+            >
+              <Radio size={12} />
+              {continuousVoice ? 'Continuous Voice: Live' : 'Continuous Voice'}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => navigate('/ultron')}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs transition-colors cursor-pointer"
+            style={{
+              background: 'transparent',
+              border: '1px solid var(--color-border)',
+              color: 'var(--color-text-tertiary)',
+            }}
+            title="Open full-screen Ultron Voice HUD (Ctrl+Shift+V)"
+          >
+            <AudioWaveform size={12} />
+            Voice HUD
+          </button>
         </div>
+        {speechState === 'recording' && liveTranscript && (
+          <div
+            className="text-xs px-2.5 py-1 rounded-lg truncate"
+            style={{
+              background: 'var(--color-bg-secondary)',
+              color: 'var(--color-text-secondary)',
+              border: '1px solid var(--color-border)',
+            }}
+            aria-live="polite"
+          >
+            <span style={{ color: 'var(--color-error)' }}>●</span> Hearing: “{liveTranscript}”
+          </div>
+        )}
         {deepResearch && corpusSync.syncing && corpusSync.itemsSynced > 0 && (
           <div
             className="text-[11px] leading-snug"
@@ -608,7 +775,13 @@ export function InputArea() {
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder={selectedModel ? 'Message Ultron...' : 'Pick a model first (⌘K)...'}
+          placeholder={
+            continuousVoice
+              ? 'Continuous voice active — speak commands or type...'
+              : selectedModel
+                ? 'Message Ultron or run /voice, /research, /new...'
+                : 'Pick a model first (⌘K)...'
+          }
           rows={1}
           className="flex-1 bg-transparent outline-none resize-none text-sm leading-relaxed"
           style={{ color: 'var(--color-text)', maxHeight: '200px' }}
@@ -632,7 +805,7 @@ export function InputArea() {
               reason={micReason}
             />
             <button
-              onClick={sendMessage}
+              onClick={() => dispatchCommand(input, false)}
               disabled={streamState.isStreaming || !input.trim() || modelLoading || !selectedModel}
               title={selectedModel ? 'Send message' : 'Pick a model first (⌘K)'}
               className="p-2 rounded-xl transition-colors shrink-0 cursor-pointer disabled:opacity-30 disabled:cursor-default"
@@ -649,7 +822,8 @@ export function InputArea() {
       <div className="flex items-center justify-center mt-2 text-[11px]" style={{ color: 'var(--color-text-tertiary)' }}>
         <span>
           <kbd className="font-mono">Enter</kbd> to send &middot;{' '}
-          <kbd className="font-mono">Shift+Enter</kbd> for new line
+          <kbd className="font-mono">Shift+Enter</kbd> for new line &middot;{' '}
+          <kbd className="font-mono">Ctrl+Shift+V</kbd> Voice HUD
         </span>
       </div>
     </div>

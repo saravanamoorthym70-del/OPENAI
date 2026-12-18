@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseUtteranceControl } from './ultronControl';
+import { parseCommandIntent, parseUtteranceControl } from './ultronControl';
 
 describe('parseUtteranceControl', () => {
   it.each(['Stop', 'wait', 'Cancel', "don't click", 'let me do it', 'Ultron, pause'])('%s stops active work', (phrase) => {
@@ -14,5 +14,27 @@ describe('parseUtteranceControl', () => {
 
   it('leaves task language alone', () => {
     expect(parseUtteranceControl('Open VS Code and create a component')).toEqual({ kind: 'none' });
+  });
+});
+
+describe('parseCommandIntent', () => {
+  it('distinguishes soft stop (keep mic live) from hard stop (release mic)', () => {
+    expect(parseCommandIntent('stop')).toEqual({ kind: 'stop', releaseMic: false });
+    expect(parseCommandIntent('/stop')).toEqual({ kind: 'stop', releaseMic: false });
+    expect(parseCommandIntent('stop listening')).toEqual({ kind: 'stop', releaseMic: true });
+    expect(parseCommandIntent('Ultron, turn off the mic')).toEqual({ kind: 'stop', releaseMic: true });
+    expect(parseCommandIntent('let me do it')).toEqual({ kind: 'stop', releaseMic: true });
+  });
+
+  it('parses navigation, visual look, research, clear, and redirect intents', () => {
+    expect(parseCommandIntent('/voice')).toEqual({ kind: 'navigate', path: '/ultron', label: 'Voice Mode' });
+    expect(parseCommandIntent('Ultron, open the dashboard')).toEqual({ kind: 'navigate', path: '/dashboard', label: 'Dashboard' });
+    expect(parseCommandIntent('switch to humanoid mode')).toEqual({ kind: 'look', look: 'humanoid' });
+    expect(parseCommandIntent('/orb')).toEqual({ kind: 'look', look: 'orb' });
+    expect(parseCommandIntent('/research quantum error correction')).toEqual({ kind: 'research', query: 'quantum error correction' });
+    expect(parseCommandIntent('actually, summarize the last three logs')).toEqual({ kind: 'redirect', instruction: 'summarize the last three logs' });
+    expect(parseCommandIntent('/clear')).toEqual({ kind: 'clear' });
+    expect(parseCommandIntent('/new')).toEqual({ kind: 'new_chat' });
+    expect(parseCommandIntent('What time is it?')).toEqual({ kind: 'query', text: 'What time is it?' });
   });
 });
