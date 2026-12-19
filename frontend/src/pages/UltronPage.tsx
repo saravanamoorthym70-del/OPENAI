@@ -2,13 +2,15 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type React from 'react';
 import { useNavigate } from 'react-router';
 import { History, Mic, MicOff, MonitorPlay, Send, Settings2, Square, X } from 'lucide-react';
-import { analyzeUltronScreen, authHeaders, fetchUltronInterruptGeneration, fetchUltronProviderStatus, interruptUltronReply, synthesizeSpeech, transcribeAudio, transcribeGroqAudio, type UltronProviderStatus } from '../lib/api';
+import { analyzeUltronScreen, authHeaders, fetchTtsHealth, fetchUltronInterruptGeneration, fetchUltronProviderStatus, interruptUltronReply, synthesizeSpeech, transcribeAudio, transcribeGroqAudio, type UltronProviderStatus } from '../lib/api';
 import { drawSphere, fire, makeMesh } from '../lib/neuralSphere';
 import { NeuralOrb } from '../lib/neuralOrb';
 import { RecentUtteranceGate, SpeechResultAccumulator } from '../lib/speech-results';
-import { parseUtteranceControl } from '../lib/ultronControl';
+import { parseCommandIntent } from '../lib/ultronControl';
+import { ContinuousCommandQueue, RestartBackoff, SentenceBuffer, startSpeechSynthesisKeepAlive, type CommandSource } from '../lib/commandPipeline';
 import { canFallbackToDefaultMicrophone, microphoneConstraints, microphoneErrorMessage } from '../lib/microphone';
-import { OrbParams, demoFrame, resolveOrbState, splitStatusFrames, type Effort, type OrbEvent, type OrbState } from '../lib/orbStates';
+import { computeSafeSpeechRate, isFastSynthVoice } from '../lib/tts';
+import { OrbParams, demoFrame, resolveOrbState, splitStatusFrames, type Effort, type ExecutionStage, type OrbEvent, type OrbState } from '../lib/orbStates';
 
 /**
  * Ultron voice mode — a holographic HUD around a reactive core.
@@ -20,7 +22,7 @@ import { OrbParams, demoFrame, resolveOrbState, splitStatusFrames, type Effort, 
 
 type Phase = 'idle' | 'listening' | 'thinking' | 'speaking';
 type Look = 'orb' | 'humanoid';
-type Line = { role: 'user' | 'ultron' | 'system'; text: string; meta?: string };
+type Line = { role: 'user' | 'ultron' | 'system' | 'status'; text: string; meta?: string; stage?: ExecutionStage };
 
 const ACCENTS = {
   ultron: { label: 'Ultron red', c: '#ff2a1f' },
@@ -47,7 +49,7 @@ const KOKORO_VOICES = [
 type Settings = {
   accent: Accent;
   ears: 'browser' | 'whisper' | 'groq'; // browser = live browser speech API; groq uploads each completed utterance
-  lang: 'en-IN' | 'en-GB' | 'en-US' | 'hi-IN';
+  lang: 'en-IN' | 'en-GB' | 'en-US' | 'ta-IN' | 'ta-Latn' | 'hi-IN';
   engine: 'ultron' | 'browser' | 'kokoro';
   browserVoice: string; // '' = best British voice available
   kokoroVoice: string;
@@ -62,6 +64,7 @@ type Settings = {
   sensitivity: number; // 1 (noisy room) .. 5 (quiet room)
   pauseMs: number; // silence that ends your sentence
   bargeIn: boolean; // talking while Ultron speaks interrupts it
+  pointerTakeover: boolean; // opt-in: moving pointer stops speech and releases mic
   microphoneId: string;
   orb: 'neural' | 'classic'; // neural = v3 particle orb (WebGL), classic = filament web
 };
@@ -73,7 +76,7 @@ const DEFAULTS: Settings = {
   engine: 'ultron',
   browserVoice: '',
   kokoroVoice: 'bm_george',
-  rate: 1.05,
+  rate: 0.85,
   model: 'ultron-free',
   aiMode: 'cloud',
   latencyMode: 'balanced',
@@ -84,6 +87,7 @@ const DEFAULTS: Settings = {
   sensitivity: 3,
   pauseMs: 900,
   bargeIn: true,
+  pointerTakeover: false,
   microphoneId: '',
   orb: 'neural',
 };
@@ -94,7 +98,7 @@ const IDLE_RECORDER_RESET_MS = 12000;
 const HISTORY_LIMIT = 12;
 const FOLLOW_UP_MS = 30000; // wake word needed again after 30 s of quiet
 // Saying just one of these while Ultron talks stops it, with no reply.
-const STOP_WORDS = /^\s*(ok(ay)?\s+)?((ultron|ultron)\s+)?(stop|wait|hold on|enough|shut up|quiet|ruko|bas|chup)\b[\s.!,]*(ultron|ultron|please)?[\s.!]*$/i;
+const STOP_WORDS = /^\s*(ok(ay)?\s+)?((ultron)\s+)?(stop|wait|hold on|enough|shut up|quiet|ruko|bas|chup|niruthu|pothum|podhum|vendam|venam|stop pannu|wait pannu|நிறுத்து|போதும்|வேண்டாம்)\b[\s.!,]*(ultron|please)?[\s.!]*$/i;
 const THRESHOLDS = [0.035, 0.026, 0.018, 0.012, 0.008];
 
 function loadSettings(): Settings {
@@ -114,6 +118,12 @@ function loadSettings(): Settings {
     }
     // Ultron -> Ultron: move old saved settings onto Ultron's voice and colour once.
     if (saved.ultron !== 2) Object.assign(saved, { ultron: 2, engine: 'ultron', accent: 'ultron' });
+    // Migrate the old fast default (1.05x) to a clearer 0.85x once; keep explicit user choices afterwards.
+    if (saved.ultronRateV !== 2) {
+      if (saved.rate === undefined || saved.rate === 1.05) saved.rate = 0.85;
+      saved.ultronRateV = 2;
+      try { localStorage.setItem('ultron.settings', JSON.stringify(saved)); } catch { /* private mode */ }
+    }
     // An older build saved the humanoid as an orb style; it is a separate look now.
     if (saved.orb !== 'neural' && saved.orb !== 'classic') delete saved.orb;
     return { ...DEFAULTS, ...saved };
@@ -130,7 +140,11 @@ function systemPrompt(s: Settings): string {
   const language =
     s.lang === 'hi-IN'
       ? 'Reply in simple spoken Hindi written in Devanagari script (keep English tech words in Latin letters).'
-      : 'Always reply in English, even if the user mixes in Hindi words.';
+      : s.lang === 'ta-IN'
+        ? 'Reply in natural spoken Tamil written in Tamil script (keep English technical names where clear).'
+        : s.lang === 'ta-Latn'
+          ? 'Reply in natural Tamil-English Tanglish written in clear Latin script.'
+          : 'Always reply in clear English, even if the user mixes in Tamil or Hindi words.';
   return (
     'Your name is Ultron: a calm, confident, precise and highly capable personal AI assistant. You are speaking out loud. ' +
     'Never call yourself by a model name or mention a model provider or training details. ' +
@@ -214,12 +228,14 @@ async function ultronSpeech(text: string, signal?: AbortSignal): Promise<Blob> {
 function pickBrowserVoice(name: string): SpeechSynthesisVoice | undefined {
   const voices = speechSynthesis.getVoices();
   if (name) return voices.find((v) => v.name === name);
-  // Edge ships natural neural voices; prefer a British male, then any en-GB.
+  // Prefer natural neural voices and avoid fast robotic Linux eSpeak/Speech Dispatcher voices when alternatives exist.
+  const natural = voices.filter((v) => !isFastSynthVoice(v));
   return (
-    voices.find((v) => /Ryan.*Natural|Thomas.*Natural/i.test(v.name)) ||
-    voices.find((v) => /en-GB/i.test(v.lang) && /Natural/i.test(v.name)) ||
-    voices.find((v) => /George|Ryan/i.test(v.name)) ||
-    voices.find((v) => /en-GB/i.test(v.lang)) ||
+    natural.find((v) => /Ryan.*Natural|Thomas.*Natural/i.test(v.name)) ||
+    natural.find((v) => /en-(GB|IN|US)/i.test(v.lang) && /Natural|Google/i.test(v.name)) ||
+    natural.find((v) => /George|Ryan|Daniel|Samantha|Rishi|Veena/i.test(v.name)) ||
+    natural.find((v) => /en-GB/i.test(v.lang)) ||
+    natural.find((v) => /^en/i.test(v.lang)) ||
     voices.find((v) => /^en/i.test(v.lang))
   );
 }
@@ -248,6 +264,7 @@ export function UltronPage() {
   const [bounty, setBounty] = useState<Bounty>({ active: null });
   const [providerStatus, setProviderStatus] = useState<UltronProviderStatus | null>(null);
   const [speechBackend, setSpeechBackend] = useState<{ available: boolean; backend?: string; reason?: string } | null>(null);
+  const serverTtsAvailableRef = useRef<boolean | null>(null);
   const [micDevices, setMicDevices] = useState<MediaDeviceInfo[]>([]);
   const [micStatus, setMicStatus] = useState('Permission not requested');
 
@@ -260,9 +277,17 @@ export function UltronPage() {
       .then((r) => r.ok ? r.json() : null)
       .then((status) => { if (!stopped) setSpeechBackend(status); })
       .catch(() => { if (!stopped) setSpeechBackend(null); });
+    const loadTts = () => fetchTtsHealth()
+      .then((status) => {
+        if (!stopped) {
+          serverTtsAvailableRef.current = Boolean(status.available && status.backend !== 'browser');
+        }
+      })
+      .catch(() => { if (!stopped) serverTtsAvailableRef.current = false; });
     void load();
     void loadSpeech();
-    const timer = window.setInterval(() => { load(); loadSpeech(); }, 15000);
+    void loadTts();
+    const timer = window.setInterval(() => { load(); loadSpeech(); loadTts(); }, 15000);
     return () => { stopped = true; window.clearInterval(timer); };
   }, []);
 
@@ -324,7 +349,12 @@ export function UltronPage() {
   const runIdRef = useRef(0);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const recogRef = useRef<any>(null);
-  const heardRef = useRef<(said: string) => void>(() => {});
+  const recogRestartTimerRef = useRef<number | undefined>(undefined);
+  const commitTimerRef = useRef<number | undefined>(undefined);
+  const transcriptRef = useRef(new SpeechResultAccumulator());
+  const backoffRef = useRef(new RestartBackoff(140, 2000));
+  const commandQueueRef = useRef<ContinuousCommandQueue | null>(null);
+  const heardRef = useRef<(said: string, source?: CommandSource) => void>(() => {});
   const escapeAtRef = useRef(0);
   const pointerRef = useRef({ x: 0, y: 0, ready: false });
   const awakeRef = useRef(0); // follow-ups skip the wake word until this time
@@ -334,6 +364,7 @@ export function UltronPage() {
   const bargeRef = useRef<() => void>(() => {}); // stop speaking + listen (set below)
   const [awakeUntil, setAwakeUntil] = useState(0);
   const [heardLive, setHeardLive] = useState('');
+  const [queuedCount, setQueuedCount] = useState(0);
 
   const update = (patch: Partial<Settings>) =>
     setSettings((s) => {
@@ -474,7 +505,10 @@ export function UltronPage() {
   // It runs from the other local host name, so the browser gives it its own process: its heavy start-up
   // and rendering never stall this window.
   const humanoidRef = useRef<HTMLIFrameElement>(null);
-  const humanoidOrigin = `${location.protocol}//${location.hostname === 'localhost' ? '127.0.0.1' : 'localhost'}:${location.port}`;
+  const isLocalHost = location.hostname === 'localhost' || location.hostname === '127.0.0.1';
+  const humanoidOrigin = isLocalHost
+    ? `${location.protocol}//${location.hostname === 'localhost' ? '127.0.0.1' : 'localhost'}${location.port ? `:${location.port}` : ''}`
+    : location.origin;
   useEffect(() => {
     if (look !== 'humanoid') return;
     const DESKTOP: Record<string, string> = { hearing: 'listening', follow: 'listening', thinking: 'thinking', speaking: 'speaking' };
@@ -530,8 +564,6 @@ export function UltronPage() {
   const stopRecorder = useCallback(
     () =>
       new Promise<Blob | null>((resolve) => {
-        recogRef.current?.abort();
-        recogRef.current = null;
         const rec = recorderRef.current;
         recorderRef.current = null;
         if (!rec || rec.state === 'inactive') return resolve(null);
@@ -540,6 +572,23 @@ export function UltronPage() {
       }),
     [],
   );
+
+  const stopRecognition = useCallback(() => {
+    window.clearTimeout(recogRestartTimerRef.current);
+    recogRestartTimerRef.current = undefined;
+    window.clearTimeout(commitTimerRef.current);
+    commitTimerRef.current = undefined;
+    transcriptRef.current.resetSession(false);
+    backoffRef.current.reset();
+    setHeardLive('');
+    const active = recogRef.current;
+    recogRef.current = null;
+    try {
+      active?.abort();
+    } catch {
+      /* already stopped */
+    }
+  }, []);
 
   /**
    * True when *heard* is most likely Ultron's own voice coming back through
@@ -592,56 +641,64 @@ export function UltronPage() {
   /**
    * Always-on browser speech recognition (Edge: Azure, Chrome: Google): one
    * continuous session for as long as the mic is on, also while Ultron talks.
-   * Words accumulate until you pause for `pauseMs`, so a short breath mid-
-   * sentence doesn't cut you off. Returns false when unsupported (→ Whisper).
+   * Words accumulate across automatic browser restarts until you pause for
+   * `pauseMs`, so a short breath or ~60s browser timeout never chops you off.
+   * Returns false when unsupported (→ Whisper).
    */
   const startRecognition = useCallback((): boolean => {
     if (recogRef.current) return true; // already listening
+    if (!streamRef.current) return false;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const w = window as any;
     const SR = w.SpeechRecognition || w.webkitSpeechRecognition;
     if (!SR) return false;
+    window.clearTimeout(recogRestartTimerRef.current);
+    recogRestartTimerRef.current = undefined;
     const r = new SR();
     r.lang = settingsRef.current.lang;
     r.interimResults = true;
     r.continuous = true;
-    // Web Speech's result list is cumulative. Consume each result slot once;
-    // some engines resend earlier final results in later `onresult` events.
-    const transcript = new SpeechResultAccumulator();
+    const transcript = transcriptRef.current;
     let failed = false;
+    let hadError = false;
     let retryMs = 0;
-    let timer: number | undefined;
     const commit = () => {
-      timer = undefined;
+      commitTimerRef.current = undefined;
       const said = stripEcho(transcript.consume());
       setHeardLive('');
-      if (said && !isEcho(said)) heardRef.current(said);
+      if (said && !isEcho(said)) heardRef.current(said, 'voice');
     };
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     r.onresult = (e: any) => {
       const live = transcript.update(e.resultIndex, e.results);
       if (isEcho(live)) {
         transcript.clear();
-        window.clearTimeout(timer);
-        timer = undefined;
+        window.clearTimeout(commitTimerRef.current);
+        commitTimerRef.current = undefined;
         setHeardLive('');
         return;
       }
       netErrRef.current = 0;
+      backoffRef.current.reset();
       setHeardLive(live);
-      // Barge-in: stop Ultron the moment you start talking over it, not after
-      // your sentence ends. Two words (or "stop"/"wait") so a cough doesn't.
+      // Barge-in: stop Ultron only while speaking (or explicit stop word while thinking),
+      // so a trailing echo or short fragment never cancels a brand-new desktop command.
       const p = phaseRef.current;
-      if ((p === 'speaking' || p === 'thinking') && settingsRef.current.bargeIn) {
-        if (live.split(' ').length >= 2 || STOP_WORDS.test(live)) bargeRef.current();
+      if (settingsRef.current.bargeIn) {
+        if (STOP_WORDS.test(live) && (p === 'speaking' || p === 'thinking')) {
+          bargeRef.current();
+        } else if (p === 'speaking' && live.trim().split(/\s+/).length >= 2) {
+          bargeRef.current();
+        }
       }
-      window.clearTimeout(timer);
-      timer = window.setTimeout(commit, settingsRef.current.pauseMs);
+      window.clearTimeout(commitTimerRef.current);
+      commitTimerRef.current = window.setTimeout(commit, settingsRef.current.pauseMs);
     };
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     r.onerror = (e: any) => {
       console.warn('[ultron] speech recognition error:', e.error, e.message);
       if (!['no-speech', 'aborted'].includes(e.error)) {
+        hadError = true;
         setLog((l) => [...l, { role: 'system', text: `Speech recognition: ${e.error}${e.message ? ` (${e.message})` : ''}` }]);
       }
       if (e.error === 'network' && ++netErrRef.current < 3) {
@@ -656,33 +713,56 @@ export function UltronPage() {
       }
     };
     r.onend = () => {
-      if (recogRef.current === r) recogRef.current = null;
+      const wasCurrent = recogRef.current === r;
+      if (wasCurrent) recogRef.current = null;
       if (!streamRef.current) {
-        window.clearTimeout(timer);
-        timer = undefined;
-        transcript.clear();
+        window.clearTimeout(commitTimerRef.current);
+        commitTimerRef.current = undefined;
+        transcript.resetSession(false);
         setHeardLive('');
         return;
       }
-      // Flush any last phrase before restarting the browser's recognizer.
-      if (timer !== undefined) {
-        window.clearTimeout(timer);
-        commit();
-      }
+      if (!wasCurrent) return;
       if (failed) {
+        if (commitTimerRef.current !== undefined) {
+          window.clearTimeout(commitTimerRef.current);
+          commit();
+        }
         if (phaseRef.current === 'listening') startRecorder();
         return;
       }
-      // Browsers end even "continuous" sessions now and then: restart right
-      // away. Words already heard stay pending; the pause timer still fires.
-      window.setTimeout(() => startRecognitionRef.current(), retryMs);
+      // Preserve uncommitted speech across browser session restarts so a
+      // continuous utterance is never chopped mid-sentence while pauseMs counts down.
+      transcript.resetSession(true);
+      const delay = retryMs || backoffRef.current.nextDelay(hadError);
       retryMs = 0;
+      hadError = false;
+      window.clearTimeout(recogRestartTimerRef.current);
+      recogRestartTimerRef.current = window.setTimeout(() => {
+        recogRestartTimerRef.current = undefined;
+        if (streamRef.current && settingsRef.current.ears === 'browser') {
+          startRecognitionRef.current();
+        }
+      }, delay);
     };
-    r.onstart = () => console.info('[ultron] speech recognition listening', r.lang);
+    r.onstart = () => {
+      backoffRef.current.reset();
+      console.info('[ultron] speech recognition listening', r.lang);
+    };
     try {
       r.start();
     } catch (e) {
       console.warn('[ultron] speech recognition failed to start:', e);
+      if (streamRef.current) {
+        const delay = backoffRef.current.nextDelay(true);
+        recogRestartTimerRef.current = window.setTimeout(() => {
+          recogRestartTimerRef.current = undefined;
+          if (streamRef.current && settingsRef.current.ears === 'browser') {
+            startRecognitionRef.current();
+          }
+        }, delay);
+        return true;
+      }
       return false;
     }
     recogRef.current = r;
@@ -691,11 +771,30 @@ export function UltronPage() {
   const startRecognitionRef = useRef(startRecognition);
   startRecognitionRef.current = startRecognition;
 
+  // Hot-reload ears / recognition language without dropping the live microphone stream.
+  useEffect(() => {
+    if (!streamRef.current) return;
+    if (settings.ears === 'browser') {
+      void stopRecorder();
+      stopRecognition();
+      startRecognition();
+    } else {
+      stopRecognition();
+      if (phaseRef.current === 'listening' && !recorderRef.current) {
+        startRecorder();
+      }
+    }
+  }, [settings.ears, settings.lang, startRecognition, startRecorder, stopRecognition, stopRecorder]);
+
   /** Back to listening if the mic is live, else standby. */
   const resume = useCallback(() => {
     if (!streamRef.current) return go('idle');
     go('listening');
-    if (settingsRef.current.ears !== 'browser' || !startRecognition()) startRecorder();
+    if (settingsRef.current.ears === 'browser') {
+      if (!startRecognition() && !recorderRef.current) startRecorder();
+    } else if (!recorderRef.current) {
+      startRecorder();
+    }
   }, [go, startRecognition, startRecorder]);
 
   // ----------------------------------------------------------------- speaking
@@ -725,44 +824,57 @@ export function UltronPage() {
     (text: string, runId: number) =>
       new Promise<void>((resolve) => {
         if (runId !== runIdRef.current) return resolve();
+        if (typeof speechSynthesis === 'undefined') return resolve();
         const u = new SpeechSynthesisUtterance(text);
         let finished = false;
+        const stopKeepAlive = startSpeechSynthesisKeepAlive();
         const finish = () => {
           if (finished) return;
           finished = true;
           window.clearTimeout(timer);
+          stopKeepAlive();
           if (cancelBrowserSpeechRef.current === finish) cancelBrowserSpeechRef.current = () => {};
           resolve();
         };
-        const timer = window.setTimeout(finish, 30000);
+        const timer = window.setTimeout(finish, 45000);
         cancelBrowserSpeechRef.current = finish;
         const s = settingsRef.current;
-        // Hindi needs a Hindi voice: an English one mangles it
+        // Pick matching language voice for Tamil or Hindi script so English voices don't mangle it
+        const tamil = /[\u0B80-\u0BFF]/.test(text);
         const hindi = /[\u0900-\u097f]/.test(text);
-        const v = hindi ? speechSynthesis.getVoices().find((x) => x.lang === 'hi-IN') : pickBrowserVoice(s.browserVoice);
+        const v = tamil
+          ? speechSynthesis.getVoices().find((x) => x.lang.toLowerCase().startsWith('ta') && !isFastSynthVoice(x))
+            || speechSynthesis.getVoices().find((x) => x.lang.toLowerCase().startsWith('ta'))
+          : hindi
+            ? speechSynthesis.getVoices().find((x) => x.lang === 'hi-IN' && !isFastSynthVoice(x))
+              || speechSynthesis.getVoices().find((x) => x.lang === 'hi-IN')
+            : pickBrowserVoice(s.browserVoice);
         if (v) u.voice = v;
-        if (hindi) u.lang = 'hi-IN';
-        u.rate = s.rate;
+        if (tamil) u.lang = 'ta-IN';
+        else if (hindi) u.lang = 'hi-IN';
+        u.rate = computeSafeSpeechRate(s.rate, v);
         u.onend = u.onerror = finish;
         try { speechSynthesis.speak(u); } catch { finish(); }
       }),
     [],
   );
 
-  const interrupt = useCallback(() => {
+  const interrupt = useCallback((silent = false) => {
     runIdRef.current++;
     orbRef.current.tools = 0;
     orbRef.current.effort = 'easy';
     spokeAtRef.current = Date.now(); // keep filtering echo of the cut-off reply
     abortRef.current?.abort();
     abortRef.current = null;
-    setLog((lines) => {
-      let index = -1;
-      for (let i = lines.length - 1; i >= 0; i--) {
-        if (lines[i].role === 'ultron' && !lines[i].text.trim()) { index = i; break; }
-      }
-      return index < 0 ? lines : lines.map((line, i) => i === index ? { ...line, text: 'Stopped.' } : line);
-    });
+    if (!silent) {
+      setLog((lines) => {
+        let index = -1;
+        for (let i = lines.length - 1; i >= 0; i--) {
+          if (lines[i].role === 'ultron' && !lines[i].text.trim()) { index = i; break; }
+        }
+        return index < 0 ? lines : lines.map((line, i) => i === index ? { ...line, text: 'Stopped.' } : line);
+      });
+    }
     speechSynthesis.cancel();
     cancelBrowserSpeechRef.current();
     try {
@@ -804,14 +916,15 @@ export function UltronPage() {
 
       // Sentences are voiced as soon as they complete, in order, so speech
       // starts long before the whole reply has been generated.
+      const useServerTts = s.engine !== 'browser' && serverTtsAvailableRef.current !== false;
       let playing: Promise<void> = Promise.resolve();
       const speak = (sentence: string) => {
         const clean = cleanForSpeech(sentence, s.creator);
         if (!/[a-z0-9]/i.test(clean)) return;
         const audio =
-          s.engine === 'kokoro'
+          useServerTts && s.engine === 'kokoro'
             ? synthesizeSpeech(clean, { voiceId: s.kokoroVoice, speed: s.rate, signal: abort.signal }).catch(() => null)
-            : s.engine === 'ultron'
+            : useServerTts && s.engine === 'ultron'
               ? ultronSpeech(clean, abort.signal).catch(() => null)
               : null;
         playing = playing.then(async () => {
@@ -819,7 +932,7 @@ export function UltronPage() {
           const blob = await audio;
           if (runId !== runIdRef.current) return;
           if (phaseRef.current !== 'speaking') go('speaking');
-          if (s.engine !== 'browser' && blob) {
+          if (useServerTts && blob) {
             try { await playKokoro(blob, runId); }
             catch { if (runId === runIdRef.current) await playBrowser(clean, runId); }
           } else await playBrowser(clean, runId);
@@ -834,31 +947,29 @@ export function UltronPage() {
         : [];
 
       let full = '';
-      let pending = '';
+      const sentenceBuffer = new SentenceBuffer();
       say({ role: 'ultron', text: '' });
-      // Show and voice text as it arrives, one finished sentence at a time.
+      // Show and voice text as it arrives, one finished sentence/clause at a time.
       const feed = (delta: string) => {
         full += delta;
-        pending += delta;
         const shown = cleanForSpeech(full, s.creator);
         spokenRef.current = shown;
         setLog((l) => [...l.slice(0, -1), { role: 'ultron', text: shown }]);
-        let m: RegExpMatchArray | null;
-        while ((m = pending.match(/^([\s\S]*?[.!?…।])(\s+)/))) {
-          speak(m[1]);
-          pending = pending.slice(m[0].length);
+        for (const chunk of sentenceBuffer.push(delta)) {
+          speak(chunk);
         }
       };
       // The brain adds live data, Gmail, PC control, memory and reminders,
       // streamed so speech starts on the first sentence. If it fails before
       // answering, we fall back to plain streaming chat below.
+      let desktopFailed = false;
       {
         let brainFailed = false;
         try {
           const r = await fetch('/v1/ultron/reply/stream', {
             method: 'POST',
             headers: authHeaders({ 'Content-Type': 'application/json' }),
-            // events: status frames (effort, tool use) for the orb, mixed into the text
+            // events: status frames (effort, tool use, verified execution stages) for the orb & transcript
             body: JSON.stringify({ conversation_id: 'voice', messages, events: true, fast_mode: s.latencyMode === 'fast', provider_mode: s.aiMode }),
             signal: abort.signal,
           });
@@ -871,7 +982,23 @@ export function UltronPage() {
             const o = orbRef.current;
             if (ev.type === 'effort') o.effort = ev.level;
             else if (ev.type === 'tool') o.tools = Math.max(0, o.tools + (ev.phase === 'start' ? 1 : -1));
-            else if (ev.type === 'error') { brainFailed = true; orbBeat('errorAt'); }
+            else if (ev.type === 'status') {
+              const statusLine: Line = {
+                role: 'status',
+                stage: ev.stage,
+                meta: ev.tool,
+                text: ev.detail ? `${ev.label} — ${ev.detail}` : ev.label,
+              };
+              setLog((l) => (l.length > 0 ? [...l.slice(0, -1), statusLine, l[l.length - 1]] : [statusLine]));
+              if (ev.stage === 'failed' || ev.stage === 'local_agent_disconnected' || ev.stage === 'permission_required') {
+                desktopFailed = true;
+                if (ev.stage !== 'permission_required') orbBeat('errorAt');
+              }
+            } else if (ev.type === 'error') {
+              brainFailed = true;
+              desktopFailed = true;
+              orbBeat('errorAt');
+            }
           };
           for (;;) {
             const { done, value } = await reader.read();
@@ -913,11 +1040,12 @@ export function UltronPage() {
         const clean = cleanForSpeech(full, s.creator);
         setGuidance(clean);
       }
-      speak(pending);
+      const tail = sentenceBuffer.flush();
+      if (tail) speak(tail);
       await playing;
 
       if (runId !== runIdRef.current) return;
-      if (full) orbBeat('doneAt');
+      if (full && !desktopFailed) orbBeat('doneAt');
       orbRef.current.effort = 'easy';
       // History goes back to the cloud, so store it without the creator's name.
       historyRef.current.push({ role: 'assistant', content: cleanForSpeech(full) });
@@ -925,23 +1053,42 @@ export function UltronPage() {
       spokeAtRef.current = Date.now();
       setAwakeUntil(awakeRef.current);
       abortRef.current = null;
-      resume();
+      if (!commandQueueRef.current || commandQueueRef.current.length === 0) {
+        resume();
+      }
     },
     [go, orbBeat, playBrowser, playKokoro, resume, say, screenAnalysisEnabled, providerStatus],
   );
+  const respondRef = useRef(respond);
+  respondRef.current = respond;
+
+  useEffect(() => {
+    const queue = new ContinuousCommandQueue({
+      onExecute: async (cmd) => {
+        await respondRef.current(cmd.text);
+      },
+      onQueueChange: (count) => setQueuedCount(count),
+    });
+    commandQueueRef.current = queue;
+    return () => {
+      queue.clear();
+      commandQueueRef.current = null;
+    };
+  }, []);
 
   /** Speak a server event (fired reminder, morning brief) without asking the model. */
   const announce = useCallback(
     async (text: string) => {
       const runId = ++runIdRef.current;
       const s = settingsRef.current;
+      const useServerTts = s.engine !== 'browser' && serverTtsAvailableRef.current !== false;
       const shown = cleanForSpeech(text, s.creator);
       say({ role: 'ultron', text: shown });
       spokenRef.current = shown;
       go('speaking');
       for (const part of shown.match(/[^.!?…।]+[.!?…।]*\s*/g) || [shown]) {
         if (runId !== runIdRef.current) return;
-        if (s.engine !== 'browser') {
+        if (useServerTts) {
           const blob = await (s.engine === 'ultron'
             ? ultronSpeech(part)
             : synthesizeSpeech(part, { voiceId: s.kokoroVoice, speed: s.rate })).catch(() => null);
@@ -950,7 +1097,9 @@ export function UltronPage() {
         } else await playBrowser(part, runId);
       }
       spokeAtRef.current = Date.now();
-      if (runId === runIdRef.current) resume();
+      if (runId === runIdRef.current && (!commandQueueRef.current || commandQueueRef.current.length === 0)) {
+        resume();
+      }
     },
     [go, playBrowser, playKokoro, resume, say],
   );
@@ -976,65 +1125,128 @@ export function UltronPage() {
     return () => clearInterval(id);
   }, [announce, say]);
 
-  /** Shared by both ears: filter noise, apply the wake word, then answer. */
+  const stopMic = useCallback(() => {
+    stopRecognition();
+    void stopRecorder();
+    commandQueueRef.current?.clear();
+    streamRef.current?.getTracks().forEach((t) => t.stop());
+    streamRef.current = null;
+    micAnalyserRef.current = null;
+    setMicStatus('Microphone stopped');
+    if (phaseRef.current === 'listening') go('idle');
+  }, [go, stopRecognition, stopRecorder]);
+
+  const shutdown = useCallback(() => {
+    interrupt();
+    stopMic();
+    stopScreenShare();
+    void ctxRef.current?.close();
+    ctxRef.current = null;
+    outAnalyserRef.current = null;
+    go('idle');
+  }, [go, interrupt, stopMic, stopScreenShare]);
+
+  /** Unified command entry point shared by browser voice, Whisper/Groq, and typed HUD commands. */
   const handleHeard = useCallback(
-    async (raw: string) => {
+    async (raw: string, source: CommandSource = 'voice') => {
       let said = raw.trim();
-      console.info('[ultron] heard:', JSON.stringify(said));
-      if (!recentUtteranceGateRef.current.accept(said)) {
+      if (!said) return;
+      console.info('[ultron] heard (%s):', source, JSON.stringify(said));
+      if (source !== 'text' && !recentUtteranceGateRef.current.accept(said)) {
         console.info('[ultron] ignored an exact recent transcript replay');
         return;
       }
-      const control = parseUtteranceControl(said);
-      if (control.kind === 'stop') {
+
+      const intent = parseCommandIntent(said);
+      if (intent.kind === 'stop') {
         interrupt();
+        commandQueueRef.current?.clear();
         void interruptUltronReply('voice', true).catch(() => undefined);
-        streamRef.current?.getTracks().forEach((track) => track.stop());
-        streamRef.current = null;
-        micAnalyserRef.current = null;
-        setMicStatus('Microphone stopped');
-        stopScreenShare();
-        setScreenAnalysisEnabled(false);
-        say({ role: 'system', text: 'Stopped. Pending actions were cancelled; you have control.' });
-        go('idle');
+        if (intent.releaseMic) {
+          stopMic();
+          stopScreenShare();
+          setScreenAnalysisEnabled(false);
+          say({ role: 'system', text: 'Standing down. Microphone released.' });
+          go('idle');
+        } else {
+          say({ role: 'system', text: 'Stopped speaking. Still listening.' });
+          resume();
+        }
         return;
       }
-      if (control.kind === 'redirect') {
+      if (intent.kind === 'redirect') {
         interrupt();
-        await respond(control.instruction);
+        commandQueueRef.current?.markPreempted();
+        commandQueueRef.current?.enqueue(intent.instruction, source, { preempt: true });
         return;
       }
-      // Always listening: speaking over Ultron interrupts it (echo of its own
-      // voice was already filtered out by the recognizer).
-      if (phaseRef.current === 'thinking' || phaseRef.current === 'speaking') {
-        if (!settingsRef.current.bargeIn) return;
-        interrupt();
-      }
-      // "stop" / "wait" just silences Ultron (already done above); no reply.
-      if (STOP_WORDS.test(said)) return resume();
-      const ignore = (why: string) => {
-        if (said) setLog((l) => [...l, { role: 'system', text: `Ignored “${said}” (${why}).` }]);
+      if (intent.kind === 'look') {
+        setLook(intent.look);
+        say({ role: 'system', text: `Switched visual mode to ${intent.look}.` });
         resume();
-      };
-      // Whisper hallucinates short filler on near-silence; ignore it.
-      if (said.length < 2 || /^(thank you\.?|you\.?|bye\.?|\.+)$/i.test(said)) return ignore('sounded like noise');
-      if (settingsRef.current.wakeWord) {
-        // ponytail: fuzzy list of how speech-to-text tends to mishear "Ultron".
-        const WAKE = /\b(ultron|ultrons|ultran|altron|alltron|all tron|ul tron|ultra on)\b/i;
-        // Only the first question needs the wake word; follow-ups within
-        // FOLLOW_UP_MS of Ultron finishing a reply are heard directly.
-        const awake = Date.now() < awakeRef.current;
-        if (!awake && !WAKE.test(said)) return ignore('no “Ultron” wake word — turn it off in Settings to talk freely');
-        if (!awake) orbBeat('wakeAt');
-        said = said.replace(new RegExp(`^.*?${WAKE.source}[,.!?]?\\s*`, 'i'), '') || 'Yes?';
+        return;
       }
-      await respond(said);
+      if (intent.kind === 'clear' || intent.kind === 'new_chat') {
+        historyRef.current = [];
+        setLog([]);
+        say({ role: 'system', text: intent.kind === 'clear' ? 'Transcript cleared.' : 'Started a fresh voice session.' });
+        resume();
+        return;
+      }
+      if (intent.kind === 'navigate') {
+        if (intent.path === '/ultron') {
+          resume();
+          return;
+        }
+        shutdown();
+        navigate(intent.path);
+        return;
+      }
+
+      const payload = intent.kind === 'research' ? intent.query : intent.text;
+      said = payload;
+
+      if (source !== 'text') {
+        const ignore = (why: string) => {
+          if (said) setLog((l) => [...l, { role: 'system', text: `Ignored “${said}” (${why}).` }]);
+          if (phaseRef.current === 'listening') resume();
+        };
+        // Whisper hallucinates short filler on near-silence; ignore it.
+        if (said.length < 2 || /^(thank you\.?|you\.?|bye\.?|\.+)$/i.test(said)) return ignore('sounded like noise');
+        if (settingsRef.current.wakeWord) {
+          // ponytail: fuzzy list of how speech-to-text tends to mishear "Ultron".
+          const WAKE = /\b(ultron|ultrons|ultran|altron|alltron|all tron|ul tron|ultra on)\b/i;
+          // Only the first question needs the wake word; follow-ups within
+          // FOLLOW_UP_MS of Ultron finishing a reply are heard directly.
+          const awake = Date.now() < awakeRef.current;
+          if (!awake && !WAKE.test(said)) return ignore('no “Ultron” wake word — turn it off in Settings to talk freely');
+          if (!awake) orbBeat('wakeAt');
+          said = said.replace(new RegExp(`^.*?${WAKE.source}[,.!?]?\\s*`, 'i'), '') || 'Yes?';
+        }
+      }
+
+      const busy = phaseRef.current === 'thinking' || phaseRef.current === 'speaking';
+      if (busy) {
+        if (source === 'text' || settingsRef.current.bargeIn) {
+          interrupt(true);
+          commandQueueRef.current?.markPreempted();
+          commandQueueRef.current?.enqueue(said, source, { preempt: true });
+        } else {
+          // Continuous uninterrupted mode: queue the follow-up so nothing is dropped.
+          commandQueueRef.current?.enqueue(said, source, { preempt: false });
+          say({ role: 'system', text: `Queued: “${said}”` });
+        }
+        return;
+      }
+
+      commandQueueRef.current?.enqueue(said, source, { preempt: false });
     },
-    [go, interrupt, orbBeat, respond, resume, say, stopScreenShare],
+    [go, interrupt, navigate, orbBeat, resume, say, shutdown, stopMic, stopScreenShare],
   );
-  heardRef.current = (said) => void handleHeard(said);
+  heardRef.current = (said, source = 'voice') => void handleHeard(said, source);
   bargeRef.current = () => {
     interrupt();
+    commandQueueRef.current?.markPreempted();
     resume();
   };
 
@@ -1047,7 +1259,7 @@ export function UltronPage() {
       const { text } = settingsRef.current.ears === 'groq'
         ? await transcribeGroqAudio(blob, 'utterance.webm')
         : await transcribeAudio(blob, 'utterance.webm');
-      await handleHeard(text || '');
+      await handleHeard(text || '', 'whisper');
     } catch (e) {
       orbBeat('errorAt');
       say({ role: 'system', text: `Didn't catch that: ${(e as Error).message}` });
@@ -1095,30 +1307,12 @@ export function UltronPage() {
     }
   }, [orbBeat, resume, say]);
 
-  const stopMic = useCallback(() => {
-    void stopRecorder();
-    streamRef.current?.getTracks().forEach((t) => t.stop());
-    streamRef.current = null;
-    micAnalyserRef.current = null;
-    setMicStatus('Microphone stopped');
-    if (phaseRef.current === 'listening') go('idle');
-  }, [go, stopRecorder]);
-
-  const shutdown = useCallback(() => {
-    interrupt();
-    stopMic();
-    stopScreenShare();
-    void ctxRef.current?.close();
-    ctxRef.current = null;
-    outAnalyserRef.current = null;
-    go('idle');
-  }, [go, interrupt, stopMic, stopScreenShare]);
-
   /** Core / Space: start listening, stop listening, or interrupt a reply. */
   const onCore = useCallback(() => {
     const p = phaseRef.current;
     if (p === 'thinking' || p === 'speaking') {
       interrupt();
+      commandQueueRef.current?.clear();
       void interruptUltronReply('voice', true).catch(() => undefined);
       resume();
     } else if (streamRef.current) stopMic();
@@ -1130,9 +1324,7 @@ export function UltronPage() {
     const t = draft.trim();
     if (!t) return;
     setDraft('');
-    interrupt();
-    void stopRecorder();
-    void respond(t);
+    void handleHeard(t, 'text');
   };
 
   useEffect(() => {
@@ -1154,6 +1346,7 @@ export function UltronPage() {
             escapeAtRef.current = now;
             if (phaseRef.current === 'thinking' || phaseRef.current === 'speaking') {
               interrupt();
+              commandQueueRef.current?.clear();
               void interruptUltronReply('voice', true).catch(() => undefined);
               resume();
               say({ role: 'system', text: 'Stopped. Press Escape again to exit voice mode.' });
@@ -1171,10 +1364,11 @@ export function UltronPage() {
     return () => window.removeEventListener('keydown', onKey);
   }, [actions, interrupt, navigate, onCore, resume, say, showSettings, shutdown, stopMic]);
 
-  // Moving the physical pointer over the Ultron window is an immediate manual
-  // takeover: cancel speech/model streaming and release the microphone.
+  // Optional manual pointer takeover (disabled by default so normal mouse movement
+  // never interrupts continuous hands-free voice flow).
   useEffect(() => {
     const onPointerMove = (e: PointerEvent) => {
+      if (!settingsRef.current.pointerTakeover) return;
       const p = pointerRef.current;
       const moved = p.ready && Math.hypot(e.clientX - p.x, e.clientY - p.y) > 12;
       p.x = e.clientX;
@@ -1182,6 +1376,7 @@ export function UltronPage() {
       p.ready = true;
       if (!moved || (phaseRef.current !== 'thinking' && phaseRef.current !== 'speaking')) return;
       interrupt();
+      commandQueueRef.current?.clear();
       void interruptUltronReply('voice', true).catch(() => undefined);
       stopMic();
       setScreenAnalysisEnabled(false);
@@ -1478,10 +1673,25 @@ export function UltronPage() {
             <h2>Transcript</h2><span aria-hidden>{folded.log ? '▸' : '▾'}</span>
           </button>
           <div ref={logRef} className="jv-log-body" aria-live="polite" hidden={folded.log}>
-            {!log.some((l) => l.role !== 'system') && <p className="jv-hint">Press Space or tap the core to speak. Move the mouse to take over; double-tap Escape to exit.</p>}
+            {!log.some((l) => l.role !== 'system') && <p className="jv-hint">Press Space or tap the core to speak continuously. Say “stop” to silence a reply while keeping the mic live, “stop listening” to stand down, or double-tap Escape to exit.</p>}
             {log.map((l, i) => l.role !== 'system' && (
-              <p key={i} className={`jv-line jv-${l.role}`}>
-                <b>{l.role === 'user' ? 'You' : l.role === 'ultron' ? 'Ultron' : 'System'}</b>
+              <p
+                key={i}
+                className={
+                  l.role === 'status'
+                    ? `jv-line jv-exec-status jv-stage-${l.stage || 'progress'}`
+                    : `jv-line jv-${l.role}`
+                }
+              >
+                <b>
+                  {l.role === 'user'
+                    ? 'You'
+                    : l.role === 'ultron'
+                      ? 'Ultron'
+                      : l.role === 'status'
+                        ? (l.meta ? `Desktop · ${l.meta}` : 'Desktop Status')
+                        : 'System'}
+                </b>
                 {l.text || <span className="jv-dots" aria-label="thinking">···</span>}
               </p>
             ))}
@@ -1506,6 +1716,7 @@ export function UltronPage() {
           <div className="jv-status" role="status">
             <span className="jv-dot" />
             {statusText}
+            {queuedCount > 0 ? ` · ${queuedCount} queued` : ''}
           </div>
           <p className="jv-live" aria-live="polite">{heardLive && `“${heardLive}”`}</p>
         </div>
@@ -1542,6 +1753,19 @@ export function UltronPage() {
                   : 'Whisper · unavailable'}</dd>
             <dt>Voice</dt>
             <dd>{settings.engine === 'ultron' ? 'Ultron' : settings.engine === 'browser' ? pickBrowserVoice(settings.browserVoice)?.name.replace(/^Microsoft /, '') || 'Browser' : `Kokoro · ${settings.kokoroVoice}`}</dd>
+            <dt>Speed</dt>
+            <dd className="jv-speed-dd">
+              <input
+                type="range"
+                aria-label="Voice speed"
+                min="0.5"
+                max="1.5"
+                step="0.05"
+                value={settings.rate}
+                onChange={(e) => update({ rate: Number(e.target.value) })}
+              />
+              <span>{settings.rate.toFixed(2)}×</span>
+            </dd>
             <dt>Screen</dt>
             <dd>{screenStream ? screenAnalysisEnabled ? 'Live · Groq Vision' : 'Live preview · local' : 'Not shared'}</dd>
           </dl>
@@ -1713,6 +1937,8 @@ export function UltronPage() {
                 <option value="en-IN">English (India)</option>
                 <option value="en-GB">English (UK)</option>
                 <option value="en-US">English (US)</option>
+                <option value="ta-IN">Tamil (தமிழ்)</option>
+                <option value="ta-Latn">Tanglish (Tamil + English)</option>
                 <option value="hi-IN">Hindi (Ultron replies in Hindi)</option>
               </select>
             </label>
@@ -1755,7 +1981,7 @@ export function UltronPage() {
 
             <label>
               Speaking speed <output>{settings.rate.toFixed(2)}×</output>
-              <input type="range" min="0.7" max="1.5" step="0.05" value={settings.rate} onChange={(e) => update({ rate: Number(e.target.value) })} />
+              <input type="range" min="0.5" max="1.5" step="0.05" value={settings.rate} onChange={(e) => update({ rate: Number(e.target.value) })} />
             </label>
 
             <label>
@@ -1794,6 +2020,11 @@ export function UltronPage() {
             <label className="jv-check">
               <input type="checkbox" checked={settings.wakeWord} onChange={(e) => update({ wakeWord: e.target.checked })} />
               Say “Ultron” to start (follow-ups within 30 s don’t need it)
+            </label>
+
+            <label className="jv-check">
+              <input type="checkbox" checked={settings.pointerTakeover} onChange={(e) => update({ pointerTakeover: e.target.checked })} />
+              Moving the mouse stops Ultron and releases the microphone
             </label>
 
             <button className="jv-reset" onClick={() => update(DEFAULTS)}>
@@ -1867,17 +2098,25 @@ const CSS = `
 .jv-annotation-edit button{border:1px solid var(--line);border-radius:7px;padding:4px 8px;background:transparent;color:var(--muted);cursor:pointer}
 .jv button:focus-visible,.jv input:focus-visible,.jv select:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
 .jv-stage{position:relative;flex:1;min-height:0;display:grid;grid-template-columns:minmax(240px,1fr) auto minmax(240px,1fr);gap:24px;align-items:center;padding:0 24px}
-.jv-panel{align-self:stretch;margin:12px 0;display:flex;flex-direction:column;min-height:0;padding:16px 18px;border:1px solid var(--line);border-radius:14px;background:var(--panel);backdrop-filter:blur(6px);position:relative}
+.jv-panel{align-self:stretch;margin:12px 0;display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden;padding:16px 18px;border:1px solid var(--line);border-radius:14px;background:var(--panel);backdrop-filter:blur(6px);position:relative}
 .jv-panel::before,.jv-panel::after{content:"";position:absolute;width:14px;height:14px;border-color:var(--acc);border-style:solid}
 .jv-panel::before{top:-1px;left:-1px;border-width:2px 0 0 2px;border-top-left-radius:14px}
 .jv-panel::after{bottom:-1px;right:-1px;border-width:0 2px 2px 0;border-bottom-right-radius:14px}
 .jv-panel h2{margin:0 0 12px;font:600 12px/1 "Cascadia Mono",Consolas,monospace;letter-spacing:.3em;text-transform:uppercase;color:var(--acc)}
 .jv-log{max-height:calc(100vh - 190px)}
-.jv-log-body{overflow-y:auto;display:flex;flex-direction:column;gap:12px;padding-right:6px;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
-.jv-line{margin:0;font-size:15px;line-height:1.55}
+.jv-log-body{overflow-y:auto;overflow-x:hidden;min-width:0;display:flex;flex-direction:column;gap:12px;padding-right:6px;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+.jv-line{margin:0;font-size:15px;line-height:1.55;min-width:0;overflow-wrap:anywhere;word-break:break-word}
 .jv-line b{display:block;font:600 11px/1.6 "Cascadia Mono",Consolas,monospace;letter-spacing:.2em;text-transform:uppercase;color:var(--muted)}
 .jv-ultron b{color:var(--acc)}
 .jv-system{color:#ffb4a8;font-size:13px}
+.jv-exec-status{font:12px/1.45 "Cascadia Mono",Consolas,ui-monospace,monospace;padding:5px 9px;border-left:2px solid var(--line);border-radius:0 6px 6px 0;background:rgba(255,255,255,.03);color:var(--muted)}
+.jv-exec-status b{font-size:10px;letter-spacing:.14em}
+.jv-stage-completed{border-left-color:#3dffa8;color:#b8ffe0;background:rgba(61,255,168,.07)}
+.jv-stage-completed b{color:#3dffa8}
+.jv-stage-failed,.jv-stage-local_agent_disconnected{border-left-color:#ff4d5e;color:#ffb4bc;background:rgba(255,77,94,.08)}
+.jv-stage-failed b,.jv-stage-local_agent_disconnected b{color:#ff6b78}
+.jv-stage-permission_required{border-left-color:#ffc247;color:#ffe6b3;background:rgba(255,194,71,.08)}
+.jv-stage-permission_required b{color:#ffc247}
 .jv-hint{margin:0;color:var(--muted);font-size:14px}
 .jv-dots{animation:jv-blink 1s steps(2) infinite}
 .jv-sys{align-self:center;margin:0}
@@ -1886,6 +2125,9 @@ const CSS = `
 .jv-sys dl{display:grid;grid-template-columns:auto 1fr;gap:10px 14px;margin:0;font-size:14px}
 .jv-sys dt{color:var(--muted);font:12px/1.6 "Cascadia Mono",Consolas,monospace;letter-spacing:.12em;text-transform:uppercase}
 .jv-sys dd{margin:0;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.jv-speed-dd{display:flex;align-items:center;justify-content:flex-end;gap:8px;white-space:nowrap}
+.jv-speed-dd input[type=range]{width:92px;accent-color:var(--acc);cursor:pointer}
+.jv-speed-dd span{font:600 12px/1 "Cascadia Mono",Consolas,monospace;color:var(--text);min-width:42px;text-align:right}
 .jv-sev-row{display:flex;flex-wrap:wrap;gap:6px;margin:2px 0 10px}
 .jv-sev{font:600 10px/1 "Cascadia Mono",Consolas,monospace;letter-spacing:.08em;text-transform:uppercase;padding:4px 7px;border-radius:6px;border:1px solid currentColor;white-space:nowrap}
 .jv-finds{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:7px;max-height:200px;overflow-y:auto;scrollbar-width:thin;scrollbar-color:var(--line) transparent}

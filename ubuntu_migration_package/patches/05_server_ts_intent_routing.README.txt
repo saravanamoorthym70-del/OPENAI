@@ -1,0 +1,17 @@
+# Note on server.ts Unified Diff
+#
+# The cloud server.ts is a Node.js Express stub replacing the Python FastAPI backend
+# for the AI Studio browser preview. Do NOT overwrite your Ubuntu server.ts blindly.
+# The full reference copy is included at: reference_full_files/server.ts
+#
+# Summary of exact changes made to server.ts (compare with: diff -u <ubuntu>/server.ts reference_full_files/server.ts):
+#   1. Import `classifyIntent` from `./server/intentRouter.ts`.
+#   2. In `POST /v1/ultron/reply/stream`:
+#      - Attach `reqAbort = new AbortController()` on request close.
+#      - Run `const intent = classifyIntent(lastUser)` and emit `stage: 'intent_routed'`.
+#      - Path E (`ambiguous`): return `intent.clarificationPrompt` directly.
+#      - Path B (`desktop_action`): run `companion.executeVoiceDesktopCommand(lastUser, emitStage)`.
+#      - Path D (`mixed_task`): emit `stage: 'plan_ready'`; execute desktop steps if connected or report honestly; stream AI follow-up when requested.
+#      - Path C (`screen_understanding`): check `companion.getScreenStatus()` privacy/authorization flags; stream authorized OCR/AT-SPI context or explain honestly.
+#      - Path A (`conversation`): preserve memory/clock/agents/telemetry shortcuts; otherwise stream via `companion.streamConversation(...)` (Gemini or Ollama) with multi-turn history and detected language.
+#      - Only emit `streamWords(res, reply)` when `streamedLive` is false.

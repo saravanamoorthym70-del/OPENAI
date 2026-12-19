@@ -1,0 +1,49 @@
+--- a/server/safety.ts
++++ b/server/safety.ts
+@@ -647,6 +647,18 @@
+ 
+     case "move_mouse": {
+       const out: Record<string, unknown> = {};
++      if (input.relative === true) {
++        if (!isFiniteInRange(input.dx, -5000, 5000) || !isFiniteInRange(input.dy, -5000, 5000)) {
++          return { ok: false, args: {}, error: "Relative move_mouse requires finite dx and dy in [-5000, 5000]." };
++        }
++        out.relative = true;
++        out.dx = Math.round(input.dx);
++        out.dy = Math.round(input.dy);
++        if (input.label !== undefined && isSafeText(input.label, 1, 120)) {
++          out.label = input.label.trim();
++        }
++        return { ok: true, args: out };
++      }
+       if (input.position === "center") {
+         out.position = "center";
+         if (input.label !== undefined && isSafeText(input.label, 1, 120)) {
+@@ -655,7 +667,7 @@
+         return { ok: true, args: out };
+       }
+       if (!isFiniteInRange(input.x, 0, 10000) || !isFiniteInRange(input.y, 0, 10000)) {
+-        return { ok: false, args: {}, error: "move_mouse requires finite x and y coordinates in [0, 10000] or position: 'center'." };
++        return { ok: false, args: {}, error: "move_mouse requires finite x and y coordinates in [0, 10000], position: 'center', or relative: true with dx/dy." };
+       }
+       out.x = Math.round(input.x);
+       out.y = Math.round(input.y);
+--- a/server/gemini.ts
++++ b/server/gemini.ts
+@@ -121,7 +121,7 @@
+     "- Be completely honest about execution boundaries: never claim you clicked, typed, opened a file, or changed system settings unless a verified tool execution result explicitly confirms it.",
+     options.localAgentConnected
+       ? "- A local Linux desktop agent is connected. You may suggest concrete allowlisted desktop steps, noting that medium/high-risk actions require user confirmation."
+-      : "- Running in Browser-Only Mode (no local Linux desktop agent connected). You can still explain authorized browser screen frames, summarize content, read aloud, and draft action plans, but clearly explain that host desktop control requires pairing the local Linux agent.",
++      : "- Answer ordinary conversation, greetings, coding help, and general questions naturally and directly. Do NOT mention 'Browser-Only Mode' or pairing unless the user specifically asks you to control their host Linux desktop (move mouse, click, type, launch apps, brightness, files, or screen capture).",
+     options.hasScreenContext
+       ? "- The user explicitly shared a current screen frame or OCR snippet for this turn. Reference what is actually visible without inventing elements."
+       : "- No screen frame is attached for this turn. Do not claim to see the user's desktop.",
+--- a/.gitignore
++++ b/.gitignore
+@@ -131,3 +131,5 @@
+ minion_logs/
+ *.oj-debug.json
+ oj-debug.*.json
++.ultron/
++agent-pairing.json

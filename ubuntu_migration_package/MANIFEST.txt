@@ -1,0 +1,49 @@
+# ULTRON UBUNTU MIGRATION PACKAGE — MANIFEST
+# Payload + inventory file count: 45 (+ MANIFEST.txt)
+# Format: <category> | <bytes> | <path>
+
+docs | 3667 | DEPENDENCIES_AND_ENV.md
+docs | 4684 | INVENTORY.md
+docs | 2159 | README_MIGRATION_GUIDE.md
+deploy (templates) | 1176 | deploy/Dockerfile
+deploy (templates) | 1302 | deploy/cloud-run-service.yaml
+deploy (templates) | 1616 | deploy/firebase-blueprint.json
+scripts (installer/verify/rollback) | 5384 | install-ultron-migration.sh
+new_files (additive) | 37396 | new_files/frontend/src/components/Companion/WorkspaceSuitePanel.tsx
+new_files (additive) | 7492 | new_files/frontend/src/lib/workspaceApi.ts
+new_files (additive) | 2388 | new_files/local_agent/README.md
+new_files (additive) | 34503 | new_files/local_agent/test_agent.py
+new_files (additive) | 86326 | new_files/local_agent/ultron_linux_agent.py
+new_files (additive) | 4718 | new_files/scripts/start-ultron-unified.sh
+new_files (additive) | 2911 | new_files/server/developerMode.test.ts
+new_files (additive) | 13884 | new_files/server/developerMode.ts
+new_files (additive) | 6807 | new_files/server/intentRouter.test.ts
+new_files (additive) | 21070 | new_files/server/intentRouter.ts
+new_files (additive) | 3111 | new_files/server/memoryStore.test.ts
+new_files (additive) | 12417 | new_files/server/memoryStore.ts
+new_files (additive) | 3319 | new_files/server/security.test.ts
+new_files (additive) | 14761 | new_files/server/security.ts
+patches (optional unified diffs) | 13560 | patches/01_local_agent_socket_relmove_pairing.patch
+patches (optional unified diffs) | 2866 | patches/02_safety_gemini_gitignore.patch
+patches (optional unified diffs) | 4128 | patches/03_voice_command_router.patch
+patches (optional unified diffs) | 10215 | patches/04_companion_router.patch
+patches (optional unified diffs) | 1441 | patches/05_server_ts_intent_routing.README.txt
+patches (optional unified diffs) | 15743 | patches/05_server_ts_intent_routing.patch
+patches (optional unified diffs) | 7569 | patches/06_tests.patch
+reference_full_files (diff/review only) | 1276 | reference_full_files/.env.example
+reference_full_files (diff/review only) | 5984 | reference_full_files/WAYLAND_VALIDATION.md
+reference_full_files (diff/review only) | 42482 | reference_full_files/frontend/src/lib/api.ts
+reference_full_files (diff/review only) | 16469 | reference_full_files/frontend/src/lib/companionApi.ts
+reference_full_files (diff/review only) | 62957 | reference_full_files/frontend/src/pages/CompanionPage.tsx
+reference_full_files (diff/review only) | 615 | reference_full_files/package.json
+reference_full_files (diff/review only) | 76973 | reference_full_files/server.ts
+reference_full_files (diff/review only) | 83309 | reference_full_files/server/companionRouter.ts
+reference_full_files (diff/review only) | 10785 | reference_full_files/server/desktopEngine.test.ts
+reference_full_files (diff/review only) | 23505 | reference_full_files/server/desktopEngine.ts
+reference_full_files (diff/review only) | 27388 | reference_full_files/server/gemini.ts
+reference_full_files (diff/review only) | 5277 | reference_full_files/server/safety.test.ts
+reference_full_files (diff/review only) | 34833 | reference_full_files/server/safety.ts
+reference_full_files (diff/review only) | 25044 | reference_full_files/server/voiceCommandRouter.test.ts
+reference_full_files (diff/review only) | 18444 | reference_full_files/server/voiceCommandRouter.ts
+scripts (installer/verify/rollback) | 3094 | rollback-ultron-migration.sh
+scripts (installer/verify/rollback) | 7684 | verify-ultron-migration.sh

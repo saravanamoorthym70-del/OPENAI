@@ -1,0 +1,809 @@
+#!/usr/bin/env python3
+"""Automated unit & HTTP integration tests for Ultron Local Linux Desktop Agent."""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import tempfile
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+from ultron_linux_agent import (
+    AgentState,
+    is_allowed_origin,
+    load_or_create_pairing_token,
+    make_handler,
+    redact_secrets,
+    resolve_confined_home_path,
+    save_pairing_config,
+)
+
+
+class TestUltronLinuxAgent(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_home = tempfile.TemporaryDirectory()
+        self.home_path = Path(self.tmp_home.name).resolve()
+        (self.home_path / "Documents").mkdir(parents=True, exist_ok=True)
+        (self.home_path / "Documents" / "notes.txt").write_text("Ultron local notes", encoding="utf-8")
+
+        self.tmp_backlight = tempfile.TemporaryDirectory()
+        self.backlight_path = Path(self.tmp_backlight.name).resolve()
+
+        self.token = "test-ultron-pairing-token-123456"
+        self.state = AgentState(
+            token=self.token,
+            home_dir=self.home_path,
+            backlight_dir=self.backlight_path,
+        )
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.state))
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp_home.cleanup()
+        self.tmp_backlight.cleanup()
+
+    def _create_sysfs_backlight(
+        self,
+        name: str = "intel_backlight",
+        brightness: int = 500,
+        max_brightness: int = 1000,
+        actual_brightness: int | None = None,
+    ) -> Path:
+        dev = self.backlight_path / name
+        dev.mkdir(parents=True, exist_ok=True)
+        (dev / "brightness").write_text(f"{brightness}\n", encoding="utf-8")
+        (dev / "max_brightness").write_text(f"{max_brightness}\n", encoding="utf-8")
+        if actual_brightness is not None:
+            (dev / "actual_brightness").write_text(f"{actual_brightness}\n", encoding="utf-8")
+        return dev
+
+    def _request(self, path: str, method: str = "GET", body: dict | None = None, token: str | None = None, origin: str | None = None):
+        headers: dict[str, str] = {}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        if origin is not None:
+            headers["Origin"] = origin
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode("utf-8")
+        req = Request(f"http://127.0.0.1:{self.port}{path}", data=data, headers=headers, method=method)
+        try:
+            with urlopen(req, timeout=4) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except HTTPError as err:
+            return err.code, json.loads(err.read().decode("utf-8"))
+
+    def test_requires_valid_bearer_token(self) -> None:
+        code, data = self._request("/v1/health")
+        self.assertEqual(code, 401)
+        self.assertFalse(data["ok"])
+
+        code_bad, _ = self._request("/v1/health", token="wrong-token")
+        self.assertEqual(code_bad, 401)
+
+        code_ok, ok_data = self._request("/v1/health", token=self.token)
+        self.assertEqual(code_ok, 200)
+        self.assertTrue(ok_data["ok"])
+
+    def test_origin_allowlist_blocks_untrusted_sites(self) -> None:
+        self.assertTrue(is_allowed_origin("http://localhost:3000"))
+        self.assertTrue(is_allowed_origin("http://127.0.0.1:3000"))
+        self.assertTrue(is_allowed_origin("https://example-preview.run.app"))
+        self.assertFalse(is_allowed_origin("https://evil.example.com"))
+
+        code, data = self._request("/v1/health", token=self.token, origin="https://evil.example.com")
+        self.assertEqual(code, 403)
+        self.assertFalse(data["ok"])
+
+    def test_blocks_non_allowlisted_and_shell_injection_tools(self) -> None:
+        code, data = self._request(
+            "/v1/execute",
+            method="POST",
+            body={"tool": "run_shell", "args": {"cmd": "rm -rf /"}},
+            token=self.token,
+        )
+        self.assertEqual(code, 400)
+        self.assertIn("allowlist", data["error"].lower())
+
+        code2, data2 = self._request(
+            "/v1/execute",
+            method="POST",
+            body={"tool": "launch_app", "args": {"app": "firefox; cat /etc/passwd"}},
+            token=self.token,
+        )
+        self.assertEqual(code2, 400)
+        self.assertFalse(data2["ok"])
+
+    def test_home_path_confinement_blocks_traversal(self) -> None:
+        safe = resolve_confined_home_path("Documents/notes.txt", self.home_path)
+        self.assertEqual(safe, self.home_path / "Documents" / "notes.txt")
+
+        with self.assertRaises(ValueError):
+            resolve_confined_home_path("/etc/passwd", self.home_path)
+        with self.assertRaises(ValueError):
+            resolve_confined_home_path("../../etc/shadow", self.home_path)
+        with self.assertRaises(ValueError):
+            resolve_confined_home_path(str(self.home_path), self.home_path)
+
+    def test_find_recent_documents_returns_home_docs(self) -> None:
+        code, data = self._request(
+            "/v1/execute",
+            method="POST",
+            body={"tool": "find_recent_documents", "args": {"query": "notes", "limit": 5}},
+            token=self.token,
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue(data["ok"])
+        self.assertEqual(len(data["documents"]), 1)
+        self.assertTrue(data["documents"][0]["path"].endswith("notes.txt"))
+
+    def test_stop_increments_generation(self) -> None:
+        before = self.state.cancel_generation
+        code, data = self._request(
+            "/v1/stop",
+            method="POST",
+            body={"reason": "Emergency test stop"},
+            token=self.token,
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["generation"], before + 1)
+
+    def test_capabilities_endpoint_and_secret_redaction(self) -> None:
+        code, data = self._request("/v1/capabilities", token=self.token)
+        self.assertEqual(code, 200)
+        self.assertIn("tools_installed", data)
+        self.assertIn("allowlisted_operations", data)
+        for required_tool in (
+            "get_desktop_status",
+            "capture_screen",
+            "inspect_accessibility_tree",
+            "find_visible_element",
+            "open_application",
+            "open_document",
+            "click_element",
+            "double_click_element",
+            "right_click_element",
+            "type_text",
+            "press_key",
+            "scroll_screen",
+            "read_clipboard",
+            "write_clipboard",
+            "control_media",
+            "set_brightness",
+            "set_brightness_relative",
+            "get_brightness",
+            "lock_screen",
+            "cancel_current_action",
+        ):
+            self.assertIn(required_tool, data["allowlisted_operations"])
+
+        redacted = redact_secrets("Authorization: Bearer supersecret123 AIzaSyD1234567890123456789012")
+        self.assertNotIn("supersecret123", redacted)
+        self.assertNotIn("AIzaSyD1234567890123456789012", redacted)
+
+    def test_phase2_get_desktop_status_and_cancel_current_action(self) -> None:
+        code, data = self._request(
+            "/v1/execute",
+            method="POST",
+            body={"tool": "get_desktop_status", "args": {}},
+            token=self.token,
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue(data["ok"])
+        self.assertIn("desktop_session", data)
+        self.assertIn("capabilities", data)
+        self.assertIn("tools_installed", data["capabilities"])
+
+        before = self.state.cancel_generation
+        code_cancel, cancel_data = self._request(
+            "/v1/execute",
+            method="POST",
+            body={"tool": "cancel_current_action", "args": {"reason": "User test cancel"}},
+            token=self.token,
+        )
+        self.assertEqual(code_cancel, 200)
+        self.assertTrue(cancel_data["ok"])
+        self.assertEqual(cancel_data["generation"], before + 1)
+
+    def test_phase2_find_visible_element_and_strict_input_validation(self) -> None:
+        # Empty query rejected
+        code_empty, _ = self._request(
+            "/v1/execute",
+            method="POST",
+            body={"tool": "find_visible_element", "args": {"query": ""}},
+            token=self.token,
+        )
+        self.assertEqual(code_empty, 400)
+
+        # Valid query returns structured target payload even without live AT-SPI desktop
+        code_find, find_data = self._request(
+            "/v1/execute",
+            method="POST",
+            body={"tool": "find_visible_element", "args": {"query": "Save button", "intendedAction": "click"}},
+            token=self.token,
+        )
+        self.assertEqual(code_find, 200)
+        self.assertTrue(find_data["ok"])
+        self.assertIn("tier", find_data)
+        self.assertIn("confidence", find_data)
+        self.assertTrue(find_data["needsClarification"])
+
+        # Invalid scroll direction rejected
+        code_scroll, scroll_data = self._request(
+            "/v1/execute",
+            method="POST",
+            body={"tool": "scroll_screen", "args": {"direction": "diagonal", "amount": 3}},
+            token=self.token,
+        )
+        self.assertEqual(code_scroll, 400)
+        self.assertFalse(scroll_data["ok"])
+
+        # Shell metacharacters in press_key rejected
+        code_key, key_data = self._request(
+            "/v1/execute",
+            method="POST",
+            body={"tool": "press_key", "args": {"keys": ["Ctrl; rm -rf /"]}},
+            token=self.token,
+        )
+        self.assertEqual(code_key, 400)
+        self.assertFalse(key_data["ok"])
+
+        # Invalid negative coordinates in click_element rejected
+        code_click, click_data = self._request(
+            "/v1/execute",
+            method="POST",
+            body={"tool": "click_element", "args": {"x": -10, "y": 50}},
+            token=self.token,
+        )
+        self.assertEqual(code_click, 400)
+        self.assertFalse(click_data["ok"])
+
+    def test_brightness_relative_increase_and_decrease_verified(self) -> None:
+        dev = self._create_sysfs_backlight("intel_backlight", brightness=500, max_brightness=1000)
+
+        code_inc, inc = self._request(
+            "/v1/execute",
+            method="POST",
+            body={"tool": "set_brightness_relative", "args": {"direction": "increase", "amount": 10}},
+            token=self.token,
+        )
+        self.assertEqual(code_inc, 200)
+        self.assertTrue(inc["ok"])
+        self.assertTrue(inc["verified"])
+        self.assertEqual(inc["status"], "completed")
+        self.assertEqual(inc["before_percent"], 50)
+        self.assertEqual(inc["after_percent"], 60)
+        self.assertEqual(inc["delta_percent"], 10)
+        self.assertEqual(int((dev / "brightness").read_text(encoding="utf-8").strip()), 600)
+
+        code_dec, dec = self._request(
+            "/v1/execute",
+            method="POST",
+            body={"tool": "set_brightness_relative", "args": {"direction": "decrease", "amount": 15}},
+            token=self.token,
+        )
+        self.assertEqual(code_dec, 200)
+        self.assertTrue(dec["ok"])
+        self.assertTrue(dec["verified"])
+        self.assertEqual(dec["before_percent"], 60)
+        self.assertEqual(dec["after_percent"], 45)
+        self.assertEqual(int((dev / "brightness").read_text(encoding="utf-8").strip()), 450)
+
+    def test_brightness_absolute_read_and_invalid_values(self) -> None:
+        dev = self._create_sysfs_backlight("amdgpu_bl0", brightness=300, max_brightness=1000)
+
+        code_set, set_res = self._request(
+            "/v1/execute",
+            method="POST",
+            body={"tool": "set_brightness", "args": {"level": 75}},
+            token=self.token,
+        )
+        self.assertEqual(code_set, 200)
+        self.assertTrue(set_res["ok"])
+        self.assertTrue(set_res["verified"])
+        self.assertEqual(set_res["after_percent"], 75)
+        self.assertEqual(int((dev / "brightness").read_text(encoding="utf-8").strip()), 750)
+
+        code_get, get_res = self._request(
+            "/v1/execute",
+            method="POST",
+            body={"tool": "get_brightness", "args": {}},
+            token=self.token,
+        )
+        self.assertEqual(code_get, 200)
+        self.assertTrue(get_res["ok"])
+        self.assertEqual(get_res["percent"], 75)
+
+        for bad_tool, bad_args in [
+            ("set_brightness", {"level": 0}),
+            ("set_brightness", {"level": 105}),
+            ("set_brightness", {"level": -5}),
+            ("set_brightness_relative", {"direction": "increase", "amount": 0}),
+            ("set_brightness_relative", {"direction": "increase", "amount": 101}),
+            ("set_brightness_relative", {"direction": "sideways", "amount": 10}),
+        ]:
+            code_bad, bad = self._request(
+                "/v1/execute",
+                method="POST",
+                body={"tool": bad_tool, "args": bad_args},
+                token=self.token,
+            )
+            self.assertEqual(code_bad, 400, f"Expected 400 for {bad_tool} {bad_args}")
+            self.assertFalse(bad["ok"])
+
+    def test_brightness_missing_device_reports_device_missing(self) -> None:
+        # backlight_path is empty and container has no brightnessctl/gdbus
+        with mock.patch("ultron_linux_agent.shutil.which", return_value=None):
+            code, data = self._request(
+                "/v1/execute",
+                method="POST",
+                body={"tool": "set_brightness_relative", "args": {"direction": "increase", "amount": 10}},
+                token=self.token,
+            )
+        self.assertEqual(code, 200)
+        self.assertFalse(data["ok"])
+        self.assertFalse(data["verified"])
+        self.assertEqual(data["status"], "device_missing")
+
+    def test_brightness_permission_denied_reports_permission_required(self) -> None:
+        dev = self._create_sysfs_backlight("intel_backlight", brightness=500, max_brightness=1000)
+        br_file = dev / "brightness"
+
+        if os.geteuid() != 0:
+            br_file.chmod(0o444)
+            try:
+                with mock.patch("ultron_linux_agent.shutil.which", return_value=None):
+                    code, data = self._request(
+                        "/v1/execute",
+                        method="POST",
+                        body={"tool": "set_brightness_relative", "args": {"direction": "increase", "amount": 10}},
+                        token=self.token,
+                    )
+            finally:
+                br_file.chmod(0o644)
+        else:
+            # Root ignores POSIX 0444 mode bits; raise PermissionError on sysfs write_text
+            orig_write = Path.write_text
+
+            def deny_brightness_write(path_self: Path, *args, **kwargs):
+                if path_self.resolve() == br_file.resolve():
+                    raise PermissionError(13, "Permission denied", str(path_self))
+                return orig_write(path_self, *args, **kwargs)
+
+            with mock.patch("ultron_linux_agent.shutil.which", return_value=None), mock.patch.object(
+                Path, "write_text", new=deny_brightness_write
+            ):
+                code, data = self._request(
+                    "/v1/execute",
+                    method="POST",
+                    body={"tool": "set_brightness_relative", "args": {"direction": "increase", "amount": 10}},
+                    token=self.token,
+                )
+
+        self.assertEqual(code, 200)
+        self.assertFalse(data["ok"])
+        self.assertFalse(data["verified"])
+        self.assertEqual(data["status"], "permission_required")
+        self.assertIn("video", data["error"].lower())
+
+    def test_brightness_verification_failure_when_hardware_does_not_update(self) -> None:
+        # actual_brightness stays frozen at 500 even after writing 600 to brightness
+        self._create_sysfs_backlight(
+            "intel_backlight",
+            brightness=500,
+            max_brightness=1000,
+            actual_brightness=500,
+        )
+        with mock.patch("ultron_linux_agent.shutil.which", return_value=None):
+            code, data = self._request(
+                "/v1/execute",
+                method="POST",
+                body={"tool": "set_brightness_relative", "args": {"direction": "increase", "amount": 10}},
+                token=self.token,
+            )
+        self.assertEqual(code, 200)
+        self.assertFalse(data["ok"])
+        self.assertFalse(data["verified"])
+        self.assertEqual(data["status"], "verification_failed")
+        self.assertEqual(data["before_percent"], 50)
+        self.assertEqual(data["target_percent"], 60)
+        self.assertEqual(data["after_percent"], 50)
+
+    def _setup_fake_ydotool(self) -> tuple[tempfile.TemporaryDirectory, Path, Path, Path]:
+        tmp_bin = tempfile.TemporaryDirectory()
+        bin_dir = Path(tmp_bin.name)
+        log_file = bin_dir / "ydotool.jsonl"
+        fake_sock = bin_dir / ".ydotool_socket"
+        uds = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        uds.bind(str(fake_sock))
+        uds.listen(1)
+        self.addCleanup(uds.close)
+        fake_sock.chmod(0o600)
+        script = bin_dir / "ydotool"
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys, time\n"
+            "args = sys.argv[1:]\n"
+            "log_path = os.environ.get('FAKE_YDOTOOL_LOG', '')\n"
+            "if log_path:\n"
+            "    with open(log_path, 'a', encoding='utf-8') as f:\n"
+            "        f.write(json.dumps({'argv': args, 'socket': os.environ.get('YDOTOOL_SOCKET', '')}) + '\\n')\n"
+            "is_release = (len(args) >= 2 and args[0] == 'key' and all(a.endswith(':0') for a in args[1:])) or (len(args) == 2 and args[0] == 'click' and args[1] in ('0x80', '0x81', '0x82'))\n"
+            "sleep_s = float(os.environ.get('FAKE_YDOTOOL_SLEEP', '0') or '0')\n"
+            "if sleep_s > 0 and not is_release:\n"
+            "    time.sleep(sleep_s)\n"
+            "exit_code = int(os.environ.get('FAKE_YDOTOOL_EXIT', '0') or '0')\n"
+            "if exit_code != 0 and not is_release:\n"
+            "    sys.stderr.write('simulated ydotool failure\\n')\n"
+            "    sys.exit(exit_code)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        self.state.ydotool_socket = str(fake_sock)
+        return tmp_bin, bin_dir, log_file, fake_sock
+
+    def _read_fake_log(self, log_file: Path) -> list[dict]:
+        if not log_file.exists():
+            return []
+        return [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def test_wayland_mouse_move_explicit_and_center(self) -> None:
+        tmp_bin, bin_dir, log_file, fake_sock = self._setup_fake_ydotool()
+        try:
+            env_patch = {
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "XDG_SESSION_TYPE": "wayland",
+                "FAKE_YDOTOOL_LOG": str(log_file),
+            }
+            with mock.patch.dict(os.environ, env_patch, clear=False), mock.patch.object(
+                self.state, "_get_screen_center", return_value=(960, 540, "1920x1080")
+            ):
+                code, data = self._request(
+                    "/v1/execute",
+                    method="POST",
+                    body={"tool": "move_mouse", "args": {"x": 420, "y": 310}},
+                    token=self.token,
+                )
+                self.assertEqual(code, 200)
+                self.assertTrue(data["ok"])
+                self.assertTrue(data["verified"])
+
+                code_c, data_c = self._request(
+                    "/v1/execute",
+                    method="POST",
+                    body={"tool": "move_mouse", "args": {"position": "center"}},
+                    token=self.token,
+                )
+                self.assertEqual(code_c, 200)
+                self.assertTrue(data_c["ok"])
+                self.assertTrue(data_c["verified"])
+
+                caps_code, caps = self._request("/v1/capabilities", token=self.token)
+                self.assertEqual(caps_code, 200)
+                self.assertTrue(caps["ydotool_socket_ready"])
+                self.assertEqual(caps["ydotool_socket"], str(fake_sock))
+                self.assertIn("move_mouse", caps["allowlisted_operations"])
+
+            entries = self._read_fake_log(log_file)
+            self.assertEqual(len(entries), 2)
+            self.assertEqual(entries[0]["argv"], ["mousemove", "--absolute", "-x", "420", "-y", "310"])
+            self.assertEqual(entries[0]["socket"], str(fake_sock))
+            self.assertEqual(entries[1]["argv"], ["mousemove", "--absolute", "-x", "960", "-y", "540"])
+            self.assertEqual(entries[1]["socket"], str(fake_sock))
+        finally:
+            tmp_bin.cleanup()
+
+    def test_wayland_click_double_click_and_right_click(self) -> None:
+        tmp_bin, bin_dir, log_file, fake_sock = self._setup_fake_ydotool()
+        try:
+            env_patch = {
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "XDG_SESSION_TYPE": "wayland",
+                "FAKE_YDOTOOL_LOG": str(log_file),
+            }
+            with mock.patch.dict(os.environ, env_patch, clear=False):
+                # Left click at current pointer (no mousemove needed)
+                c1, d1 = self._request(
+                    "/v1/execute",
+                    method="POST",
+                    body={"tool": "click_element", "args": {"atCurrentPointer": True}},
+                    token=self.token,
+                )
+                self.assertEqual(c1, 200)
+                self.assertTrue(d1["ok"])
+                self.assertTrue(d1["verified"])
+
+                # Double click at coordinates
+                c2, d2 = self._request(
+                    "/v1/execute",
+                    method="POST",
+                    body={"tool": "double_click_element", "args": {"x": 300, "y": 200}},
+                    token=self.token,
+                )
+                self.assertEqual(c2, 200)
+                self.assertTrue(d2["ok"])
+
+                # Right click at coordinates
+                c3, d3 = self._request(
+                    "/v1/execute",
+                    method="POST",
+                    body={"tool": "right_click_element", "args": {"x": 150, "y": 250}},
+                    token=self.token,
+                )
+                self.assertEqual(c3, 200)
+                self.assertTrue(d3["ok"])
+
+            entries = self._read_fake_log(log_file)
+            argvs = [e["argv"] for e in entries]
+            self.assertIn(["click", "0xC0"], argvs)
+            self.assertIn(["mousemove", "--absolute", "-x", "300", "-y", "200"], argvs)
+            self.assertIn(["click", "--repeat", "2", "0xC0"], argvs)
+            self.assertIn(["mousemove", "--absolute", "-x", "150", "-y", "250"], argvs)
+            self.assertIn(["click", "0xC1"], argvs)
+            for entry in entries:
+                self.assertEqual(entry["socket"], str(fake_sock))
+        finally:
+            tmp_bin.cleanup()
+
+    def test_wayland_type_text_press_key_and_scroll_screen(self) -> None:
+        tmp_bin, bin_dir, log_file, fake_sock = self._setup_fake_ydotool()
+        try:
+            env_patch = {
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "XDG_SESSION_TYPE": "wayland",
+                "FAKE_YDOTOOL_LOG": str(log_file),
+            }
+            with mock.patch.dict(os.environ, env_patch, clear=False):
+                c_type, d_type = self._request(
+                    "/v1/execute",
+                    method="POST",
+                    body={"tool": "type_text", "args": {"text": "ULTRON REAL DESKTOP TEST"}},
+                    token=self.token,
+                )
+                self.assertEqual(c_type, 200)
+                self.assertTrue(d_type["ok"])
+                self.assertTrue(d_type["verified"])
+
+                c_key, d_key = self._request(
+                    "/v1/execute",
+                    method="POST",
+                    body={"tool": "press_key", "args": {"keys": ["Ctrl", "l"]}},
+                    token=self.token,
+                )
+                self.assertEqual(c_key, 200)
+                self.assertTrue(d_key["ok"])
+
+                c_ent, d_ent = self._request(
+                    "/v1/execute",
+                    method="POST",
+                    body={"tool": "press_key", "args": {"keys": ["Return"]}},
+                    token=self.token,
+                )
+                self.assertEqual(c_ent, 200)
+                self.assertTrue(d_ent["ok"])
+
+                c_sd, d_sd = self._request(
+                    "/v1/execute",
+                    method="POST",
+                    body={"tool": "scroll_screen", "args": {"direction": "down", "amount": 3}},
+                    token=self.token,
+                )
+                self.assertEqual(c_sd, 200)
+                self.assertTrue(d_sd["ok"])
+
+                c_sr, d_sr = self._request(
+                    "/v1/execute",
+                    method="POST",
+                    body={"tool": "scroll_screen", "args": {"direction": "right", "amount": 2}},
+                    token=self.token,
+                )
+                self.assertEqual(c_sr, 200)
+                self.assertTrue(d_sr["ok"])
+
+            entries = self._read_fake_log(log_file)
+            argvs = [e["argv"] for e in entries]
+            self.assertIn(["type", "--", "ULTRON REAL DESKTOP TEST"], argvs)
+            self.assertIn(["key", "29:1", "38:1", "38:0", "29:0"], argvs)
+            self.assertIn(["key", "28:1", "28:0"], argvs)
+            self.assertIn(["mousemove", "--wheel", "-x", "0", "-y", "-3"], argvs)
+            self.assertIn(["mousemove", "--wheel", "-x", "2", "-y", "0"], argvs)
+            for entry in entries:
+                self.assertEqual(entry["socket"], str(fake_sock))
+        finally:
+            tmp_bin.cleanup()
+
+    def test_mouse_and_keyboard_validation_rejects_invalid_args(self) -> None:
+        bad_cases = [
+            ("move_mouse", {}),
+            ("move_mouse", {"x": -1, "y": 50}),
+            ("move_mouse", {"x": 10001, "y": 50}),
+            ("move_mouse", {"x": True, "y": 50}),
+            ("click_element", {"x": 10001, "y": 10}),
+            ("click_element", {}),
+            ("type_text", {"text": ""}),
+            ("scroll_screen", {"direction": "down", "amount": 99}),
+            ("press_key", {"keys": []}),
+            ("press_key", {"keys": ["Return; id"]}),
+        ]
+        for tool_name, args in bad_cases:
+            code, data = self._request(
+                "/v1/execute",
+                method="POST",
+                body={"tool": tool_name, "args": args},
+                token=self.token,
+            )
+            self.assertEqual(code, 400, f"Expected 400 for {tool_name} {args}, got {code}: {data}")
+            self.assertFalse(data["ok"])
+
+    def test_ydotool_failure_reports_error_and_releases_stuck_inputs(self) -> None:
+        tmp_bin, bin_dir, log_file, _ = self._setup_fake_ydotool()
+        try:
+            env_patch = {
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "XDG_SESSION_TYPE": "wayland",
+                "FAKE_YDOTOOL_LOG": str(log_file),
+                "FAKE_YDOTOOL_EXIT": "1",
+            }
+            with mock.patch.dict(os.environ, env_patch, clear=False):
+                code, data = self._request(
+                    "/v1/execute",
+                    method="POST",
+                    body={"tool": "click_element", "args": {"x": 100, "y": 100}},
+                    token=self.token,
+                )
+                self.assertEqual(code, 422)
+                self.assertFalse(data["ok"])
+                self.assertFalse(data.get("verified", False))
+
+            argvs = [e["argv"] for e in self._read_fake_log(log_file)]
+            self.assertIn(["key", "29:0", "42:0", "56:0", "125:0"], argvs)
+            self.assertIn(["click", "0x80"], argvs)
+            self.assertIn(["click", "0x81"], argvs)
+            self.assertIn(["click", "0x82"], argvs)
+        finally:
+            tmp_bin.cleanup()
+
+    def test_ydotool_timeout_and_stop_during_active_action_release_inputs(self) -> None:
+        tmp_bin, bin_dir, log_file, _ = self._setup_fake_ydotool()
+        try:
+            # 1. Direct timeout check via run_cmd
+            env_timeout = {
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "XDG_SESSION_TYPE": "wayland",
+                "FAKE_YDOTOOL_LOG": str(log_file),
+                "FAKE_YDOTOOL_SLEEP": "3.0",
+            }
+            with mock.patch.dict(os.environ, env_timeout, clear=False):
+                with self.assertRaises(TimeoutError):
+                    self.state.run_cmd(["ydotool", "type", "--", "SLOW"], timeout=0.25, env=self.state._ydotool_env())
+
+            # 2. Stop during an active slow HTTP execution cancels & releases held inputs
+            result_holder: dict = {}
+
+            def run_slow_click() -> None:
+                c, d = self._request(
+                    "/v1/execute",
+                    method="POST",
+                    body={"tool": "click_element", "args": {"atCurrentPointer": True}},
+                    token=self.token,
+                )
+                result_holder["code"] = c
+                result_holder["data"] = d
+
+            with mock.patch.dict(os.environ, env_timeout, clear=False):
+                worker = threading.Thread(target=run_slow_click, daemon=True)
+                worker.start()
+                import time
+                time.sleep(0.25)
+                stop_code, stop_data = self._request(
+                    "/v1/stop",
+                    method="POST",
+                    body={"reason": "Stop during active mouse click"},
+                    token=self.token,
+                )
+                worker.join(timeout=4.0)
+
+            self.assertEqual(stop_code, 200)
+            self.assertTrue(stop_data["ok"])
+            self.assertTrue(stop_data["inputs_released"])
+            self.assertIn(result_holder.get("code"), (409, 500))
+            self.assertFalse(result_holder.get("data", {}).get("ok", True))
+
+            argvs = [e["argv"] for e in self._read_fake_log(log_file)]
+            self.assertIn(["key", "29:0", "42:0", "56:0", "125:0"], argvs)
+            self.assertIn(["click", "0x80"], argvs)
+        finally:
+            tmp_bin.cleanup()
+
+    def test_private_openultron_ydotoold_socket_default_and_inspection(self) -> None:
+        with mock.patch.dict(os.environ, {"ULTRON_YDOTOOL_SOCKET": "", "YDOTOOL_SOCKET": ""}, clear=False):
+            with mock.patch("ultron_linux_agent.os.path.exists", return_value=False):
+                resolved = self.state._resolve_ydotool_socket()
+        self.assertIn("/run/openultron-ydotoold/", resolved)
+        self.assertTrue(resolved.endswith(".sock"))
+
+        missing = self.state._inspect_ydotool_socket("/run/openultron-ydotoold/nonexistent-test.sock")
+        self.assertFalse(missing["exists"])
+        self.assertFalse(missing["ready"])
+
+        # Regular file is NOT accepted as a ready Unix domain socket
+        with tempfile.NamedTemporaryFile() as tmpf:
+            not_sock = self.state._inspect_ydotool_socket(tmpf.name)
+            self.assertTrue(not_sock["exists"])
+            self.assertFalse(not_sock["is_socket"])
+            self.assertFalse(not_sock["ready"])
+
+        # Real health endpoint exposes ydotool_socket_status
+        code, health = self._request("/v1/health", token=self.token)
+        self.assertEqual(code, 200)
+        self.assertIn("ydotool_socket", health)
+        self.assertIn("ydotool_socket_status", health)
+
+    def test_relative_mouse_movement_via_ydotool_and_bounds(self) -> None:
+        tmp_bin, bin_dir, log_file, fake_sock = self._setup_fake_ydotool()
+        try:
+            env = {
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "XDG_SESSION_TYPE": "wayland",
+                "FAKE_YDOTOOL_LOG": str(log_file),
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                code, data = self._request(
+                    "/v1/execute",
+                    method="POST",
+                    body={"tool": "move_mouse", "args": {"relative": True, "dx": 50, "dy": -30}},
+                    token=self.token,
+                )
+            self.assertEqual(code, 200)
+            self.assertTrue(data["ok"])
+            self.assertTrue(data["verified"])
+            self.assertTrue(data["relative"])
+            self.assertEqual(data["ydotool_socket"], str(fake_sock))
+            entries = self._read_fake_log(log_file)
+            self.assertEqual(entries[-1]["argv"], ["mousemove", "-x", "50", "-y", "-30"])
+
+            # Out-of-bounds relative move rejected with 400
+            code_bad, bad = self._request(
+                "/v1/execute",
+                method="POST",
+                body={"tool": "move_mouse", "args": {"relative": True, "dx": 99999, "dy": 0}},
+                token=self.token,
+            )
+            self.assertEqual(code_bad, 400)
+            self.assertFalse(bad["ok"])
+        finally:
+            tmp_bin.cleanup()
+
+    def test_persistent_pairing_config_uses_mode_0600_and_reuses_token(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_cfg_dir:
+            cfg_path = Path(tmp_cfg_dir) / "agent-pairing.json"
+            token1 = load_or_create_pairing_token(cfg_path)
+            self.assertGreaterEqual(len(token1), 16)
+            save_pairing_config(
+                "http://127.0.0.1:47821",
+                token1,
+                "/run/openultron-ydotoold/1000.sock",
+                cfg_path,
+            )
+            mode = cfg_path.stat().st_mode & 0o777
+            self.assertEqual(mode, 0o600)
+            token2 = load_or_create_pairing_token(cfg_path)
+            self.assertEqual(token1, token2)
+
+
+if __name__ == "__main__":
+    unittest.main()

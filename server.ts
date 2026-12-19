@@ -2,8 +2,38 @@ import path from 'path';
 import { createRequire } from 'module';
 import { pathToFileURL } from 'url';
 import express, { type Request, type Response } from 'express';
+import { createCompanionRuntime } from './server/companionRouter.ts';
+import {
+  analyzeCodeOrError,
+  analyzeScreenFrame,
+  isGeminiConfigured,
+  runGroundedWebResearch,
+  type CompanionLanguage,
+} from './server/gemini.ts';
+import { classifyIntent } from './server/intentRouter.ts';
+import {
+  AuditLogger,
+  SessionAuthManager,
+  createRateLimiter,
+  type AuthedRequest,
+} from './server/security.ts';
+import { PersistentMemoryStore, type MemoryCategory } from './server/memoryStore.ts';
+import {
+  applyPatchWithBackup,
+  getRepoStatus,
+  listBackups,
+  listWorkspaceFiles,
+  previewPatch,
+  readWorkspaceFile,
+  rollbackBackup,
+  runAllowlistedCheck,
+} from './server/developerMode.ts';
+import { createEngineeringRuntime } from './server/engineeringRouter.ts';
 
-const PORT = 3000;
+const WORKSPACE_ROOT = path.resolve(import.meta.dirname);
+
+const PORT = Number(process.env.ULTRON_PORT || process.env.PORT || 3000);
+const HOST = process.env.ULTRON_HOST || process.env.HOST || '0.0.0.0';
 const IS_PROD = process.env.NODE_ENV === 'production';
 const FRONTEND_ROOT = path.resolve(import.meta.dirname, 'frontend');
 const FRONTEND_DIST = path.resolve(FRONTEND_ROOT, 'dist');
@@ -80,15 +110,6 @@ const traces: TraceRecord[] = [
       { step_type: 'route', duration_ms: 8, data: { engine: 'node-stub', model: 'qwen3:8b' } },
       { step_type: 'generate', duration_ms: 42, data: { tokens: 24, status: 'ready' } },
     ],
-  },
-];
-
-const memoryEntries: MemoryEntry[] = [
-  {
-    id: 'mem_welcome',
-    content: 'Ultron is running in AI Studio web mode with an in-memory Node.js API bridge.',
-    metadata: { source: 'system' },
-    created_at: nowSec(),
   },
 ];
 
@@ -185,6 +206,28 @@ const pendingApprovals: Array<Record<string, unknown>> = [];
 let sentinelLook: 'orb' | 'humanoid' = 'orb';
 let interruptGeneration = 0;
 
+interface UltronActionRecord {
+  ts: number;
+  channel: string;
+  tool: string;
+  args: string;
+  result: string;
+}
+
+const ultronActions: UltronActionRecord[] = [];
+const ultronEventQueue: Array<{ id: string; text: string; created_at: number }> = [];
+
+function recordUltronAction(tool: string, args: Record<string, unknown>, result: string, channel = 'voice') {
+  ultronActions.unshift({
+    ts: nowSec(),
+    channel,
+    tool,
+    args: JSON.stringify(args),
+    result,
+  });
+  if (ultronActions.length > 100) ultronActions.length = 100;
+}
+
 function computeSavings() {
   const promptK = stats.total_prompt_tokens / 1_000_000;
   const compK = stats.total_completion_tokens / 1_000_000;
@@ -222,24 +265,24 @@ function generateAssistantReply(userText: string, model: string): string {
   const trimmed = userText.trim();
   const lower = trimmed.toLowerCase();
   if (!trimmed) {
-    return 'Ultron is online. Ask a question, toggle Deep Research, or configure a remote OpenJarvis server URL in Settings.';
+    return 'Ultron is online. Ask a question, toggle Deep Research, or configure a remote server URL in Settings.';
   }
   if (/^(hi|hello|hey|greetings)\b/.test(lower)) {
-    return `Hello! Ultron is running in web preview mode with model \`${model}\`. You can explore Chat, Deep Research, Dashboard telemetry, Managed Agents, Data Sources, and the Sentinel Voice HUD — or point Settings → API URL at your own live \`ultron serve\` backend.`;
+    return `Hello! Ultron is running with model \`${model}\`. You can use Chat, Companion, Autonomous Engineering, Deep Research, Managed Agents, Data Sources, and Voice Mode.`;
   }
-  const matchingMemories = memoryEntries.filter((entry) =>
-    entry.content.toLowerCase().includes(lower.slice(0, 24)),
-  );
-  const memoryNote = matchingMemories.length > 0
-    ? `\n\nMatched ${matchingMemories.length} entry from in-memory knowledge store:\n> ${matchingMemories[0].content}`
-    : '';
-  return `**[Ultron Web Preview · \`${model}\`]**\n\nReceived your prompt: "${trimmed.slice(0, 240)}"\n\nThe Python/Rust on-device inference daemon (\`ultron serve\` + Ollama) is mocked by this Node.js API bridge in AI Studio so the full interface runs smoothly. To connect live local or cloud inference, configure your server endpoint in **Settings → API URL**.${memoryNote}`;
+  return `**[Ultron · \`${model}\`]**\n\nReceived your prompt: "${trimmed.slice(0, 240)}"\n\nGemini is currently unconfigured on this server (set \`GEMINI_API_KEY\` server-side for live conversational intelligence), or connect your local backend in **Settings → API URL**.`;
 }
 
-async function streamWords(res: Response, text: string, writeChunk: (delta: string) => void) {
+async function streamWords(
+  res: Response,
+  text: string,
+  writeChunk: (delta: string) => void,
+  signal?: AbortSignal,
+) {
   const words = text.split(/(\s+)/);
   for (const part of words) {
     if (!part) continue;
+    if (signal?.aborted || res.writableEnded || res.destroyed) break;
     writeChunk(part);
     await new Promise((r) => setTimeout(r, 12));
   }
@@ -251,12 +294,224 @@ async function streamWords(res: Response, text: string, writeChunk: (delta: stri
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    next();
+  });
   app.use(express.json({ limit: '10mb' }));
   app.use(express.urlencoded({ extended: true }));
 
-  // Health
+  const auditLogger = new AuditLogger();
+  const authManager = new SessionAuthManager();
+  const memoryStore = new PersistentMemoryStore();
+
+  const authLimiter = createRateLimiter({ windowMs: 60_000, max: 20, name: 'auth' });
+  const researchLimiter = createRateLimiter({ windowMs: 60_000, max: 20, name: 'web-research' });
+  const chatLimiter = createRateLimiter({ windowMs: 60_000, max: 60, name: 'chat-voice' });
+  const devCheckLimiter = createRateLimiter({ windowMs: 60_000, max: 10, name: 'dev-checks' });
+
+  const getUserId = (req: Request): string => (req as AuthedRequest).userId || 'local-default';
+  const getIsAdmin = (req: Request): boolean => (req as AuthedRequest).authUser?.role === 'admin';
+
+  // Seed default welcome entry only when store is completely empty for local-default
+  if (memoryStore.list('local-default', { limit: 1 }).length === 0) {
+    memoryStore.store({
+      userId: 'local-default',
+      category: 'projects',
+      content: 'Ultron workspace initialized with persistent user-isolated memory and 7-category intent routing.',
+      metadata: { source: 'system' },
+    });
+  }
+
+  // Public Health
   app.get('/health', (_req, res) => {
-    res.json({ status: 'ok', runtime: 'node-bridge', version: '1.0.1' });
+    res.json({
+      status: 'ok',
+      runtime: 'node-bridge',
+      version: '1.0.1',
+      ai_provider: isGeminiConfigured() ? 'gemini' : 'unconfigured',
+      auth_required: authManager.isAuthRequired,
+      memory_backend: memoryStore.backendLabel,
+    });
+  });
+
+  // Auth endpoints (public login/setup/status; logout/me verify Bearer token)
+  app.get('/v1/auth/status', (req, res) => {
+    const authHeader = req.headers.authorization;
+    let currentUser: { id: string; username: string; displayName: string; role: string } | null = null;
+    if (typeof authHeader === 'string') {
+      const m = /^Bearer\s+([A-Za-z0-9._~+/-]+=*)$/i.exec(authHeader.trim());
+      const session = m ? authManager.verifyToken(m[1]) : null;
+      if (session) {
+        currentUser = {
+          id: session.userId,
+          username: session.username,
+          displayName: session.displayName,
+          role: session.role,
+        };
+      }
+    }
+    res.json({
+      hasUsers: authManager.hasUsers,
+      authRequired: authManager.isAuthRequired,
+      passcodeRequiredForSetup: authManager.hasAdminPasscodeEnv,
+      authenticated: Boolean(currentUser),
+      user: currentUser,
+    });
+  });
+
+  app.post('/v1/auth/setup', authLimiter, async (req, res) => {
+    const result = await authManager.setupFirstAdmin({
+      username: String(req.body?.username || ''),
+      password: String(req.body?.password || ''),
+      displayName: typeof req.body?.displayName === 'string' ? req.body.displayName : undefined,
+      envPasscode: typeof req.body?.passcode === 'string' ? req.body.passcode : undefined,
+    });
+    if (!result.ok || !result.token || !result.user) {
+      auditLogger.record({
+        userId: 'anonymous',
+        action: 'auth_setup',
+        category: 'auth',
+        status: 'blocked',
+        detail: result.error || 'Setup failed',
+        ip: req.ip,
+      });
+      return res.status(400).json({ detail: result.error });
+    }
+    auditLogger.record({
+      userId: result.user.userId,
+      action: 'auth_setup',
+      category: 'auth',
+      status: 'ok',
+      detail: `Initial admin account created (${result.user.username}).`,
+      ip: req.ip,
+    });
+    return res.status(201).json({
+      token: result.token,
+      user: {
+        id: result.user.userId,
+        username: result.user.username,
+        displayName: result.user.displayName,
+        role: result.user.role,
+      },
+      expiresAt: result.user.expiresAt,
+    });
+  });
+
+  app.post('/v1/auth/register', authLimiter, async (req, res) => {
+    // When auth users already exist, only allow self-registration if explicitly enabled via env
+    if (authManager.hasUsers && process.env.ULTRON_ALLOW_REGISTRATION !== '1') {
+      return res.status(403).json({
+        detail: 'Self-registration is disabled. Enable ULTRON_ALLOW_REGISTRATION=1 or sign in with an existing account.',
+      });
+    }
+    const created = await authManager.createUser({
+      username: String(req.body?.username || ''),
+      password: String(req.body?.password || ''),
+      displayName: typeof req.body?.displayName === 'string' ? req.body.displayName : undefined,
+      role: 'user',
+    });
+    if (!created.ok || !created.user) {
+      return res.status(400).json({ detail: created.error });
+    }
+    const loginRes = await authManager.login(String(req.body?.username || ''), String(req.body?.password || ''));
+    auditLogger.record({
+      userId: created.user.id,
+      action: 'auth_register',
+      category: 'auth',
+      status: 'ok',
+      detail: `User registered (${created.user.username}).`,
+      ip: req.ip,
+    });
+    return res.status(201).json({
+      token: loginRes.token,
+      user: created.user,
+      expiresAt: loginRes.session?.expiresAt,
+    });
+  });
+
+  app.post('/v1/auth/login', authLimiter, async (req, res) => {
+    const loginRes = await authManager.login(String(req.body?.username || ''), String(req.body?.password || ''));
+    if (!loginRes.ok || !loginRes.token || !loginRes.session) {
+      auditLogger.record({
+        userId: 'anonymous',
+        action: 'auth_login',
+        category: 'auth',
+        status: 'blocked',
+        detail: 'Failed login attempt.',
+        ip: req.ip,
+      });
+      return res.status(401).json({ detail: loginRes.error || 'Invalid credentials.' });
+    }
+    auditLogger.record({
+      userId: loginRes.session.userId,
+      action: 'auth_login',
+      category: 'auth',
+      status: 'ok',
+      detail: `Signed in (${loginRes.session.username}).`,
+      ip: req.ip,
+    });
+    return res.json({
+      token: loginRes.token,
+      user: {
+        id: loginRes.session.userId,
+        username: loginRes.session.username,
+        displayName: loginRes.session.displayName,
+        role: loginRes.session.role,
+      },
+      expiresAt: loginRes.session.expiresAt,
+    });
+  });
+
+  app.post('/v1/auth/logout', (req, res) => {
+    const m = /^Bearer\s+([A-Za-z0-9._~+/-]+=*)$/i.exec(String(req.headers.authorization || '').trim());
+    if (m) {
+      const s = authManager.verifyToken(m[1]);
+      authManager.logout(m[1]);
+      if (s) {
+        auditLogger.record({
+          userId: s.userId,
+          action: 'auth_logout',
+          category: 'auth',
+          status: 'ok',
+          detail: 'Session ended.',
+          ip: req.ip,
+        });
+      }
+    }
+    return res.json({ ok: true });
+  });
+
+  // Apply auth context resolution to all remaining /v1 and /api endpoints
+  app.use('/v1', authManager.middleware);
+  app.use('/api', authManager.middleware);
+
+  app.get('/v1/auth/me', (req, res) => {
+    res.json({ user: (req as AuthedRequest).authUser });
+  });
+
+  app.get('/v1/audit', (req, res) => {
+    const limit = Number(req.query.limit) || 50;
+    res.json({
+      entries: auditLogger.list({
+        userId: getUserId(req),
+        isAdmin: getIsAdmin(req),
+        limit,
+      }),
+    });
+  });
+
+  // Shared Companion + Local Linux Desktop Agent execution bridge
+  const companion = createCompanionRuntime({
+    getInterruptGeneration: () => interruptGeneration,
+    bumpInterruptGeneration: () => {
+      interruptGeneration += 1;
+      return interruptGeneration;
+    },
+    recordUltronAction,
   });
 
   // Models & Info
@@ -404,10 +659,14 @@ async function startServer() {
     res.end();
   });
 
-  // Deep Research SSE
-  app.post('/api/research', async (req, res) => {
+  // Live Grounded Web Research SSE (Gemini google_search — zero fabricated results)
+  app.post('/api/research', researchLimiter, async (req, res) => {
     const query = String(req.body?.query || '').trim();
-    const model = String(req.body?.model || models[0]?.id || 'qwen3:8b');
+    const language: CompanionLanguage =
+      req.body?.language === 'ta-IN' || req.body?.language === 'ta-Latn' || req.body?.language === 'hi-IN'
+        ? req.body.language
+        : 'en-IN';
+    const userId = getUserId(req);
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache');
@@ -415,42 +674,96 @@ async function startServer() {
     res.flushHeaders?.();
 
     const send = (payload: Record<string, unknown>) => {
-      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      if (!res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`);
     };
 
-    send({ type: 'search_call', arguments: { query: query || 'knowledge base overview' } });
-    send({ type: 'system_metrics', power_w: 24.3, energy_j: 4.2, duration_s: 0.4 });
-    await new Promise((r) => setTimeout(r, 150));
+    send({ type: 'search_call', arguments: { query: query || 'empty query' } });
 
-    const hits = memoryEntries.filter((e) =>
-      !query || e.content.toLowerCase().includes(query.toLowerCase().split(/\s+/)[0] || ''),
-    );
-    const sources = (hits.length > 0 ? hits : memoryEntries).slice(0, 3).map((entry, i) => ({
-      ref: i + 1,
-      title: String(entry.metadata?.title || entry.metadata?.source || `Memory #${i + 1}`),
-      date: new Date(entry.created_at * 1000).toISOString().slice(0, 10),
-    }));
+    try {
+      const research = await runGroundedWebResearch({ query, language });
+      const formattedSources = research.sources.map((s, i) => ({
+        ref: i + 1,
+        title: s.title,
+        url: s.url,
+        date: new Date().toISOString().slice(0, 10),
+      }));
 
-    send({
-      type: 'search_result',
-      num_hits: sources.length,
-      top_titles: sources.map((s) => s.title),
-      sources,
-    });
+      auditLogger.record({
+        userId,
+        action: 'web_research',
+        category: 'research',
+        status: research.source === 'gemini' ? 'ok' : 'error',
+        detail: `${research.source}: "${query.slice(0, 80)}" (${formattedSources.length} source(s))`,
+        ip: req.ip,
+      });
 
-    const synthesis = `### Deep Research Summary (${model})\n\nAnalyzed **${sources.length}** indexed source(s) for: *${query || 'general query'}* [1].\n\n- **Environment**: Running with the built-in Node.js API bridge in AI Studio.\n- **Next step**: Add notes under **Data Sources → Upload / Paste** or connect a live \`ultron serve\` backend in **Settings** to search across external connectors.`;
+      send({
+        type: 'search_result',
+        num_hits: formattedSources.length,
+        top_titles: formattedSources.map((s) => s.title),
+        sources: formattedSources,
+        provider: research.source,
+      });
 
-    await streamWords(res, synthesis, (text) => {
-      send({ type: 'synthesis', text });
-    });
+      await streamWords(res, research.answer, (text) => {
+        send({ type: 'synthesis', text });
+      });
 
-    send({ type: 'system_metrics', power_w: 19.1, energy_j: 8.6, duration_s: 1.1 });
-    send({
-      type: 'done',
-      usage: { prompt_tokens: 84, completion_tokens: 68, total_tokens: 152 },
-    });
+      send({
+        type: 'done',
+        provider: research.source,
+        warning: research.warning,
+        usage: {
+          prompt_tokens: Math.ceil(query.length / 4),
+          completion_tokens: Math.ceil(research.answer.length / 4),
+          total_tokens: Math.ceil((query.length + research.answer.length) / 4),
+        },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Web research request failed.';
+      auditLogger.record({
+        userId,
+        action: 'web_research',
+        category: 'research',
+        status: 'error',
+        detail: msg,
+        ip: req.ip,
+      });
+      send({ type: 'error', message: msg });
+      send({ type: 'synthesis', text: `Web research failed: ${msg}` });
+      send({ type: 'done', provider: 'unavailable', warning: msg });
+    }
     res.write('data: [DONE]\n\n');
     res.end();
+  });
+
+  // JSON convenience endpoint for Web Research UI
+  app.post('/v1/research', researchLimiter, async (req, res) => {
+    const query = String(req.body?.query || '').trim();
+    const language: CompanionLanguage =
+      req.body?.language === 'ta-IN' || req.body?.language === 'ta-Latn' || req.body?.language === 'hi-IN'
+        ? req.body.language
+        : 'en-IN';
+    const userId = getUserId(req);
+    try {
+      const result = await runGroundedWebResearch({ query, language });
+      auditLogger.record({
+        userId,
+        action: 'web_research',
+        category: 'research',
+        status: result.source === 'gemini' ? 'ok' : 'error',
+        detail: `${result.source}: "${query.slice(0, 80)}" (${result.sources.length} source(s))`,
+        ip: req.ip,
+      });
+      return res.json(result);
+    } catch (err) {
+      return res.status(502).json({
+        query,
+        answer: err instanceof Error ? err.message : 'Web research failed.',
+        sources: [],
+        source: 'unavailable',
+      });
+    }
   });
 
   app.get('/api/digest', (_req, res) => {
@@ -771,14 +1084,15 @@ async function startServer() {
   });
 
   app.post('/v1/connectors/upload/ingest', (req, res) => {
+    const userId = getUserId(req);
     const text = String(req.body?.content || req.body?.text || '').trim();
     const title = String(req.body?.title || 'Pasted document');
     if (text) {
-      memoryEntries.unshift({
-        id: uid('mem'),
-        content: text,
+      memoryStore.store({
+        userId,
+        category: 'projects',
+        content: `[${title}] ${text}`,
         metadata: { title, source: 'upload' },
-        created_at: nowSec(),
       });
       const uploadConn = connectorsState.get('upload');
       if (uploadConn) {
@@ -798,47 +1112,275 @@ async function startServer() {
     res.json({ chunks_indexed: 1, status: 'indexed' });
   });
 
-  // Memory
-  app.get('/v1/memory/stats', (_req, res) => {
-    res.json({ entries: memoryEntries.length, backend: 'in-memory' });
+  // Persistent, user-isolated Memory & Privacy API
+  app.get('/v1/memory/stats', (req, res) => {
+    const userId = getUserId(req);
+    res.json(memoryStore.getStats(userId));
   });
 
-  app.get('/v1/memory/config', (_req, res) => {
+  app.get('/v1/memory/config', (req, res) => {
+    const userId = getUserId(req);
     res.json({
-      backend: 'in-memory',
+      backend: memoryStore.backendLabel,
       available: true,
-      detail: null,
+      detail: 'Owner-only 0600 file-backed store partitioned per authenticated user ID.',
       context_from_memory: true,
       context_top_k: 5,
       context_min_score: 0.25,
       context_max_tokens: 1500,
+      preferences: memoryStore.getPreferences(userId),
     });
   });
 
+  app.get('/v1/memory/list', (req, res) => {
+    const userId = getUserId(req);
+    const category = typeof req.query.category === 'string' && req.query.category !== 'all'
+      ? (req.query.category as MemoryCategory)
+      : undefined;
+    const limit = Number(req.query.limit) || 100;
+    res.json({ entries: memoryStore.list(userId, { category, limit }), userId });
+  });
+
   app.post('/v1/memory/search', (req, res) => {
-    const query = String(req.body?.query || '').toLowerCase();
+    const userId = getUserId(req);
+    const query = String(req.body?.query || '');
     const topK = Number(req.body?.top_k) || 5;
-    const results = memoryEntries
-      .filter((e) => !query || e.content.toLowerCase().includes(query))
-      .slice(0, topK)
-      .map((e) => ({ content: e.content, score: 0.92, metadata: e.metadata }));
+    const category = typeof req.body?.category === 'string' ? (req.body.category as MemoryCategory) : undefined;
+    const results = memoryStore.search(userId, query, topK, category);
     res.json({ results });
   });
 
   app.post('/v1/memory/store', (req, res) => {
-    const content = String(req.body?.content || '').trim();
-    if (!content) return res.status(400).json({ detail: 'Content is required' });
-    memoryEntries.unshift({
-      id: uid('mem'),
-      content,
+    const userId = getUserId(req);
+    const stored = memoryStore.store({
+      userId,
+      content: String(req.body?.content || ''),
+      category: req.body?.category,
       metadata: (req.body?.metadata && typeof req.body.metadata === 'object') ? req.body.metadata : {},
-      created_at: nowSec(),
+      sensitive: Boolean(req.body?.sensitive),
     });
-    res.json({ stored: true, entries: memoryEntries.length });
+    if (!stored.ok) {
+      auditLogger.record({
+        userId,
+        action: 'memory_store',
+        category: 'memory',
+        status: 'blocked',
+        detail: stored.error || 'Rejected memory entry',
+        ip: req.ip,
+      });
+      return res.status(400).json({ detail: stored.error });
+    }
+    auditLogger.record({
+      userId,
+      action: 'memory_store',
+      category: 'memory',
+      status: 'ok',
+      detail: `Stored ${stored.item?.category} memory (${stored.item?.id}).`,
+      ip: req.ip,
+    });
+    res.json({ stored: true, item: stored.item, entries: stored.total });
+  });
+
+  app.get('/v1/memory/export', (req, res) => {
+    const userId = getUserId(req);
+    auditLogger.record({
+      userId,
+      action: 'memory_export',
+      category: 'memory',
+      status: 'ok',
+      detail: 'Exported user memory & conversation archive.',
+      ip: req.ip,
+    });
+    res.json(memoryStore.exportAll(userId));
+  });
+
+  app.patch('/v1/memory/preferences', (req, res) => {
+    const userId = getUserId(req);
+    const updates = req.body && typeof req.body === 'object' ? req.body : {};
+    const preferences = memoryStore.setPreferences(userId, updates);
+    auditLogger.record({
+      userId,
+      action: 'memory_preferences',
+      category: 'memory',
+      status: 'ok',
+      detail: `Updated preferences: ${Object.keys(updates).join(', ')}`,
+      ip: req.ip,
+    });
+    res.json({ preferences });
+  });
+
+  app.delete('/v1/memory/all', (req, res) => {
+    const userId = getUserId(req);
+    const deleted = memoryStore.clearAll(userId);
+    auditLogger.record({
+      userId,
+      action: 'memory_clear_all',
+      category: 'memory',
+      status: 'ok',
+      detail: `Deleted ${deleted.deletedMemories} memories and ${deleted.deletedConversations} conversations.`,
+      ip: req.ip,
+    });
+    res.json({ ok: true, ...deleted });
+  });
+
+  app.delete('/v1/memory/:id', (req, res) => {
+    const userId = getUserId(req);
+    const ok = memoryStore.deleteById(userId, req.params.id);
+    if (!ok) return res.status(404).json({ detail: 'Memory entry not found.' });
+    auditLogger.record({
+      userId,
+      action: 'memory_delete',
+      category: 'memory',
+      status: 'ok',
+      detail: `Deleted memory ${req.params.id}.`,
+      ip: req.ip,
+    });
+    res.json({ deleted: req.params.id });
+  });
+
+  app.get('/v1/conversations', (req, res) => {
+    const userId = getUserId(req);
+    res.json({ conversations: memoryStore.listConversations(userId) });
+  });
+
+  app.delete('/v1/conversations/:id', (req, res) => {
+    const userId = getUserId(req);
+    const ok = memoryStore.deleteConversation(userId, req.params.id);
+    if (!ok) return res.status(404).json({ detail: 'Conversation not found.' });
+    res.json({ deleted: req.params.id });
   });
 
   app.post('/v1/memory/index', (_req, res) => {
     res.json({ chunks_indexed: 0, note: 'Local filesystem indexing requires the desktop/Python daemon.' });
+  });
+
+  // Sandboxed Developer Mode API (strict workspace confinement, zero arbitrary shell)
+  app.get('/v1/dev/status', async (_req, res) => {
+    res.json(await getRepoStatus(WORKSPACE_ROOT));
+  });
+
+  app.post('/v1/dev/files', (req, res) => {
+    const subDir = typeof req.body?.dir === 'string' ? req.body.dir : '.';
+    const limit = Number(req.body?.limit) || 120;
+    const out = listWorkspaceFiles(WORKSPACE_ROOT, subDir, limit);
+    if (!out.ok) return res.status(400).json({ detail: out.error });
+    res.json(out);
+  });
+
+  app.post('/v1/dev/read', (req, res) => {
+    const relPath = String(req.body?.path || '');
+    const out = readWorkspaceFile(WORKSPACE_ROOT, relPath);
+    if (!out.ok) return res.status(400).json({ detail: out.error });
+    res.json(out);
+  });
+
+  app.post('/v1/dev/analyze', chatLimiter, async (req, res) => {
+    const userId = getUserId(req);
+    const question = String(req.body?.question || '').trim();
+    const relPath = typeof req.body?.path === 'string' ? req.body.path.trim() : '';
+    const errorLog = typeof req.body?.errorLog === 'string' ? req.body.errorLog : undefined;
+    const language: CompanionLanguage =
+      req.body?.language === 'ta-IN' || req.body?.language === 'ta-Latn' || req.body?.language === 'hi-IN'
+        ? req.body.language
+        : 'en-IN';
+    let fileContent: string | undefined;
+    if (relPath) {
+      const readRes = readWorkspaceFile(WORKSPACE_ROOT, relPath);
+      if (!readRes.ok) return res.status(400).json({ detail: readRes.error });
+      fileContent = readRes.content;
+    }
+    const repo = await getRepoStatus(WORKSPACE_ROOT);
+    const gitSummary = repo.isGitRepo
+      ? `Branch: ${repo.branch}\n${repo.changes.join('\n')}`
+      : repo.note;
+    try {
+      const analysis = await analyzeCodeOrError({
+        question,
+        filePath: relPath || undefined,
+        fileContent,
+        errorLog,
+        gitSummary,
+        language,
+      });
+      auditLogger.record({
+        userId,
+        action: 'dev_analyze',
+        category: 'developer',
+        status: analysis.source === 'gemini' ? 'ok' : 'pending',
+        detail: `Analyzed ${relPath || 'workspace'} (${analysis.source}).`,
+        ip: req.ip,
+      });
+      return res.json(analysis);
+    } catch (err) {
+      return res.status(502).json({
+        analysis: err instanceof Error ? err.message : 'Code analysis failed.',
+        source: 'unavailable',
+      });
+    }
+  });
+
+  app.post('/v1/dev/patch/preview', (req, res) => {
+    const relPath = String(req.body?.path || '');
+    const newContent = typeof req.body?.content === 'string' ? req.body.content : '';
+    const out = previewPatch(WORKSPACE_ROOT, relPath, newContent);
+    if (!out.ok) return res.status(400).json({ detail: out.error });
+    res.json(out);
+  });
+
+  app.post('/v1/dev/patch/apply', (req, res) => {
+    const userId = getUserId(req);
+    if (req.body?.approved !== true) {
+      return res.status(400).json({ detail: 'Explicit approval (approved: true) is required to apply a patch.' });
+    }
+    const relPath = String(req.body?.path || '');
+    const newContent = typeof req.body?.content === 'string' ? req.body.content : '';
+    const expectedSha256 = typeof req.body?.expectedSha256 === 'string' ? req.body.expectedSha256 : undefined;
+    const out = applyPatchWithBackup(WORKSPACE_ROOT, relPath, newContent, expectedSha256);
+    auditLogger.record({
+      userId,
+      action: 'dev_patch_apply',
+      category: 'developer',
+      status: out.ok ? 'ok' : 'blocked',
+      detail: out.ok ? `Applied patch to ${out.path} (backup ${out.backupId}).` : (out.error || 'Patch blocked'),
+      ip: req.ip,
+    });
+    if (!out.ok) return res.status(400).json({ detail: out.error });
+    res.json(out);
+  });
+
+  app.get('/v1/dev/backups', (_req, res) => {
+    res.json({ backups: listBackups(WORKSPACE_ROOT) });
+  });
+
+  app.post('/v1/dev/rollback', (req, res) => {
+    const userId = getUserId(req);
+    const backupId = String(req.body?.backupId || '');
+    const out = rollbackBackup(WORKSPACE_ROOT, backupId);
+    auditLogger.record({
+      userId,
+      action: 'dev_rollback',
+      category: 'developer',
+      status: out.ok ? 'ok' : 'error',
+      detail: out.ok ? `Rolled back ${out.path} (${backupId}).` : (out.error || 'Rollback failed'),
+      ip: req.ip,
+    });
+    if (!out.ok) return res.status(400).json({ detail: out.error });
+    res.json(out);
+  });
+
+  app.post('/v1/dev/run-checks', devCheckLimiter, async (req, res) => {
+    const userId = getUserId(req);
+    const check = String(req.body?.check || '');
+    const out = await runAllowlistedCheck(WORKSPACE_ROOT, check);
+    auditLogger.record({
+      userId,
+      action: `dev_check_${check}`,
+      category: 'developer',
+      status: out.ok ? 'ok' : 'error',
+      detail: `Check "${check}" exit=${out.exitCode} (${out.durationMs}ms).`,
+      ip: req.ip,
+    });
+    res.status(out.exitCode === -1 ? 400 : 200).json(out);
   });
 
   // Approvals
@@ -851,24 +1393,58 @@ async function startServer() {
 
   // Speech & Ultron HUD endpoints
   app.get('/v1/speech/health', (_req, res) => {
-    res.json({ available: false, backend: 'browser', reason: 'Use browser speech recognition in web preview' });
+    res.json({
+      available: true,
+      backend: 'browser',
+      reason: 'Browser continuous speech recognition active (configure local Whisper for offline STT)',
+    });
   });
 
   app.get('/v1/speech/tts/health', (_req, res) => {
-    res.json({ available: false, backend: 'browser', reason: 'Use browser speech synthesis in web preview' });
+    res.json({
+      available: true,
+      backend: 'browser',
+      reason: 'Browser neural speech synthesis active (configure Kokoro/Piper for server TTS)',
+    });
+  });
+
+  app.post('/v1/speech/transcribe', (_req, res) => {
+    res.status(422).json({
+      detail: 'Server-side Whisper is not running in web preview. Switch Ears to Instant (browser) for continuous live transcription.',
+    });
+  });
+
+  app.post('/v1/ultron/speech/transcribe', (_req, res) => {
+    res.status(422).json({
+      detail: 'Groq Whisper requires a connected Ultron backend with GROQ_API_KEY configured. Use Instant (browser) ears in web preview.',
+    });
+  });
+
+  app.post('/v1/speech/synthesize', (_req, res) => {
+    res.status(503).json({
+      detail: 'Server TTS backend (Kokoro) is not running in web preview; use browser neural voices.',
+    });
+  });
+
+  app.post('/v1/ultron/speak', (_req, res) => {
+    res.status(503).json({
+      detail: 'Server Ultron TTS backend is not running in web preview; falling back to browser voices.',
+    });
   });
 
   app.get('/v1/ultron/presence', (_req, res) => {
-    res.json({ look: sentinelLook, sentinel: sentinelLook === 'humanoid' });
+    res.json({ state: 'idle', look: sentinelLook, sentinel: sentinelLook === 'humanoid' });
   });
 
   app.post('/v1/ultron/sentinel', (req, res) => {
     sentinelLook = req.query.on === 'true' ? 'humanoid' : 'orb';
+    recordUltronAction('sentinel_look', { look: sentinelLook }, `Switched visual look to ${sentinelLook}`);
     res.json({ look: sentinelLook, sentinel: sentinelLook === 'humanoid' });
   });
 
-  app.get('/v1/ultron/actions', (_req, res) => {
-    res.json({ actions: [] });
+  app.get('/v1/ultron/actions', (req, res) => {
+    const limit = Math.max(1, Math.min(100, Number(req.query.limit) || 40));
+    res.json({ actions: ultronActions.slice(0, limit) });
   });
 
   app.get('/v1/ultron/bugbounty', (_req, res) => {
@@ -892,33 +1468,526 @@ async function startServer() {
     res.json({ generation: interruptGeneration });
   });
 
-  app.post('/v1/ultron/interrupt', (_req, res) => {
-    interruptGeneration += 1;
-    res.json({ ok: true, generation: interruptGeneration });
+  app.post('/v1/ultron/interrupt', async (req, res) => {
+    const reason = String(req.body?.reason || 'User triggered priority interrupt.');
+    const stopped = await companion.triggerGlobalStop(reason);
+    auditLogger.record({
+      userId: getUserId(req),
+      action: 'emergency_stop',
+      category: 'desktop',
+      status: 'ok',
+      detail: `gen=${stopped.generation}, streams=${stopped.abortedStreams}, approvals=${stopped.cancelledApprovals}, agentNotified=${stopped.agentNotified}`,
+      ip: req.ip,
+    });
+    res.json(stopped);
   });
 
   app.get('/v1/ultron/events', (_req, res) => {
-    res.json({ look: sentinelLook, events: [] });
+    const events = ultronEventQueue.splice(0, ultronEventQueue.length);
+    res.json({ look: sentinelLook, events });
   });
 
-  app.post('/v1/ultron/reply/stream', async (req, res) => {
+  app.post('/v1/ultron/events', (req, res) => {
+    const text = String(req.body?.text || '').trim();
+    if (!text) return res.status(400).json({ detail: 'Event text is required' });
+    const ev = { id: uid('ev'), text, created_at: nowSec() };
+    ultronEventQueue.push(ev);
+    res.status(201).json(ev);
+  });
+
+  app.post('/v1/ultron/reply/stream', chatLimiter, async (req, res) => {
+    const userId = getUserId(req);
     const messages: Array<{ role: string; content: string }> = Array.isArray(req.body?.messages)
       ? req.body.messages
       : [];
-    const lastUser = [...messages].reverse().find((m) => m.role === 'user')?.content || '';
-    const reply = `Ultron online. I heard: ${lastUser || 'standing by'}. Web preview bridge is active.`;
+    const emitEvents = Boolean(req.body?.events);
+    const lastUser = ([...messages].reverse().find((m) => m.role === 'user')?.content || '').trim();
+    const lower = lastUser.toLowerCase();
+
+    const writeEvent = (ev: Record<string, unknown>) => {
+      if (emitEvents && !res.writableEnded) res.write(`\x1e${JSON.stringify(ev)}\n`);
+    };
+
+    const reqAbort = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) reqAbort.abort();
+    });
+
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache');
     res.flushHeaders?.();
-    await streamWords(res, reply, (chunk) => res.write(chunk));
-    res.end();
+
+    const intent = classifyIntent(lastUser);
+    writeEvent({
+      type: 'status',
+      stage: 'intent_routed',
+      label: `Intent: ${intent.category}`,
+      detail: `${intent.reason} (${Math.round(intent.confidence * 100)}%, ${intent.language})`,
+    });
+
+    let reply = '';
+    let streamedLive = false;
+    let toolUsed: { name: string; args: Record<string, unknown>; result: string } | null = null;
+
+    const normalizedHistory = messages
+      .filter((m) => m && typeof m.content === 'string' && m.content.trim().length > 0)
+      .slice(-10)
+      .map((m) => ({
+        role: (m.role === 'assistant' ? 'assistant' : 'user') as 'user' | 'assistant',
+        content: m.content.slice(0, 6000),
+      }));
+
+    const emitStage = (ev: { stage: string; label: string; detail?: string; tool?: string }) => {
+      writeEvent({
+        type: 'status',
+        stage: ev.stage,
+        label: ev.label,
+        detail: ev.detail,
+        tool: ev.tool,
+      });
+      if (ev.stage === 'executing_action' && ev.tool) {
+        writeEvent({ type: 'tool', name: ev.tool, phase: 'start' });
+      } else if (ev.stage === 'verifying_result' && ev.tool) {
+        writeEvent({ type: 'tool', name: ev.tool, phase: 'end' });
+      } else if (
+        ev.stage === 'failed' ||
+        ev.stage === 'local_agent_disconnected' ||
+        ev.stage === 'permission_required'
+      ) {
+        writeEvent({ type: 'error' });
+      }
+    };
+
+    const providerStatusNotice = (lang: string, baseUrl: string) => {
+      if (lang === 'ta-IN') {
+        return `நான் உங்கள் கேள்வியைக் கேட்டேன், ஆனால் நேரடி AI சேவை இப்போது இணைக்கப்படவில்லை (GEMINI_API_KEY அமைக்கப்படவில்லை மற்றும் Ollama ${baseUrl} இல் இல்லை). சாதாரண உரையாடலுக்கு GEMINI_API_KEY அமைக்கவும் அல்லது உள்ளூர் Ollama ஐ இயக்கவும்.`;
+      }
+      if (lang === 'ta-Latn') {
+        return `Ungal question-ah purinjukitten, aana live AI provider ippo configure aagala (GEMINI_API_KEY set pannala, Ollama ${baseUrl}-la reachable illa). Normal chat-ku GEMINI_API_KEY set pannunga illana local Ollama start pannunga.`;
+      }
+      return `I understood your question, but no live AI model is currently connected (GEMINI_API_KEY is not set on the server and Ollama is unreachable at ${baseUrl}). Configure GEMINI_API_KEY or start local Ollama to enable full conversational replies.`;
+    };
+
+    // Path 1: CLARIFICATION_REQUIRED (bare/referential commands — never run blindly)
+    if (intent.intent === 'ambiguous') {
+      reply = intent.clarificationPrompt || 'Could you clarify which app, target, or action you mean?';
+    }
+    // Path 2: WEB_RESEARCH (grounded Google Search via Gemini; honest unavailable if unconfigured)
+    else if (intent.intent === 'web_research') {
+      writeEvent({ type: 'effort', level: 'hard' });
+      writeEvent({ type: 'tool', name: 'web_research', phase: 'start' });
+      try {
+        const resResearch = await runGroundedWebResearch({
+          query: intent.researchQuery || lastUser,
+          language: intent.language,
+        });
+        writeEvent({ type: 'tool', name: 'web_research', phase: 'end' });
+        const citations = resResearch.sources.length > 0
+          ? `\n\nSources:\n${resResearch.sources.slice(0, 5).map((s, i) => `${i + 1}. ${s.title} — ${s.url}`).join('\n')}`
+          : '';
+        reply = `${resResearch.answer}${citations}`;
+        toolUsed = {
+          name: 'web_research',
+          args: { query: intent.researchQuery || lastUser },
+          result: `${resResearch.source} (${resResearch.sources.length} source(s))`,
+        };
+      } catch (err) {
+        writeEvent({ type: 'tool', name: 'web_research', phase: 'end' });
+        reply = `Live web research failed: ${err instanceof Error ? err.message : 'provider error'}`;
+      }
+    }
+    // Path 3: DEVELOPER_TASK (safe workspace inspection / git status / allowlisted checks)
+    else if (intent.intent === 'developer_task') {
+      writeEvent({ type: 'effort', level: 'normal' });
+      writeEvent({ type: 'tool', name: 'developer_mode', phase: 'start' });
+      if (intent.developerAction === 'git_status') {
+        const repo = await getRepoStatus(WORKSPACE_ROOT);
+        reply = repo.isGitRepo
+          ? `Git branch: ${repo.branch}. ${repo.changes.length === 0 ? 'Working tree is clean.' : `${repo.changes.length} changed file(s): ${repo.changes.slice(0, 6).join(', ')}`}`
+          : `This cloud workspace is not a Git repository. Top-level entries include: ${repo.topLevelEntries.slice(0, 12).join(', ')}.`;
+        toolUsed = { name: 'git_status', args: {}, result: repo.isGitRepo ? `${repo.changes.length} change(s)` : 'not a git repo' };
+      } else if (intent.developerAction === 'run_lint' || intent.developerAction === 'run_build' || intent.developerAction === 'run_tests') {
+        const checkName =
+          intent.developerAction === 'run_lint'
+            ? 'lint'
+            : intent.developerAction === 'run_build'
+              ? 'build'
+              : 'test_server';
+        reply = `Developer Mode check "${checkName}" is allowlisted and ready. Open Companion → Developer Mode to run it with live output and review any patch diffs before applying.`;
+        toolUsed = { name: 'developer_mode', args: { suggestedCheck: checkName }, result: 'ready for approval' };
+      } else {
+        const repo = await getRepoStatus(WORKSPACE_ROOT);
+        reply = `Workspace inspected (${repo.topLevelEntries.length} top-level entries). Open Companion → Developer Mode to browse files safely, run AI code analysis, preview diffs with SHA-256 checks, or trigger allowlisted lint/build/test runs.`;
+        toolUsed = { name: 'developer_mode', args: { action: intent.developerAction || 'inspect_repo' }, result: `${repo.topLevelEntries.length} entries` };
+      }
+      writeEvent({ type: 'tool', name: 'developer_mode', phase: 'end' });
+    }
+    // Path 4: DESKTOP_ACTION (allowlisted EN / Tamil / Tanglish commands)
+    else if (intent.intent === 'desktop_action') {
+      const desktopReport = await companion.executeVoiceDesktopCommand(lastUser, emitStage);
+      reply = desktopReport.reply;
+      if (desktopReport.parsed) {
+        if (desktopReport.executed && typeof desktopReport.parsed.args?.app === 'string') {
+          memoryStore.recordFrequentApp(userId, desktopReport.parsed.args.app);
+        }
+        toolUsed = {
+          name: desktopReport.parsed.tool,
+          args: desktopReport.parsed.args,
+          result: `${desktopReport.finalStage}: ${desktopReport.reply}`,
+        };
+      }
+    }
+    // Path 5: MULTI_STEP_TASK (desktop + screen + research + AI)
+    else if (intent.intent === 'mixed_task') {
+      const planSteps = intent.planSteps || [];
+      writeEvent({ type: 'effort', level: 'hard' });
+      writeEvent({
+        type: 'status',
+        stage: 'plan_ready',
+        label: `Planned ${planSteps.length} step(s)`,
+        detail: planSteps.map((s, idx) => `${idx + 1}. ${s.description}`).join(' | '),
+      });
+
+      const needsAiFollowUp = planSteps.some((s) => s.kind === 'ai' || s.kind === 'screen');
+      if (intent.researchQuery) {
+        const resResearch = await runGroundedWebResearch({
+          query: intent.researchQuery,
+          language: intent.language,
+        });
+        reply = `${resResearch.answer}${resResearch.sources.length ? `\n\nSources: ${resResearch.sources.slice(0, 4).map((s) => s.url).join(', ')}` : ''}`;
+        toolUsed = { name: 'web_research', args: { query: intent.researchQuery }, result: `${resResearch.source}` };
+      } else if (intent.desktopCommand) {
+        const desktopReport = await companion.executeVoiceDesktopCommand(lastUser, emitStage);
+        reply = desktopReport.reply;
+        toolUsed = {
+          name: intent.desktopCommand.tool,
+          args: intent.desktopCommand.args,
+          result: `${desktopReport.finalStage}: ${desktopReport.reply}`,
+        };
+      } else if (needsAiFollowUp) {
+        const screen = companion.getScreenStatus();
+        const agentStatus = companion.getLocalAgentStatus();
+        const stepLines = planSteps.map((s, idx) => `${idx + 1}. ${s.description}`).join(' ');
+        if (!agentStatus.connected && !screen.hasFreshFrame && !screen.hasOcr && !screen.hasAccessibility) {
+          reply = `Planned steps: ${stepLines} Host desktop automation and screen capture are currently unavailable because the local Linux agent is disconnected and no browser screen frame has been shared. Pair the agent in Companion → Linux Bridge or share a screen/window first.`;
+        } else {
+          const outcome = await companion.streamConversation({
+            messages: normalizedHistory.length > 0 ? normalizedHistory : [{ role: 'user', content: lastUser }],
+            language: intent.language,
+            includeScreenContext: screen.geminiVisionAuthorized && (screen.hasOcr || screen.hasAccessibility),
+            signal: reqAbort.signal,
+            onDelta: (delta) => {
+              streamedLive = true;
+              reply += delta;
+              if (!res.writableEnded) res.write(delta);
+            },
+          });
+          if (!streamedLive && !outcome.interrupted) {
+            const p = await companion.getActiveAiProvider();
+            reply = `Planned steps: ${stepLines} ${providerStatusNotice(intent.language, p.ollamaBaseUrl)}`;
+          }
+        }
+      }
+    }
+    // Path 6: SCREEN_UNDERSTANDING (EN / Tamil / Tanglish)
+    else if (intent.intent === 'screen_understanding') {
+      const screen = companion.getScreenStatus();
+      const agentConnected = companion.isLocalAgentConnected();
+      const hasContext = screen.hasFreshFrame || screen.hasOcr || screen.hasAccessibility;
+
+      if (!screen.geminiVisionAuthorized && !hasContext) {
+        reply = agentConnected
+          ? 'Screen inspection is paused or no frame has been captured yet, and Gemini Vision is currently disabled. Grant screen permission and trigger a capture in Companion → Screen Awareness to let me read what is on your screen.'
+          : 'I cannot see your Linux desktop right now because no screen frame has been shared and the local Linux agent is disconnected. Share a window/screen in Companion → Screen Awareness (with Gemini Vision opt-in if you want cloud analysis), or pair your local Linux agent for AT-SPI and OCR inspection.';
+      } else if (hasContext && (screen.hasOcr || screen.hasAccessibility) && screen.geminiVisionAuthorized) {
+        writeEvent({ type: 'effort', level: 'normal' });
+        const outcome = await companion.streamConversation({
+          messages: normalizedHistory.length > 0 ? normalizedHistory : [{ role: 'user', content: lastUser }],
+          language: intent.language,
+          includeScreenContext: true,
+          signal: reqAbort.signal,
+          onDelta: (delta) => {
+            streamedLive = true;
+            reply += delta;
+            if (!res.writableEnded) res.write(delta);
+          },
+        });
+        if (!streamedLive && !outcome.interrupted) {
+          const p = await companion.getActiveAiProvider();
+          reply = `Screen context is available, but ${providerStatusNotice(intent.language, p.ollamaBaseUrl)}`;
+        }
+      } else if (hasContext && !screen.geminiVisionAuthorized) {
+        const preview = screen.hasOcr ? ` Local OCR text is available (${screen.ocrText.length} chars).` : '';
+        reply = `A screen capture is present locally, but Gemini Vision is disabled for privacy.${preview} Enable Gemini Vision authorization in Companion → Screen Awareness or switch to local Ollama OCR reasoning.`;
+      } else {
+        reply = 'A screen frame is authorized, but no OCR text or accessibility tree has been extracted yet. Run Analyze Screen in Companion → Screen Awareness so I can read visible text and controls accurately.';
+      }
+    }
+    // Path 7: NORMAL_CONVERSATION (greetings, status, coding help, general questions)
+    else {
+      const rememberMatch = lastUser.match(/^(?:please\s+)?remember(?:\s+that)?\s+(.+)$/i);
+      if (rememberMatch?.[1]) {
+        const note = rememberMatch[1].trim();
+        writeEvent({ type: 'effort', level: 'normal' });
+        writeEvent({ type: 'tool', name: 'memory_store', phase: 'start' });
+        const stored = memoryStore.store({
+          userId,
+          category: 'projects',
+          content: note,
+          metadata: { source: 'voice' },
+        });
+        writeEvent({ type: 'tool', name: 'memory_store', phase: 'end' });
+        if (stored.ok) {
+          toolUsed = { name: 'memory_store', args: { content: note }, result: `Stored (${stored.total} total)` };
+          reply = `Noted. I have saved that to your private memory: ${stored.item?.content}.`;
+        } else {
+          toolUsed = { name: 'memory_store', args: {}, result: 'Blocked by privacy guard' };
+          reply = stored.error || 'Could not save that entry to memory.';
+        }
+      } else if (/\b(what do you remember|recall|search memory|check memory|my notes)\b/i.test(lower)) {
+        writeEvent({ type: 'effort', level: 'normal' });
+        writeEvent({ type: 'tool', name: 'memory_search', phase: 'start' });
+        const statsMem = memoryStore.getStats(userId);
+        const latest = memoryStore.list(userId, { limit: 3 }).map((m) => m.content);
+        writeEvent({ type: 'tool', name: 'memory_search', phase: 'end' });
+        toolUsed = { name: 'memory_search', args: { query: lastUser }, result: `${latest.length} entries` };
+        reply = latest.length > 0
+          ? `You have ${statsMem.entries} item(s) in private memory. Most recent: ${latest[0]}`
+          : 'Your memory is currently empty. Say "remember" followed by anything you want me to store.';
+      } else if (/\b(what time|current time|time is it|what day|today'?s date|what is the date)\b/i.test(lower)) {
+        writeEvent({ type: 'tool', name: 'clock', phase: 'start' });
+        const now = new Date();
+        const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        const dateStr = now.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
+        writeEvent({ type: 'tool', name: 'clock', phase: 'end' });
+        toolUsed = { name: 'clock', args: {}, result: `${timeStr} · ${dateStr}` };
+        reply = `It is ${timeStr} on ${dateStr}.`;
+      } else if (/\b(agents?|managed agents?)\b/i.test(lower) && /\b(list|status|how many|show|active|running)\b/i.test(lower)) {
+        writeEvent({ type: 'tool', name: 'managed_agents', phase: 'start' });
+        const list = Array.from(managedAgents.values());
+        const names = list.map((a) => `${a.name} (${a.status})`).join(', ');
+        writeEvent({ type: 'tool', name: 'managed_agents', phase: 'end' });
+        toolUsed = { name: 'managed_agents', args: {}, result: `${list.length} agent(s)` };
+        reply = list.length > 0
+          ? `You have ${list.length} managed agent${list.length === 1 ? '' : 's'}: ${names}.`
+          : 'No managed agents are configured yet.';
+      } else if (/\b(system status|telemetry|energy|power|diagnostics|status report)\b/i.test(lower)) {
+        writeEvent({ type: 'effort', level: 'normal' });
+        writeEvent({ type: 'tool', name: 'telemetry', phase: 'start' });
+        const ai = await companion.getActiveAiProvider();
+        const memStats = memoryStore.getStats(userId);
+        writeEvent({ type: 'tool', name: 'telemetry', phase: 'end' });
+        const agentNote = companion.isLocalAgentConnected()
+          ? 'Local Linux agent is connected.'
+          : 'Local Linux agent is disconnected.';
+        const aiNote =
+          ai.provider === 'gemini'
+            ? `AI provider: Gemini (${ai.model}).`
+            : ai.provider === 'ollama'
+              ? `AI provider: Ollama (${ai.model}).`
+              : 'AI provider: unconfigured (set GEMINI_API_KEY or start Ollama).';
+        toolUsed = { name: 'telemetry', args: {}, result: `${stats.total_calls} calls, ${ai.provider}` };
+        reply = `Systems check complete. ${aiNote} ${agentNote} ${memStats.entries} private memory entries are stored.`;
+      } else {
+        // Real conversational AI reply via Gemini or Ollama (preserving multi-turn history)
+        writeEvent({ type: 'effort', level: lastUser.length > 100 ? 'hard' : 'normal' });
+        try {
+          const outcome = await companion.streamConversation({
+            messages: normalizedHistory.length > 0 ? normalizedHistory : [{ role: 'user', content: lastUser }],
+            language: intent.language,
+            includeScreenContext: false,
+            signal: reqAbort.signal,
+            onDelta: (delta) => {
+              streamedLive = true;
+              reply += delta;
+              if (!res.writableEnded) res.write(delta);
+            },
+          });
+          if (!streamedLive && !outcome.interrupted) {
+            if (/^(hi|hello|hey|good morning|good afternoon|good evening|vanakkam|வணக்கம்)\b/i.test(lastUser)) {
+              const p = await companion.getActiveAiProvider();
+              reply =
+                intent.language === 'ta-IN'
+                  ? 'வணக்கம்! நான் தயாராக இருக்கிறேன். என்ன உதவி வேண்டும்?'
+                  : intent.language === 'ta-Latn'
+                    ? 'Vanakkam! Naan ready-aa irukken. Enna help venum?'
+                    : `Hello! I'm ready to chat or help with tasks. Note: live AI generation needs GEMINI_API_KEY or local Ollama (${p.ollamaBaseUrl}).`;
+            } else if (/^how are you\b/i.test(lower)) {
+              reply = 'Doing well and listening. Ask me a question, or give a desktop command when the Linux agent is paired.';
+            } else if (/^what(?:'s|\s+is)\s+happening\b/i.test(lower)) {
+              const p = await companion.getActiveAiProvider();
+              const agentState = companion.isLocalAgentConnected() ? 'connected' : 'disconnected';
+              reply = `Everything is quiet and standing by. Voice pipeline is ready, local Linux agent is ${agentState}, and AI provider is ${p.provider}. What would you like to work on?`;
+            } else {
+              const hits = memoryStore.search(userId, lastUser, 2);
+              if (hits.length > 0 && hits[0].score >= 0.5) {
+                reply = `From your private memory: ${hits[0].content}`;
+              } else {
+                const p = await companion.getActiveAiProvider();
+                reply = providerStatusNotice(intent.language, p.ollamaBaseUrl);
+              }
+            }
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'AI provider error';
+          reply = `I could not reach the configured AI provider (${msg}). Check GEMINI_API_KEY or your local Ollama service.`;
+        }
+      }
+    }
+
+    if (toolUsed) {
+      recordUltronAction(toolUsed.name, toolUsed.args, toolUsed.result, 'voice');
+    }
+
+    if (lastUser && reply) {
+      memoryStore.recordConversationTurn({
+        userId,
+        userText: lastUser,
+        assistantText: reply,
+        language: intent.language,
+        intent: intent.category,
+      });
+    }
+
+    auditLogger.record({
+      userId,
+      action: `intent_${intent.category.toLowerCase()}`,
+      category: intent.intent === 'desktop_action' ? 'desktop' : 'chat',
+      status: 'ok',
+      detail: `${intent.category} (${intent.language})${toolUsed ? ` -> ${toolUsed.name}` : ''}`,
+      ip: req.ip,
+    });
+
+    const promptTokens = Math.max(8, Math.ceil(lastUser.length / 4));
+    const completionTokens = Math.max(8, Math.ceil(reply.length / 4));
+    stats.total_calls += 1;
+    stats.total_prompt_tokens += promptTokens;
+    stats.total_completion_tokens += completionTokens;
+    traces.unshift({
+      id: uid('trace'),
+      query: lastUser.slice(0, 120) || 'Voice command',
+      created_at: new Date().toISOString(),
+      steps: [
+        { step_type: 'intent', duration_ms: 2, data: { intent: intent.intent, category: intent.category, language: intent.language, confidence: intent.confidence } },
+        ...(toolUsed ? [{ step_type: 'tool', duration_ms: 40, data: { tool: toolUsed.name, result: toolUsed.result } }] : []),
+        { step_type: 'voice_reply', duration_ms: 90, data: { tokens: completionTokens } },
+      ],
+    });
+
+    if (!streamedLive && !res.writableEnded && !reqAbort.signal.aborted) {
+      await streamWords(
+        res,
+        reply,
+        (chunk) => {
+          if (!res.writableEnded && !reqAbort.signal.aborted) res.write(chunk);
+        },
+        reqAbort.signal,
+      );
+    }
+    if (!res.writableEnded) res.end();
   });
 
-  app.post('/v1/ultron/screen/analyze', (_req, res) => {
-    res.json({ text: 'Screen analysis requires a connected vision model backend.', target: null });
+  app.post('/v1/ultron/screen/analyze', async (req, res) => {
+    const userId = getUserId(req);
+    auditLogger.log({
+      userId,
+      category: 'screen',
+      action: 'screen_analyze',
+      outcome: isGeminiConfigured() ? 'started' : 'unconfigured',
+    });
+    if (!isGeminiConfigured()) {
+      return res.json({
+        text: 'Screen analysis requires GEMINI_API_KEY configured on the server or a connected local vision backend.',
+        target: null,
+      });
+    }
+    try {
+      const result = await analyzeScreenFrame({
+        imageDataUrl: typeof req.body?.image === 'string' ? req.body.image : undefined,
+        prompt: typeof req.body?.prompt === 'string' ? req.body.prompt : undefined,
+        language: 'en-IN',
+      });
+      const firstControl = result.controls[0];
+      return res.json({
+        text: result.summary,
+        target: firstControl?.x !== undefined && firstControl?.y !== undefined
+          ? { x: firstControl.x, y: firstControl.y, label: firstControl.label }
+          : null,
+      });
+    } catch (err) {
+      return res.status(502).json({
+        text: err instanceof Error ? err.message : 'Screen analysis failed.',
+        target: null,
+      });
+    }
   });
 
   app.get('/v1/channels/sendblue/health', (_req, res) => {
     res.json({ channel_connected: false, bridge_wired: false, ready: false });
+  });
+
+  // Ultron Ultimate Companion API (Gemini intelligence, safety approvals, local Linux agent bridge)
+  app.use('/v1/companion', companion.router);
+
+  // Ultron Autonomous Engineering System (bridges via stdin/stdout JSON-RPC to src/ultron/engineering/)
+  const engineeringRuntime = createEngineeringRuntime({
+    workspaceRoot: WORKSPACE_ROOT,
+    getUserId,
+  });
+  app.use('/v1/engineering', engineeringRuntime.router);
+
+  const cleanupEngineering = () => {
+    engineeringRuntime.bridge.close();
+  };
+  process.once('SIGTERM', cleanupEngineering);
+  process.once('SIGINT', cleanupEngineering);
+
+  // Direct download for the verified Ubuntu migration release archives (zero user-controlled path input)
+  const migrationArchivePath = path.resolve(
+    WORKSPACE_ROOT,
+    'ubuntu_migration_package',
+    'ultron-ubuntu-migration-package.tar.gz',
+  );
+  app.get('/downloads/ultron-ubuntu-migration-package.tar.gz', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('application/gzip');
+    res.download(migrationArchivePath, 'ultron-ubuntu-migration-package.tar.gz', (err) => {
+      if (err && !res.headersSent) {
+        res.status(404).json({ detail: 'Migration archive not found' });
+      }
+    });
+  });
+
+  const finalReleaseArchivePath = path.resolve(
+    WORKSPACE_ROOT,
+    'ultron-final-ubuntu-release.tar.gz',
+  );
+  app.get('/downloads/ultron-final-ubuntu-release.tar.gz', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('application/gzip');
+    res.download(finalReleaseArchivePath, 'ultron-final-ubuntu-release.tar.gz', (err) => {
+      if (err && !res.headersSent) {
+        res.status(404).json({ detail: 'Final release archive not found' });
+      }
+    });
+  });
+
+  const autonomousReleaseArchivePath = path.resolve(
+    WORKSPACE_ROOT,
+    'ultron-autonomous-engineering-ubuntu-release.tar.gz',
+  );
+  app.get('/downloads/ultron-autonomous-engineering-ubuntu-release.tar.gz', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('application/gzip');
+    res.download(
+      autonomousReleaseArchivePath,
+      'ultron-autonomous-engineering-ubuntu-release.tar.gz',
+      (err) => {
+        if (err && !res.headersSent) {
+          res.status(404).json({ detail: 'Autonomous engineering release archive not found' });
+        }
+      },
+    );
   });
 
   // Fallback for any other unmatched API routes so they return JSON instead of SPA HTML
@@ -952,8 +2021,8 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Ultron web server listening on http://0.0.0.0:${PORT} (${IS_PROD ? 'production' : 'dev'})`);
+  app.listen(PORT, HOST, () => {
+    console.log(`Ultron web server listening on http://${HOST}:${PORT} (${IS_PROD ? 'production' : 'dev'})`);
   });
 }
 

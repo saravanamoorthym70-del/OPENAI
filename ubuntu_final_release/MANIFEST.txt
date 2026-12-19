@@ -1,0 +1,43 @@
+# ULTRON FINAL UBUNTU RELEASE — MANIFEST
+# File count: 40 (+ MANIFEST.txt, SHA256SUMS.txt)
+# Format: <category> | <bytes> | <path>
+docs | 2272 | DEPENDENCIES_AND_ENV.md
+scripts (installer/verify/rollback) | 6058 | install-ultron-release.sh
+docs | 2839 | INVENTORY.md
+new_files (additive) | 37396 | new_files/frontend/src/components/Companion/WorkspaceSuitePanel.tsx
+new_files (additive) | 7492 | new_files/frontend/src/lib/workspaceApi.ts
+new_files (additive) | 2388 | new_files/local_agent/README.md
+new_files (additive) | 38081 | new_files/local_agent/test_agent.py
+new_files (additive) | 90120 | new_files/local_agent/ultron_linux_agent.py
+new_files (additive) | 8710 | new_files/scripts/start-ultron-unified.sh
+new_files (additive) | 3481 | new_files/server/developerMode.test.ts
+new_files (additive) | 14072 | new_files/server/developerMode.ts
+new_files (additive) | 7551 | new_files/server/intentRouter.test.ts
+new_files (additive) | 21088 | new_files/server/intentRouter.ts
+new_files (additive) | 3640 | new_files/server/memoryStore.test.ts
+new_files (additive) | 12672 | new_files/server/memoryStore.ts
+new_files (additive) | 3319 | new_files/server/security.test.ts
+new_files (additive) | 14761 | new_files/server/security.ts
+patches (optional review diffs) | 13620 | patches/01_local_agent_audit_fixes.patch
+patches (optional review diffs) | 38379 | patches/02_backend_routers_and_server.patch
+patches (optional review diffs) | 11431 | patches/03_launcher_and_global_stop.patch
+patches (optional review diffs) | 15884 | patches/04_regression_tests.patch
+docs | 2410 | README_RELEASE_GUIDE.md
+reference_full_files (diff/review only) | 1276 | reference_full_files/.env.example
+reference_full_files (diff/review only) | 42482 | reference_full_files/frontend/src/lib/api.ts
+reference_full_files (diff/review only) | 16469 | reference_full_files/frontend/src/lib/companionApi.ts
+reference_full_files (diff/review only) | 62957 | reference_full_files/frontend/src/pages/CompanionPage.tsx
+reference_full_files (diff/review only) | 615 | reference_full_files/package.json
+reference_full_files (diff/review only) | 2872 | reference_full_files/scripts/ultron-global-stop.sh
+reference_full_files (diff/review only) | 88433 | reference_full_files/server/companionRouter.ts
+reference_full_files (diff/review only) | 10785 | reference_full_files/server/desktopEngine.test.ts
+reference_full_files (diff/review only) | 23505 | reference_full_files/server/desktopEngine.ts
+reference_full_files (diff/review only) | 27987 | reference_full_files/server/gemini.ts
+reference_full_files (diff/review only) | 5395 | reference_full_files/server/safety.test.ts
+reference_full_files (diff/review only) | 34795 | reference_full_files/server/safety.ts
+reference_full_files (diff/review only) | 78915 | reference_full_files/server.ts
+reference_full_files (diff/review only) | 30600 | reference_full_files/server/voiceCommandRouter.test.ts
+reference_full_files (diff/review only) | 19036 | reference_full_files/server/voiceCommandRouter.ts
+reference_full_files (diff/review only) | 5984 | reference_full_files/WAYLAND_VALIDATION.md
+scripts (installer/verify/rollback) | 2519 | rollback-ultron-release.sh
+scripts (installer/verify/rollback) | 5134 | verify-ultron-release.sh

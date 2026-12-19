@@ -28,6 +28,24 @@ describe('SpeechResultAccumulator', () => {
     expect(accumulator.pendingText()).toBe('');
   });
 
+  it('carries uncommitted speech seamlessly across browser recognition restarts', () => {
+    const accumulator = new SpeechResultAccumulator();
+    expect(accumulator.update(0, [{ 0: { transcript: 'remember to check' }, isFinal: true }])).toBe('remember to check');
+    accumulator.resetSession(true);
+    expect(accumulator.pendingText()).toBe('remember to check');
+    expect(accumulator.update(0, [{ 0: { transcript: 'the deployment logs' }, isFinal: true }])).toBe('remember to check the deployment logs');
+    expect(accumulator.consume()).toBe('remember to check the deployment logs');
+    expect(accumulator.pendingText()).toBe('');
+  });
+
+  it('does not permanently skip an interim slot after transient echo clear', () => {
+    const accumulator = new SpeechResultAccumulator();
+    accumulator.update(0, [{ 0: { transcript: 'echoed reply' }, isFinal: false }]);
+    accumulator.clear();
+    expect(accumulator.update(0, [{ 0: { transcript: 'real user command' }, isFinal: true }])).toBe('real user command');
+    expect(accumulator.consume()).toBe('real user command');
+  });
+
   it('blocks an exact recognizer replay briefly, then allows an intentional repeat', () => {
     const gate = new RecentUtteranceGate(900);
     expect(gate.accept('Open the browser', 1000)).toBe(true);

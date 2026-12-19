@@ -1,0 +1,45 @@
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: ultron-companion
+  annotations:
+    run.googleapis.com/ingress: all
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "5"
+    spec:
+      containerConcurrency: 40
+      timeoutSeconds: 300
+      containers:
+        - image: REGION-docker.pkg.dev/PROJECT_ID/ultron/ultron-companion:latest
+          ports:
+            - containerPort: 3000
+          env:
+            - name: NODE_ENV
+              value: production
+            - name: ULTRON_REQUIRE_AUTH
+              value: "1"
+            - name: ULTRON_ALLOW_REGISTRATION
+              value: "0"
+            - name: GEMINI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: gemini-api-key
+                  key: latest
+            - name: ULTRON_ADMIN_PASSCODE
+              valueFrom:
+                secretKeyRef:
+                  name: ultron-admin-passcode
+                  key: latest
+            - name: ULTRON_SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: ultron-session-secret
+                  key: latest
+          resources:
+            limits:
+              cpu: "1"
+              memory: 1Gi

@@ -65,3 +65,54 @@ Do not interpret mocked route or provider tests as live provider/account/hardwar
 - The Ultron UI was reloaded and a fresh typed `hello` received a reply. The earlier interrupted `hi` had remained as a stale ellipsis until reload.
 - These WhatsApp counts are from the focused regression run. A broader full-repository attempt and its incomplete result are recorded above; no live WhatsApp account was available.
 
+# Phase 2 Real-Time Desktop Vision & Computer Use validation run (2026-12-18)
+
+## Automated Test Results (Executed in AI Studio Container)
+- **Frontend Vitest (`./frontend/node_modules/.bin/vitest run --root frontend`)**: **32 test files, 166 passed, 0 failed**.
+  - Includes expanded `CompanionPage.test.tsx` verifying `DesktopSessionBar` (10 states, See/Control indicators, `Allow Gemini Vision`, `Take Over`, `End Session`), `TaskExecutionPanel` (live state machine strip, 4-tier semantic targeting, quick workflows), and Phase 2 API helpers (`updateDesktopSession`, `findSemanticElement`, `runLiveTask`).
+- **Server Safety & Desktop Engine (`node --import tsx --test server/safety.test.ts server/desktopEngine.test.ts`)**: **15 passed, 0 failed**.
+  - Covers all 10 `DesktopSessionState` transitions, screen permission denial & `endSession()` RAM release, `VisualContextStore` SHA-256 identical-frame deduplication & staleness detection, 4-tier semantic element targeting priority & `< 0.65` clarification guard, task state machine (`PLANNING → EXECUTING → paused → CANCELLED`), all 18 Phase 2 allowlisted tools + strict argument validation, SSRF loopback enforcement, parameter-bound approvals, and prompt-injection quarantine.
+- **Local Linux Agent Python HTTP Suite (`PYTHONPATH=local_agent python3 -m unittest -v local_agent/test_agent.py`)**: **9 passed, 0 failed**.
+  - Covers Bearer token auth, Origin allowlist, non-allowlisted & shell-injection rejection, confined `$HOME` path traversal protection, all 18 Phase 2 allowlisted capabilities, `get_desktop_status`, `find_visible_element`, `cancel_current_action`, `scroll_screen`/`press_key`/`click_element` input validation, `stop_all()` generation increment, and secret redaction.
+
+## Preview Limitations & Unvalidated Physical Hardware Matrix (BLOCKED / NOT TESTED in Cloud Container)
+- **Physical GNOME Wayland desktop**: Not available inside the headless AI Studio container. Real `xdg-desktop-portal` screen permission prompts, `gnome-screenshot`/`grim` capture, `tesseract eng+tam` OCR on real windows, live `pyatspi` GNOME accessibility tree traversal, `ydotool` mouse/keyboard/scroll automation, `wl-copy`/`wl-paste`, `brightnessctl`, `playerctl`, and `loginctl lock-session` **remain NOT TESTED on physical hardware**.
+- **Live Gemini Vision API calls**: `GEMINI_API_KEY` is not configured in this container, so live multimodal Gemini Vision responses are not exercised here (server gracefully returns structured unavailable notice and enforces the `403` user-authorization privacy gate).
+- Follow `/WAYLAND_VALIDATION.md` on the physical **Intel Core i7-1185G7 / 32 GB RAM / Intel Iris Xe** Linux desktop to complete the 15-point physical validation checklist.
+
+# Voice-to-Linux Desktop Actions Fix validation run (2026-12-18)
+
+## Automated Test Results (199 passed, 0 failed)
+- **Local Linux Agent Python Suite (`PYTHONPATH=local_agent python3 -m unittest -v local_agent/test_agent.py`)**: **14 passed, 0 failed**.
+  - Verified `set_brightness_relative` (+10% `500 -> 600`, -15% `600 -> 450`), `set_brightness` (75% `-> 750`), and `get_brightness` against an isolated Linux sysfs backlight directory (`intel_backlight`/`amdgpu_bl0`).
+  - Verified invalid brightness values (`0`, `105`, `-5`, relative `0`, `101`, bad direction) return HTTP `400`.
+  - Verified missing backlight device returns `status: "device_missing", ok: false, verified: false`.
+  - Verified permission denied returns `status: "permission_required", ok: false, verified: false` with `video` group / udev remediation guidance.
+  - Verified hardware verification failure (frozen `actual_brightness`) returns `status: "verification_failed", ok: false, verified: false` instead of claiming success.
+- **Server Safety, Desktop Engine & Voice Command E2E (`node --import tsx --test server/safety.test.ts server/desktopEngine.test.ts server/voiceCommandRouter.test.ts`)**: **18 passed, 0 failed**.
+  - Verified all 10 desktop voice command families (brightness, lock screen, clipboard copy/paste/read, open/find documents, open applications, media playback, volume control, keyboard shortcuts, mouse clicks, scrolling).
+  - Real subprocess E2E test spawned `python3 local_agent/ultron_linux_agent.py` with `ULTRON_BACKLIGHT_DIR`, paired via `POST /v1/companion/agent/connect`, sent `"Increase brightness by 10%"` to `POST /v1/companion/voice-command`, verified all 6 stages (`command_received -> command_understood -> connecting_to_desktop -> executing_action -> verifying_result -> completed`), and confirmed the sysfs `brightness` file updated from `500` to `600`.
+  - Verified disconnected local agent returns `finalStage: "local_agent_disconnected"` (`executed: false, verified: false`), `"Lock screen"` returns `finalStage: "permission_required"` with a queued parameter-bound approval, and `POST /v1/companion/stop` notifies the agent and increments `interruptGeneration`.
+- **Frontend Vitest (`./frontend/node_modules/.bin/vitest run --root frontend`)**: **32 test files, 167 passed, 0 failed**.
+  - Verified `splitStatusFrames` parses desktop `status` frames without leaking them into spoken output (`orbStates.test.ts`), and `executeCompanionVoiceCommand` posts to `/v1/companion/voice-command` (`CompanionPage.test.tsx`).
+
+## Physical Host Hardware Limitation (NOT TESTED in Cloud Container)
+- This AI Studio container has no `/sys/class/backlight` hardware device, `brightnessctl`, `gdbus`, `playerctl`, `wpctl`/`pactl`, `xdotool`/`ydotool`, or `loginctl`.
+- Consequently, **real physical screen brightness on the user's Linux laptop was NOT changed during container tests**. To execute real desktop actions on your physical Linux host, run `python3 local_agent/ultron_linux_agent.py` locally and pair its loopback URL + Bearer token in **Companion → Linux Bridge**.
+
+# Linux Mouse & Keyboard Control Integration validation run (2026-12-18)
+
+## Automated Test Results (208 passed, 0 failed)
+- **Local Linux Agent Python Suite (`PYTHONPATH=local_agent python3 -m unittest -v local_agent/test_agent.py`)**: **20 passed, 0 failed**.
+  - Added fake-`ydotool` subprocess tests verifying `move_mouse` (explicit coords and `position="center"`), `click_element` (at coords & `atCurrentPointer`), `double_click_element`, `right_click_element`, `type_text`, `press_key` (`Ctrl+L`, `Return`), `scroll_screen` (`down`, `right`), and `YDOTOOL_SOCKET` env propagation.
+  - Verified invalid coordinates/args return HTTP `400`, non-zero `ydotool` exits return HTTP `422` and release stuck keys/buttons, timeouts raise `TimeoutError`, and `/v1/stop` during an active slow action returns `inputs_released: true` and cancels execution (HTTP `409`).
+- **Server Safety, Desktop Engine & Voice Command E2E (`node --import tsx --test server/safety.test.ts server/desktopEngine.test.ts server/voiceCommandRouter.test.ts`)**: **21 passed, 0 failed**.
+  - Added parsing coverage for mouse move, click/double-click/right-click here, typing (`"Type ULTRON REAL DESKTOP TEST."`), Enter, scroll down, and 4-step `"Open the browser and search for Python."`.
+  - Added real spawned-agent E2E test executing `"Move the mouse to the center."`, `"Type ULTRON REAL DESKTOP TEST."`, `"Press Enter."`, `"Scroll down."`, and `"Click here."` through `ultron_linux_agent.py` with `ULTRON_YDOTOOL_SOCKET`, confirming unresolved `"Double-click this icon."` stops at `permission_required` without clicking.
+  - Added stale-frame rejection test confirming named clicks abort (`finalStage: "failed"`, `clickDispatched: false`) when screen SHA-256 changes between capture and click.
+- **Frontend Vitest (`./frontend/node_modules/.bin/vitest run --root frontend`)**: **32 test files, 167 passed, 0 failed**.
+
+## Physical Host Validation Status (PENDING USER CONFIRMATION)
+- The cloud container has no `/run/user/1000/.ydotool_socket`, `ydotool`, GNOME Wayland session, `pyatspi`, or `tesseract`.
+- Physical validation on the user's **Ubuntu 26.04.1 LTS / GNOME Wayland / Dell Latitude 5520** host (opening a blank text editor, running `"Type ULTRON REAL DESKTOP TEST."`, verifying text appeared, then testing `"Move the mouse to the center."` and `"Click here."`) is **NOT marked passed** until the user confirms it via **Companion → Linux Bridge → Safe Physical Validation**.
+

@@ -9,10 +9,11 @@
   "scripts": {
     "dev": "tsx server.ts",
     "build": "./frontend/node_modules/.bin/tsc --noEmit -p frontend/tsconfig.json && ./frontend/node_modules/.bin/vite build frontend",
-    "start": "node server.ts",
+    "start": "tsx server.ts",
     "lint": "./frontend/node_modules/.bin/tsc --noEmit -p frontend/tsconfig.json"
   },
   "dependencies": {
+    "@google/genai": "^3.11.1",
     "express": "^5.1.0",
     "tsx": "^4.19.3"
   },
