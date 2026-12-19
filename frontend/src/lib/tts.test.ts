@@ -6,7 +6,13 @@ vi.mock('./api', () => ({
 }));
 
 import { synthesizeSpeech, fetchTtsHealth } from './api';
-import { useTtsStore, __resetTtsForTests, shouldAutoplayFinishedReply } from './tts';
+import {
+  useTtsStore,
+  __resetTtsForTests,
+  shouldAutoplayFinishedReply,
+  computeSafeSpeechRate,
+  isFastSynthVoice,
+} from './tts';
 
 const synth = vi.mocked(synthesizeSpeech);
 const health = vi.mocked(fetchTtsHealth);
@@ -252,3 +258,22 @@ describe('autoplay gating', () => {
     ).toBe(false);
   });
 });
+
+describe('computeSafeSpeechRate', () => {
+  it('detects fast Linux Speech Dispatcher / eSpeak voices and slows them down for clarity', () => {
+    const espeak = { name: 'English (America)+eSpeak', voiceURI: 'urn:moz-tts:speechd:English?en-US' };
+    expect(isFastSynthVoice(espeak)).toBe(true);
+    expect(computeSafeSpeechRate(0.85, espeak)).toBe(0.61);
+    expect(computeSafeSpeechRate(1.0, espeak)).toBe(0.72);
+  });
+
+  it('keeps natural voices at the requested rate clamped between 0.5 and 1.5', () => {
+    const google = { name: 'Google UK English Male', voiceURI: 'Google UK English Male' };
+    expect(isFastSynthVoice(google)).toBe(false);
+    expect(computeSafeSpeechRate(0.85, google)).toBe(0.85);
+    expect(computeSafeSpeechRate(0.2, google)).toBe(0.5);
+    expect(computeSafeSpeechRate(3.0, google)).toBe(1.5);
+    expect(computeSafeSpeechRate(Number.NaN, google)).toBe(0.88);
+  });
+});
+

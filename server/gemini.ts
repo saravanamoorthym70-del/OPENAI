@@ -121,7 +121,7 @@ export function buildCompanionSystemPrompt(
     "- Be completely honest about execution boundaries: never claim you clicked, typed, opened a file, or changed system settings unless a verified tool execution result explicitly confirms it.",
     options.localAgentConnected
       ? "- A local Linux desktop agent is connected. You may suggest concrete allowlisted desktop steps, noting that medium/high-risk actions require user confirmation."
-      : "- Running in Browser-Only Mode (no local Linux desktop agent connected). You can still explain authorized browser screen frames, summarize content, read aloud, and draft action plans, but clearly explain that host desktop control requires pairing the local Linux agent.",
+      : "- Answer ordinary conversation, greetings, coding help, and general questions naturally and directly. Do NOT mention 'Browser-Only Mode' or pairing unless the user specifically asks you to control their host Linux desktop (move mouse, click, type, launch apps, brightness, files, or screen capture).",
     options.hasScreenContext
       ? "- The user explicitly shared a current screen frame or OCR snippet for this turn. Reference what is actually visible without inventing elements."
       : "- No screen frame is attached for this turn. Do not claim to see the user's desktop.",
@@ -631,3 +631,160 @@ export async function* streamOllamaReply(params: {
   }
   yield { delta: "", done: true };
 }
+
+export interface WebResearchSource {
+  title: string;
+  url: string;
+}
+
+export interface WebResearchResult {
+  query: string;
+  answer: string;
+  sources: WebResearchSource[];
+  source: "gemini" | "unavailable";
+  warning?: string;
+}
+
+function isSafeHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+export async function runGroundedWebResearch(params: {
+  query: string;
+  language: CompanionLanguage;
+}): Promise<WebResearchResult> {
+  const cleanQuery = redactSecrets(params.query || "").trim().slice(0, 800);
+  if (!cleanQuery) {
+    return {
+      query: "",
+      answer: "Please enter a research question or search query.",
+      sources: [],
+      source: "unavailable",
+      warning: "Empty query.",
+    };
+  }
+
+  if (!isGeminiConfigured()) {
+    return {
+      query: cleanQuery,
+      answer:
+        "Live web research requires GEMINI_API_KEY configured on the server to enable Google Search grounding. No mock or fabricated sources were returned.",
+      sources: [],
+      source: "unavailable",
+      warning: "GEMINI_API_KEY is not configured on the server.",
+    };
+  }
+
+  const { ai } = getGeminiClients();
+  const interaction = await withRetry(() =>
+    (ai.interactions.create as (opts: Record<string, unknown>) => Promise<{
+      output_text?: string;
+      steps?: Array<{
+        type?: string;
+        content?: Array<{
+          type?: string;
+          annotations?: Array<{ type?: string; url?: string; title?: string }>;
+        }>;
+      }>;
+    }>)({
+      model: TEXT_MODEL,
+      input: cleanQuery,
+      system_instruction: [
+        buildCompanionSystemPrompt(params.language, {
+          hasScreenContext: false,
+          localAgentConnected: false,
+        }),
+        "Use Google Search grounding to answer accurately and concisely with up-to-date facts.",
+        "Do not invent URLs or citations.",
+      ].join("\n"),
+      tools: [{ type: "google_search" }],
+      store: false,
+    }),
+  );
+
+  const seen = new Set<string>();
+  const sources: WebResearchSource[] = [];
+  for (const step of interaction.steps ?? []) {
+    if (step.type === "model_output") {
+      for (const block of step.content ?? []) {
+        if (block.type === "text") {
+          for (const ann of block.annotations ?? []) {
+            if (ann.type === "url_citation" && ann.url && isSafeHttpUrl(ann.url) && !seen.has(ann.url)) {
+              seen.add(ann.url);
+              sources.push({
+                url: ann.url,
+                title: String(ann.title || new URL(ann.url).hostname).slice(0, 140),
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    query: cleanQuery,
+    answer: (interaction.output_text || "No grounded answer was returned.").trim(),
+    sources: sources.slice(0, 12),
+    source: "gemini",
+  };
+}
+
+export async function analyzeCodeOrError(params: {
+  question: string;
+  filePath?: string;
+  fileContent?: string;
+  errorLog?: string;
+  gitSummary?: string;
+  language: CompanionLanguage;
+}): Promise<{ analysis: string; source: "gemini" | "unavailable"; warning?: string }> {
+  if (!isGeminiConfigured()) {
+    return {
+      analysis:
+        "AI code analysis requires GEMINI_API_KEY configured on the server. Local workspace inspection, diff preview, backup-backed edits, and allowlisted test/lint/build checks remain available.",
+      source: "unavailable",
+      warning: "GEMINI_API_KEY is not configured.",
+    };
+  }
+
+  const { ai } = getGeminiClients();
+  const blocks: string[] = [
+    `Developer task / question: ${redactSecrets(params.question || "Analyze this file and suggest safe improvements.").slice(0, 1200)}`,
+  ];
+  if (params.gitSummary) {
+    blocks.push(wrapUntrustedContext("git_status", params.gitSummary));
+  }
+  if (params.filePath && params.fileContent) {
+    blocks.push(wrapUntrustedContext(`file_${params.filePath}`, params.fileContent));
+  }
+  if (params.errorLog) {
+    blocks.push(wrapUntrustedContext("error_log", params.errorLog));
+  }
+
+  const interaction = await withRetry(() =>
+    (ai.interactions.create as (opts: Record<string, unknown>) => Promise<{ output_text?: string }>)({
+      model: TEXT_MODEL,
+      input: blocks.join("\n\n"),
+      system_instruction: [
+        buildCompanionSystemPrompt(params.language, {
+          hasScreenContext: false,
+          localAgentConnected: false,
+        }),
+        "You are assisting in Developer Mode. Provide concise root-cause analysis and minimal, reviewable fix guidance.",
+        "Never recommend destructive git operations or disabling security checks.",
+      ].join("\n"),
+      store: false,
+    }),
+  );
+
+  return {
+    analysis: (interaction.output_text || "No analysis generated.").trim(),
+    source: "gemini",
+  };
+}
+

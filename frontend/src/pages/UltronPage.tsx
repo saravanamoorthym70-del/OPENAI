@@ -9,6 +9,7 @@ import { RecentUtteranceGate, SpeechResultAccumulator } from '../lib/speech-resu
 import { parseCommandIntent } from '../lib/ultronControl';
 import { ContinuousCommandQueue, RestartBackoff, SentenceBuffer, startSpeechSynthesisKeepAlive, type CommandSource } from '../lib/commandPipeline';
 import { canFallbackToDefaultMicrophone, microphoneConstraints, microphoneErrorMessage } from '../lib/microphone';
+import { computeSafeSpeechRate, isFastSynthVoice } from '../lib/tts';
 import { OrbParams, demoFrame, resolveOrbState, splitStatusFrames, type Effort, type ExecutionStage, type OrbEvent, type OrbState } from '../lib/orbStates';
 
 /**
@@ -75,7 +76,7 @@ const DEFAULTS: Settings = {
   engine: 'ultron',
   browserVoice: '',
   kokoroVoice: 'bm_george',
-  rate: 1.05,
+  rate: 0.85,
   model: 'ultron-free',
   aiMode: 'cloud',
   latencyMode: 'balanced',
@@ -117,6 +118,12 @@ function loadSettings(): Settings {
     }
     // Ultron -> Ultron: move old saved settings onto Ultron's voice and colour once.
     if (saved.ultron !== 2) Object.assign(saved, { ultron: 2, engine: 'ultron', accent: 'ultron' });
+    // Migrate the old fast default (1.05x) to a clearer 0.85x once; keep explicit user choices afterwards.
+    if (saved.ultronRateV !== 2) {
+      if (saved.rate === undefined || saved.rate === 1.05) saved.rate = 0.85;
+      saved.ultronRateV = 2;
+      try { localStorage.setItem('ultron.settings', JSON.stringify(saved)); } catch { /* private mode */ }
+    }
     // An older build saved the humanoid as an orb style; it is a separate look now.
     if (saved.orb !== 'neural' && saved.orb !== 'classic') delete saved.orb;
     return { ...DEFAULTS, ...saved };
@@ -221,12 +228,14 @@ async function ultronSpeech(text: string, signal?: AbortSignal): Promise<Blob> {
 function pickBrowserVoice(name: string): SpeechSynthesisVoice | undefined {
   const voices = speechSynthesis.getVoices();
   if (name) return voices.find((v) => v.name === name);
-  // Edge ships natural neural voices; prefer a British male, then any en-GB.
+  // Prefer natural neural voices and avoid fast robotic Linux eSpeak/Speech Dispatcher voices when alternatives exist.
+  const natural = voices.filter((v) => !isFastSynthVoice(v));
   return (
-    voices.find((v) => /Ryan.*Natural|Thomas.*Natural/i.test(v.name)) ||
-    voices.find((v) => /en-GB/i.test(v.lang) && /Natural/i.test(v.name)) ||
-    voices.find((v) => /George|Ryan/i.test(v.name)) ||
-    voices.find((v) => /en-GB/i.test(v.lang)) ||
+    natural.find((v) => /Ryan.*Natural|Thomas.*Natural/i.test(v.name)) ||
+    natural.find((v) => /en-(GB|IN|US)/i.test(v.lang) && /Natural|Google/i.test(v.name)) ||
+    natural.find((v) => /George|Ryan|Daniel|Samantha|Rishi|Veena/i.test(v.name)) ||
+    natural.find((v) => /en-GB/i.test(v.lang)) ||
+    natural.find((v) => /^en/i.test(v.lang)) ||
     voices.find((v) => /^en/i.test(v.lang))
   );
 }
@@ -672,11 +681,15 @@ export function UltronPage() {
       netErrRef.current = 0;
       backoffRef.current.reset();
       setHeardLive(live);
-      // Barge-in: stop Ultron the moment you start talking over it, not after
-      // your sentence ends. Two words (or "stop"/"wait") so a cough doesn't.
+      // Barge-in: stop Ultron only while speaking (or explicit stop word while thinking),
+      // so a trailing echo or short fragment never cancels a brand-new desktop command.
       const p = phaseRef.current;
-      if ((p === 'speaking' || p === 'thinking') && settingsRef.current.bargeIn) {
-        if (live.split(' ').length >= 2 || STOP_WORDS.test(live)) bargeRef.current();
+      if (settingsRef.current.bargeIn) {
+        if (STOP_WORDS.test(live) && (p === 'speaking' || p === 'thinking')) {
+          bargeRef.current();
+        } else if (p === 'speaking' && live.trim().split(/\s+/).length >= 2) {
+          bargeRef.current();
+        }
       }
       window.clearTimeout(commitTimerRef.current);
       commitTimerRef.current = window.setTimeout(commit, settingsRef.current.pauseMs);
@@ -830,34 +843,38 @@ export function UltronPage() {
         const tamil = /[\u0B80-\u0BFF]/.test(text);
         const hindi = /[\u0900-\u097f]/.test(text);
         const v = tamil
-          ? speechSynthesis.getVoices().find((x) => x.lang.toLowerCase().startsWith('ta'))
+          ? speechSynthesis.getVoices().find((x) => x.lang.toLowerCase().startsWith('ta') && !isFastSynthVoice(x))
+            || speechSynthesis.getVoices().find((x) => x.lang.toLowerCase().startsWith('ta'))
           : hindi
-            ? speechSynthesis.getVoices().find((x) => x.lang === 'hi-IN')
+            ? speechSynthesis.getVoices().find((x) => x.lang === 'hi-IN' && !isFastSynthVoice(x))
+              || speechSynthesis.getVoices().find((x) => x.lang === 'hi-IN')
             : pickBrowserVoice(s.browserVoice);
         if (v) u.voice = v;
         if (tamil) u.lang = 'ta-IN';
         else if (hindi) u.lang = 'hi-IN';
-        u.rate = s.rate;
+        u.rate = computeSafeSpeechRate(s.rate, v);
         u.onend = u.onerror = finish;
         try { speechSynthesis.speak(u); } catch { finish(); }
       }),
     [],
   );
 
-  const interrupt = useCallback(() => {
+  const interrupt = useCallback((silent = false) => {
     runIdRef.current++;
     orbRef.current.tools = 0;
     orbRef.current.effort = 'easy';
     spokeAtRef.current = Date.now(); // keep filtering echo of the cut-off reply
     abortRef.current?.abort();
     abortRef.current = null;
-    setLog((lines) => {
-      let index = -1;
-      for (let i = lines.length - 1; i >= 0; i--) {
-        if (lines[i].role === 'ultron' && !lines[i].text.trim()) { index = i; break; }
-      }
-      return index < 0 ? lines : lines.map((line, i) => i === index ? { ...line, text: 'Stopped.' } : line);
-    });
+    if (!silent) {
+      setLog((lines) => {
+        let index = -1;
+        for (let i = lines.length - 1; i >= 0; i--) {
+          if (lines[i].role === 'ultron' && !lines[i].text.trim()) { index = i; break; }
+        }
+        return index < 0 ? lines : lines.map((line, i) => i === index ? { ...line, text: 'Stopped.' } : line);
+      });
+    }
     speechSynthesis.cancel();
     cancelBrowserSpeechRef.current();
     try {
@@ -1211,7 +1228,7 @@ export function UltronPage() {
       const busy = phaseRef.current === 'thinking' || phaseRef.current === 'speaking';
       if (busy) {
         if (source === 'text' || settingsRef.current.bargeIn) {
-          interrupt();
+          interrupt(true);
           commandQueueRef.current?.markPreempted();
           commandQueueRef.current?.enqueue(said, source, { preempt: true });
         } else {
@@ -1736,6 +1753,19 @@ export function UltronPage() {
                   : 'Whisper · unavailable'}</dd>
             <dt>Voice</dt>
             <dd>{settings.engine === 'ultron' ? 'Ultron' : settings.engine === 'browser' ? pickBrowserVoice(settings.browserVoice)?.name.replace(/^Microsoft /, '') || 'Browser' : `Kokoro · ${settings.kokoroVoice}`}</dd>
+            <dt>Speed</dt>
+            <dd className="jv-speed-dd">
+              <input
+                type="range"
+                aria-label="Voice speed"
+                min="0.5"
+                max="1.5"
+                step="0.05"
+                value={settings.rate}
+                onChange={(e) => update({ rate: Number(e.target.value) })}
+              />
+              <span>{settings.rate.toFixed(2)}×</span>
+            </dd>
             <dt>Screen</dt>
             <dd>{screenStream ? screenAnalysisEnabled ? 'Live · Groq Vision' : 'Live preview · local' : 'Not shared'}</dd>
           </dl>
@@ -1951,7 +1981,7 @@ export function UltronPage() {
 
             <label>
               Speaking speed <output>{settings.rate.toFixed(2)}×</output>
-              <input type="range" min="0.7" max="1.5" step="0.05" value={settings.rate} onChange={(e) => update({ rate: Number(e.target.value) })} />
+              <input type="range" min="0.5" max="1.5" step="0.05" value={settings.rate} onChange={(e) => update({ rate: Number(e.target.value) })} />
             </label>
 
             <label>
@@ -2068,14 +2098,14 @@ const CSS = `
 .jv-annotation-edit button{border:1px solid var(--line);border-radius:7px;padding:4px 8px;background:transparent;color:var(--muted);cursor:pointer}
 .jv button:focus-visible,.jv input:focus-visible,.jv select:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
 .jv-stage{position:relative;flex:1;min-height:0;display:grid;grid-template-columns:minmax(240px,1fr) auto minmax(240px,1fr);gap:24px;align-items:center;padding:0 24px}
-.jv-panel{align-self:stretch;margin:12px 0;display:flex;flex-direction:column;min-height:0;padding:16px 18px;border:1px solid var(--line);border-radius:14px;background:var(--panel);backdrop-filter:blur(6px);position:relative}
+.jv-panel{align-self:stretch;margin:12px 0;display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden;padding:16px 18px;border:1px solid var(--line);border-radius:14px;background:var(--panel);backdrop-filter:blur(6px);position:relative}
 .jv-panel::before,.jv-panel::after{content:"";position:absolute;width:14px;height:14px;border-color:var(--acc);border-style:solid}
 .jv-panel::before{top:-1px;left:-1px;border-width:2px 0 0 2px;border-top-left-radius:14px}
 .jv-panel::after{bottom:-1px;right:-1px;border-width:0 2px 2px 0;border-bottom-right-radius:14px}
 .jv-panel h2{margin:0 0 12px;font:600 12px/1 "Cascadia Mono",Consolas,monospace;letter-spacing:.3em;text-transform:uppercase;color:var(--acc)}
 .jv-log{max-height:calc(100vh - 190px)}
-.jv-log-body{overflow-y:auto;display:flex;flex-direction:column;gap:12px;padding-right:6px;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
-.jv-line{margin:0;font-size:15px;line-height:1.55}
+.jv-log-body{overflow-y:auto;overflow-x:hidden;min-width:0;display:flex;flex-direction:column;gap:12px;padding-right:6px;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+.jv-line{margin:0;font-size:15px;line-height:1.55;min-width:0;overflow-wrap:anywhere;word-break:break-word}
 .jv-line b{display:block;font:600 11px/1.6 "Cascadia Mono",Consolas,monospace;letter-spacing:.2em;text-transform:uppercase;color:var(--muted)}
 .jv-ultron b{color:var(--acc)}
 .jv-system{color:#ffb4a8;font-size:13px}
@@ -2095,6 +2125,9 @@ const CSS = `
 .jv-sys dl{display:grid;grid-template-columns:auto 1fr;gap:10px 14px;margin:0;font-size:14px}
 .jv-sys dt{color:var(--muted);font:12px/1.6 "Cascadia Mono",Consolas,monospace;letter-spacing:.12em;text-transform:uppercase}
 .jv-sys dd{margin:0;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.jv-speed-dd{display:flex;align-items:center;justify-content:flex-end;gap:8px;white-space:nowrap}
+.jv-speed-dd input[type=range]{width:92px;accent-color:var(--acc);cursor:pointer}
+.jv-speed-dd span{font:600 12px/1 "Cascadia Mono",Consolas,monospace;color:var(--text);min-width:42px;text-align:right}
 .jv-sev-row{display:flex;flex-wrap:wrap;gap:6px;margin:2px 0 10px}
 .jv-sev{font:600 10px/1 "Cascadia Mono",Consolas,monospace;letter-spacing:.08em;text-transform:uppercase;padding:4px 7px;border-radius:6px;border:1px solid currentColor;white-space:nowrap}
 .jv-finds{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:7px;max-height:200px;overflow-y:auto;scrollbar-width:thin;scrollbar-color:var(--line) transparent}

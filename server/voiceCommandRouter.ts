@@ -258,9 +258,21 @@ export function parseDesktopVoiceCommand(rawInput: string): ParsedDesktopVoiceCo
     return makeParsed("press_key", { keys: ["Alt", "Tab"] }, "Switch active desktop window (Alt+Tab)");
   }
 
-  // 7b. Mouse Movement: "Move the mouse to the center", "Move mouse to 640, 480"
-  if (/\b(?:move|put|place)\s+(?:the\s+|my\s+)?(?:mouse|cursor|pointer)\s+(?:to\s+)?(?:the\s+)?(?:center|middle)(?:\s+of\s+(?:the\s+)?screen)?\b/i.test(lower)) {
+  // 7b. Mouse Movement (EN / Tamil / Tanglish): absolute, center, and relative
+  if (
+    /\b(?:move|put|place)\s+(?:the\s+|my\s+)?(?:mouse|cursor|pointer)\s+(?:to\s+)?(?:the\s+)?(?:center|middle)(?:\s+of\s+(?:the\s+)?screen)?\b/i.test(lower) ||
+    /\bmouse\s+(?:ah|a|ai)?\s*(?:center|middle)\s*(?:ku|la)?\s*(?:move|vakk|vai)\s*(?:pannu|pannunga)?\b/i.test(lower) ||
+    /மவுஸை?\s*(?:நடுவில்|மையத்தில்)\s*நகர்த்து/.test(text)
+  ) {
     return makeParsed("move_mouse", { position: "center", label: "screen center" }, "Move mouse pointer to center of screen");
+  }
+  const relMoveMatch = lower.match(/\b(?:move|nudge|shift)\s+(?:the\s+|my\s+)?(?:mouse|cursor|pointer)\s+(left|right|up|down)(?:\s+(?:by\s+)?(\d{1,4})\s*(?:px|pixels?)?)?\b/);
+  if (relMoveMatch) {
+    const dir = relMoveMatch[1];
+    const dist = relMoveMatch[2] ? Math.min(2000, Math.max(1, Number(relMoveMatch[2]))) : 80;
+    const dx = dir === "right" ? dist : dir === "left" ? -dist : 0;
+    const dy = dir === "down" ? dist : dir === "up" ? -dist : 0;
+    return makeParsed("move_mouse", { relative: true, dx, dy, label: `${dir} ${dist}px` }, `Move mouse pointer ${dir} by ${dist}px`);
   }
   const moveCoords = lower.match(/\b(?:move|put|place)\s+(?:the\s+|my\s+)?(?:mouse|cursor|pointer)\s+to\s+\(?(\d{1,5})\s*[,x\s]\s*(\d{1,5})\)?\b/);
   if (moveCoords) {
@@ -281,7 +293,13 @@ export function parseDesktopVoiceCommand(rawInput: string): ParsedDesktopVoiceCo
     }
   }
 
-  // 8. Mouse Clicks (click / double click / right click / click here)
+  // 8. Mouse Clicks (EN / Tamil / Tanglish)
+  if (
+    /இங்க[ேை]?\s*கிளிக்\s*(?:செய்|பண்ணு|பண்ணுங்க)?/.test(text) ||
+    /\binga\s+click\s*(?:pannu|pannunga)?\b/i.test(lower)
+  ) {
+    return makeParsed("click_element", { atCurrentPointer: true, target: "current pointer" }, "Left-click at current pointer position");
+  }
   const doubleClickMatch = text.match(/^(?:please\s+)?double[\s-]+click\s+(?:on\s+)?(?:the\s+)?(.+)$/i);
   if (doubleClickMatch?.[1]) {
     const target = doubleClickMatch[1].trim();
@@ -342,7 +360,27 @@ export function parseDesktopVoiceCommand(rawInput: string): ParsedDesktopVoiceCo
     return makeParsed("find_recent_documents", { query, limit: 10 }, `List recent documents${query ? ` matching "${query}"` : ""}`);
   }
 
-  // 10. Open Applications
+  // 10. Open Applications (Tamil / Tanglish / English)
+  if (/பயர்பாக்ஸ்\s*திற/.test(text)) {
+    return makeParsed("open_application", { app: "firefox" }, 'Launch Linux application "firefox"');
+  }
+  if (/குரோம்\s*திற/.test(text)) {
+    return makeParsed("open_application", { app: "google-chrome" }, 'Launch Linux application "google-chrome"');
+  }
+  if (/டெர்மினல்\s*திற/.test(text)) {
+    return makeParsed("open_application", { app: "gnome-terminal" }, 'Launch Linux application "gnome-terminal"');
+  }
+  const tanglishOpenMatch = text.match(/^(?:please\s+)?([a-zA-Z0-9 ._-]{2,32}?)\s+(?:open|start)\s+(?:pannu|pannunga|seinga|sei)$/i);
+  if (tanglishOpenMatch?.[1]) {
+    const rawApp = tanglishOpenMatch[1].trim().toLowerCase();
+    const mapped = APP_ALIASES[rawApp];
+    if (mapped) {
+      return makeParsed("open_application", { app: mapped }, `Launch Linux application "${mapped}"`);
+    }
+    if (/^[a-z0-9][a-z0-9._-]{1,32}$/.test(rawApp)) {
+      return makeParsed("open_application", { app: rawApp }, `Launch Linux application "${rawApp}"`);
+    }
+  }
   const openAppMatch = text.match(/^(?:please\s+)?(?:open|launch|start)\s+(?:the\s+)?(?:app(?:lication)?\s+)?(.+)$/i);
   if (openAppMatch?.[1]) {
     const rawApp = openAppMatch[1].trim().toLowerCase();

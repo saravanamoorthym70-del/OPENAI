@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import tempfile
 import threading
 import unittest
@@ -17,9 +18,11 @@ from urllib.request import Request, urlopen
 from ultron_linux_agent import (
     AgentState,
     is_allowed_origin,
+    load_or_create_pairing_token,
     make_handler,
     redact_secrets,
     resolve_confined_home_path,
+    save_pairing_config,
 )
 
 
@@ -424,7 +427,11 @@ class TestUltronLinuxAgent(unittest.TestCase):
         bin_dir = Path(tmp_bin.name)
         log_file = bin_dir / "ydotool.jsonl"
         fake_sock = bin_dir / ".ydotool_socket"
-        fake_sock.write_text("", encoding="utf-8")
+        uds = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        uds.bind(str(fake_sock))
+        uds.listen(1)
+        self.addCleanup(uds.close)
+        fake_sock.chmod(0o600)
         script = bin_dir / "ydotool"
         script.write_text(
             "#!/usr/bin/env python3\n"
@@ -722,8 +729,81 @@ class TestUltronLinuxAgent(unittest.TestCase):
         finally:
             tmp_bin.cleanup()
 
+    def test_private_openultron_ydotoold_socket_default_and_inspection(self) -> None:
+        with mock.patch.dict(os.environ, {"ULTRON_YDOTOOL_SOCKET": "", "YDOTOOL_SOCKET": ""}, clear=False):
+            with mock.patch("ultron_linux_agent.os.path.exists", return_value=False):
+                resolved = self.state._resolve_ydotool_socket()
+        self.assertIn("/run/openultron-ydotoold/", resolved)
+        self.assertTrue(resolved.endswith(".sock"))
+
+        missing = self.state._inspect_ydotool_socket("/run/openultron-ydotoold/nonexistent-test.sock")
+        self.assertFalse(missing["exists"])
+        self.assertFalse(missing["ready"])
+
+        # Regular file is NOT accepted as a ready Unix domain socket
+        with tempfile.NamedTemporaryFile() as tmpf:
+            not_sock = self.state._inspect_ydotool_socket(tmpf.name)
+            self.assertTrue(not_sock["exists"])
+            self.assertFalse(not_sock["is_socket"])
+            self.assertFalse(not_sock["ready"])
+
+        # Real health endpoint exposes ydotool_socket_status
+        code, health = self._request("/v1/health", token=self.token)
+        self.assertEqual(code, 200)
+        self.assertIn("ydotool_socket", health)
+        self.assertIn("ydotool_socket_status", health)
+
+    def test_relative_mouse_movement_via_ydotool_and_bounds(self) -> None:
+        tmp_bin, bin_dir, log_file, fake_sock = self._setup_fake_ydotool()
+        try:
+            env = {
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "XDG_SESSION_TYPE": "wayland",
+                "FAKE_YDOTOOL_LOG": str(log_file),
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                code, data = self._request(
+                    "/v1/execute",
+                    method="POST",
+                    body={"tool": "move_mouse", "args": {"relative": True, "dx": 50, "dy": -30}},
+                    token=self.token,
+                )
+            self.assertEqual(code, 200)
+            self.assertTrue(data["ok"])
+            self.assertTrue(data["verified"])
+            self.assertTrue(data["relative"])
+            self.assertEqual(data["ydotool_socket"], str(fake_sock))
+            entries = self._read_fake_log(log_file)
+            self.assertEqual(entries[-1]["argv"], ["mousemove", "-x", "50", "-y", "-30"])
+
+            # Out-of-bounds relative move rejected with 400
+            code_bad, bad = self._request(
+                "/v1/execute",
+                method="POST",
+                body={"tool": "move_mouse", "args": {"relative": True, "dx": 99999, "dy": 0}},
+                token=self.token,
+            )
+            self.assertEqual(code_bad, 400)
+            self.assertFalse(bad["ok"])
+        finally:
+            tmp_bin.cleanup()
+
+    def test_persistent_pairing_config_uses_mode_0600_and_reuses_token(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_cfg_dir:
+            cfg_path = Path(tmp_cfg_dir) / "agent-pairing.json"
+            token1 = load_or_create_pairing_token(cfg_path)
+            self.assertGreaterEqual(len(token1), 16)
+            save_pairing_config(
+                "http://127.0.0.1:47821",
+                token1,
+                "/run/openultron-ydotoold/1000.sock",
+                cfg_path,
+            )
+            mode = cfg_path.stat().st_mode & 0o777
+            self.assertEqual(mode, 0o600)
+            token2 = load_or_create_pairing_token(cfg_path)
+            self.assertEqual(token1, token2)
+
 
 if __name__ == "__main__":
     unittest.main()
-
-

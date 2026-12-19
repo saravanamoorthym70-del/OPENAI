@@ -19,6 +19,7 @@ import {
   Database,
   AudioLines,
   Sparkles,
+  Wrench,
 } from 'lucide-react';
 import { ConversationList } from './ConversationList';
 import { useAppStore } from '../../lib/store';
@@ -57,6 +58,7 @@ export function Sidebar() {
   const navItems = [
     { path: '/', icon: MessageSquare, label: 'Chat' },
     { path: '/companion', icon: Sparkles, label: 'Companion' },
+    { path: '/engineering', icon: Wrench, label: 'Engineering' },
     { path: '/ultron', icon: AudioLines, label: 'Voice Mode' },
     { path: '/dashboard', icon: BarChart3, label: 'Dashboard' },
     { path: '/data-sources', icon: Database, label: 'Data Sources' },

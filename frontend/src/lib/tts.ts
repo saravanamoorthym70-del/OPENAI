@@ -47,6 +47,22 @@ function hasBrowserSpeechSynthesis(): boolean {
   );
 }
 
+/** Linux Speech Dispatcher / eSpeak voices run far faster than natural speech at rate >= 1.0. */
+export function isFastSynthVoice(voice: Pick<SpeechSynthesisVoice, 'name' | 'voiceURI'> | null | undefined): boolean {
+  if (!voice) return false;
+  return /espeak|speech[-_\s]?dispatcher|festival|flite/i.test(`${voice.name || ''} ${voice.voiceURI || ''}`);
+}
+
+/** Clamp requested speaking rate and gently slow down robotic Linux synths for intelligibility. */
+export function computeSafeSpeechRate(
+  requestedRate: number,
+  voice?: Pick<SpeechSynthesisVoice, 'name' | 'voiceURI'> | null,
+): number {
+  const base = Number.isFinite(requestedRate) ? requestedRate : 0.88;
+  const scaled = isFastSynthVoice(voice) ? base * 0.72 : base;
+  return Math.max(0.5, Math.min(1.5, Math.round(scaled * 100) / 100));
+}
+
 /** Only a stream ending in the active conversation may trigger autoplay. */
 export function shouldAutoplayFinishedReply(
   previousStreamingConversationId: string | null,
@@ -143,6 +159,10 @@ export const useTtsStore = create<TtsStore>((set) => ({
     if (backendMode === 'browser' && hasBrowserSpeechSynthesis()) {
       try {
         const utterance = new SpeechSynthesisUtterance(trimmed);
+        const voices = window.speechSynthesis.getVoices?.() ?? [];
+        const chosen = voices.find((v) => /^en/i.test(v.lang) && !isFastSynthVoice(v)) || voices.find((v) => /^en/i.test(v.lang));
+        if (chosen) utterance.voice = chosen;
+        utterance.rate = computeSafeSpeechRate(0.88, chosen);
         stopKeepAlive = startSpeechSynthesisKeepAlive();
         utterance.onend = () => {
           if (mine !== token) return;

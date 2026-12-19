@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { Router, type Request, type Response } from "express";
 import {
   ALLOWLISTED_TOOLS,
@@ -57,10 +60,46 @@ export interface VoiceCommandExecutionReport {
 export interface CompanionRuntime {
   router: Router;
   isLocalAgentConnected: () => boolean;
+  getLocalAgentStatus: () => {
+    connected: boolean;
+    url: string | null;
+    platform: string | null;
+    desktopSession: string | null;
+    persisted: boolean;
+  };
+  getScreenStatus: () => {
+    permissionGranted: boolean;
+    geminiVisionAuthorized: boolean;
+    hasFreshFrame: boolean;
+    hasOcr: boolean;
+    hasAccessibility: boolean;
+    ocrText: string;
+    accessibilitySummary: string;
+  };
+  getActiveAiProvider: () => Promise<{
+    provider: "gemini" | "ollama" | "unconfigured";
+    model: string;
+    ollamaReachable: boolean;
+    ollamaBaseUrl: string;
+  }>;
+  streamConversation: (params: {
+    messages: CompanionChatMessage[];
+    language: CompanionLanguage;
+    includeScreenContext?: boolean;
+    signal?: AbortSignal;
+    onDelta: (delta: string) => void;
+  }) => Promise<{ provider: "gemini" | "ollama" | "unconfigured"; model: string; interrupted?: boolean }>;
   executeVoiceDesktopCommand: (
     rawText: string,
     onStage?: (ev: VoiceCommandStageEvent) => void,
   ) => Promise<VoiceCommandExecutionReport>;
+  triggerGlobalStop: (reason: string) => Promise<{
+    ok: boolean;
+    generation: number;
+    abortedStreams: number;
+    cancelledApprovals: number;
+    agentNotified: boolean;
+  }>;
 }
 
 export interface CompanionActivityEntry {
@@ -148,7 +187,68 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
     if (activityHistory.length > 120) activityHistory.length = 120;
   };
 
-  // Optional env-configured loopback agent initialization (token kept server-side)
+  // Persistent owner-only (0600) loopback pairing config so restarts reconnect automatically
+  const pairingConfigPath = (() => {
+    const raw = process.env.ULTRON_AGENT_CONFIG_PATH?.trim();
+    if (raw) return path.resolve(raw);
+    return path.join(os.homedir(), ".config", "ultron", "agent-pairing.json");
+  })();
+
+  let pairingPersisted = false;
+
+  const loadPersistedPairing = (): { url: string; token: string } | null => {
+    try {
+      if (!fs.existsSync(pairingConfigPath)) return null;
+      const parsed = JSON.parse(fs.readFileSync(pairingConfigPath, "utf8")) as {
+        url?: unknown;
+        token?: unknown;
+      };
+      const url = typeof parsed.url === "string" ? parsed.url.trim() : "";
+      const token = typeof parsed.token === "string" ? parsed.token.trim() : "";
+      if (!url || token.length < 12) return null;
+      const checked = validateLoopbackAgentUrl(url);
+      if (!checked.ok || !checked.url) return null;
+      return { url: checked.url, token };
+    } catch {
+      return null;
+    }
+  };
+
+  const savePersistedPairing = (url: string, token: string): boolean => {
+    if (process.env.ULTRON_DISABLE_PERSISTED_PAIRING === "1") return false;
+    try {
+      fs.mkdirSync(path.dirname(pairingConfigPath), { recursive: true, mode: 0o700 });
+      const payload = JSON.stringify({ url, token, updatedAt: Date.now() }, null, 2);
+      const fd = fs.openSync(pairingConfigPath, "w", 0o600);
+      try {
+        fs.writeFileSync(fd, payload, "utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+      try {
+        fs.chmodSync(pairingConfigPath, 0o600);
+      } catch {
+        // Ignore on filesystems that disallow chmod
+      }
+      pairingPersisted = true;
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const clearPersistedPairing = () => {
+    pairingPersisted = false;
+    try {
+      if (fs.existsSync(pairingConfigPath)) {
+        fs.unlinkSync(pairingConfigPath);
+      }
+    } catch {
+      // Ignore cleanup errors
+    }
+  };
+
+  // Optional env-configured or persisted loopback agent initialization (token kept server-side)
   const envAgentUrl = process.env.ULTRON_AGENT_URL?.trim();
   const envAgentToken = process.env.ULTRON_AGENT_TOKEN?.trim();
   if (envAgentUrl && envAgentToken) {
@@ -163,6 +263,20 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
         desktopSession: "unknown",
       };
       sessionManager.setSessionState("connected");
+    }
+  } else {
+    const saved = loadPersistedPairing();
+    if (saved) {
+      localAgent = {
+        url: saved.url,
+        token: saved.token,
+        connectedAt: Date.now(),
+        capabilities: null,
+        platform: "linux",
+        desktopSession: "unknown",
+      };
+      pairingPersisted = true;
+      sessionManager.setSessionState("connecting");
     }
   }
 
@@ -1424,6 +1538,7 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
       platform: String(health.data?.platform || "linux"),
       desktopSession: String(health.data?.desktop_session || "unknown"),
     };
+    savePersistedPairing(urlCheck.url, token);
     sessionManager.setSessionState("connected", { error: null });
 
     pushActivity({
@@ -1435,6 +1550,7 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
     res.json({
       ok: true,
       connected: true,
+      persisted: pairingPersisted,
       url: localAgent.url,
       platform: localAgent.platform,
       desktopSession: localAgent.desktopSession,
@@ -1446,6 +1562,7 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
   router.post("/agent/disconnect", (_req: Request, res: Response) => {
     const prev = localAgent?.url;
     localAgent = null;
+    clearPersistedPairing();
     sessionManager.endSession();
     pushActivity({
       kind: "bridge",
@@ -1455,6 +1572,7 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
     res.json({
       ok: true,
       connected: false,
+      persisted: false,
       session: sessionManager.getSessionSnapshot(false),
     });
   });
@@ -2016,10 +2134,134 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
     res.json({ ok: true, cleared: true });
   });
 
+  const getScreenStatus = () => {
+    const snap = sessionManager.getSessionSnapshot(Boolean(localAgent));
+    const ocrText = sessionManager.visual.getOcrText();
+    const nodes = sessionManager.visual.getAccessibilityNodes();
+    const accessibilitySummary = nodes
+      .slice(0, 40)
+      .map((n) => `${n.role}: ${n.name}`)
+      .join("\n");
+    return {
+      permissionGranted: snap.screenPermissionGranted,
+      geminiVisionAuthorized: snap.geminiVisionAuthorized,
+      hasFreshFrame: sessionManager.visual.isFresh(),
+      hasOcr: ocrText.trim().length > 0,
+      hasAccessibility: nodes.length > 0,
+      ocrText,
+      accessibilitySummary,
+    };
+  };
+
+  const getActiveAiProvider = async () => {
+    const ollamaUrl = process.env.OLLAMA_BASE_URL?.trim() || "http://127.0.0.1:11434";
+    const ollamaModel = process.env.OLLAMA_MODEL?.trim() || "qwen3.5:2b";
+    if (isGeminiConfigured()) {
+      return {
+        provider: "gemini" as const,
+        model: "gemini-4-hydrogen",
+        ollamaReachable: false,
+        ollamaBaseUrl: ollamaUrl,
+      };
+    }
+    const ollama = await checkOllamaStatus(ollamaUrl);
+    if (ollama.reachable) {
+      const activeModel = ollama.models.includes(ollamaModel)
+        ? ollamaModel
+        : ollama.models[0] || ollamaModel;
+      return {
+        provider: "ollama" as const,
+        model: activeModel,
+        ollamaReachable: true,
+        ollamaBaseUrl: ollama.baseUrl,
+      };
+    }
+    return {
+      provider: "unconfigured" as const,
+      model: "none",
+      ollamaReachable: false,
+      ollamaBaseUrl: ollama.baseUrl,
+    };
+  };
+
+  const streamConversation: CompanionRuntime["streamConversation"] = async (params) => {
+    const startGen = deps.getInterruptGeneration();
+    const controller = new AbortController();
+    activeControllers.add(controller);
+    const onParentAbort = () => controller.abort();
+    params.signal?.addEventListener("abort", onParentAbort, { once: true });
+
+    const screenStatus = getScreenStatus();
+    const allowScreen =
+      Boolean(params.includeScreenContext) && screenStatus.geminiVisionAuthorized;
+    const ocrText = allowScreen && screenStatus.hasOcr ? screenStatus.ocrText : undefined;
+    const accessibilitySummary =
+      allowScreen && screenStatus.hasAccessibility ? screenStatus.accessibilitySummary : undefined;
+
+    try {
+      if (isGeminiConfigured()) {
+        for await (const chunk of streamCompanionReply({
+          messages: params.messages,
+          language: params.language,
+          ocrText,
+          accessibilitySummary,
+          localAgentConnected: Boolean(localAgent),
+          signal: controller.signal,
+        })) {
+          if (controller.signal.aborted || deps.getInterruptGeneration() !== startGen) {
+            return { provider: "gemini", model: "gemini-4-hydrogen", interrupted: true };
+          }
+          if (chunk.delta) params.onDelta(chunk.delta);
+        }
+        return { provider: "gemini", model: "gemini-4-hydrogen" };
+      }
+
+      const ollamaUrl = process.env.OLLAMA_BASE_URL?.trim() || "http://127.0.0.1:11434";
+      const ollamaModel = process.env.OLLAMA_MODEL?.trim() || "qwen3.5:2b";
+      const ollama = await checkOllamaStatus(ollamaUrl);
+      if (ollama.reachable) {
+        const activeModel = ollama.models.includes(ollamaModel)
+          ? ollamaModel
+          : ollama.models[0] || ollamaModel;
+        for await (const chunk of streamOllamaReply({
+          baseUrl: ollamaUrl,
+          model: activeModel,
+          messages: params.messages,
+          language: params.language,
+          ocrText,
+          localAgentConnected: Boolean(localAgent),
+          signal: controller.signal,
+        })) {
+          if (controller.signal.aborted || deps.getInterruptGeneration() !== startGen) {
+            return { provider: "ollama", model: activeModel, interrupted: true };
+          }
+          if (chunk.delta) params.onDelta(chunk.delta);
+        }
+        return { provider: "ollama", model: activeModel };
+      }
+
+      return { provider: "unconfigured", model: "none" };
+    } finally {
+      params.signal?.removeEventListener("abort", onParentAbort);
+      activeControllers.delete(controller);
+    }
+  };
+
   return {
     router,
     isLocalAgentConnected: () => Boolean(localAgent),
+    getLocalAgentStatus: () => ({
+      connected: Boolean(localAgent),
+      url: localAgent?.url ?? null,
+      platform: localAgent?.platform ?? null,
+      desktopSession: localAgent?.desktopSession ?? null,
+      persisted: pairingPersisted,
+    }),
+    getScreenStatus,
+    getActiveAiProvider,
+    streamConversation,
     executeVoiceDesktopCommand,
+    triggerGlobalStop,
   };
 }
 

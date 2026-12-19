@@ -10,6 +10,8 @@ import express from "express";
 import { createCompanionRuntime } from "./companionRouter.ts";
 import { parseDesktopVoiceCommand } from "./voiceCommandRouter.ts";
 
+process.env.ULTRON_DISABLE_PERSISTED_PAIRING = "1";
+
 async function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const srv = net.createServer();
@@ -215,6 +217,7 @@ test("End-to-end voice command executes real sysfs brightness increase through p
       ULTRON_AGENT_PORT: String(agentPort),
       ULTRON_AGENT_TOKEN: agentToken,
       ULTRON_BACKLIGHT_DIR: tmpSysfs,
+      ULTRON_EPHEMERAL_TOKEN: "1",
     },
     stdio: "pipe",
   });
@@ -409,6 +412,7 @@ test("End-to-end voice commands execute real Wayland ydotool dispatch through pa
       ULTRON_AGENT_PORT: String(agentPort),
       ULTRON_AGENT_TOKEN: agentToken,
       ULTRON_YDOTOOL_SOCKET: fakeSock,
+      ULTRON_EPHEMERAL_TOKEN: "1",
       FAKE_YD_LOG: logFile,
     },
     stdio: "pipe",
@@ -603,3 +607,49 @@ test("Named click rejects stale coordinates when screen hash changes between cap
   }
 });
 
+test("parseDesktopVoiceCommand handles Tamil, Tanglish, and relative mouse movement", () => {
+  const taOpen = parseDesktopVoiceCommand("பயர்பாக்ஸ் திற");
+  assert.ok(taOpen);
+  assert.equal(taOpen.tool, "open_application");
+  assert.equal(taOpen.args.app, "firefox");
+
+  const taMove = parseDesktopVoiceCommand("மவுஸை நடுவில் நகர்த்து");
+  assert.ok(taMove);
+  assert.equal(taMove.tool, "move_mouse");
+  assert.equal(taMove.args.position, "center");
+
+  const taClick = parseDesktopVoiceCommand("இங்கே கிளிக் செய்");
+  assert.ok(taClick);
+  assert.equal(taClick.tool, "click_element");
+  assert.equal(taClick.args.atCurrentPointer, true);
+
+  const tlOpen = parseDesktopVoiceCommand("Firefox open pannu");
+  assert.ok(tlOpen);
+  assert.equal(tlOpen.tool, "open_application");
+  assert.equal(tlOpen.args.app, "firefox");
+
+  const tlMove = parseDesktopVoiceCommand("Mouse ah center ku move pannu");
+  assert.ok(tlMove);
+  assert.equal(tlMove.tool, "move_mouse");
+  assert.equal(tlMove.args.position, "center");
+
+  const tlClick = parseDesktopVoiceCommand("Inga click pannu");
+  assert.ok(tlClick);
+  assert.equal(tlClick.tool, "click_element");
+  assert.equal(tlClick.args.atCurrentPointer, true);
+
+  const relRight = parseDesktopVoiceCommand("Move mouse right 50");
+  assert.ok(relRight);
+  assert.equal(relRight.tool, "move_mouse");
+  assert.deepEqual(relRight.args, { relative: true, dx: 50, dy: 0, label: "right 50px" });
+
+  const relUp = parseDesktopVoiceCommand("Move cursor up 120 px");
+  assert.ok(relUp);
+  assert.equal(relUp.tool, "move_mouse");
+  assert.deepEqual(relUp.args, { relative: true, dx: 0, dy: -120, label: "up 120px" });
+
+  // Screen questions must return null from desktop parser so intentRouter handles them
+  assert.equal(parseDesktopVoiceCommand("What is on my screen?"), null);
+  assert.equal(parseDesktopVoiceCommand("Screen la enna irukku?"), null);
+  assert.equal(parseDesktopVoiceCommand("ஸ்கிரீன்ல என்ன இருக்கு?"), null);
+});

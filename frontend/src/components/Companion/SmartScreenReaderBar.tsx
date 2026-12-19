@@ -16,6 +16,7 @@ import {
   type ReadableSection,
 } from '../../lib/companionApi';
 import { startSpeechSynthesisKeepAlive } from '../../lib/commandPipeline';
+import { computeSafeSpeechRate, isFastSynthVoice } from '../../lib/tts';
 
 interface SmartScreenReaderBarProps {
   sourceText: string;
@@ -124,12 +125,15 @@ export function SmartScreenReaderBar({
         const isHindi = language === 'hi-IN' || /[\u0900-\u097F]/.test(text);
         const chosen =
           (voiceName ? voices.find((v) => v.name === voiceName) : undefined) ||
+          (isTamil ? voices.find((v) => v.lang.toLowerCase().startsWith('ta') && !isFastSynthVoice(v)) : undefined) ||
           (isTamil ? voices.find((v) => v.lang.toLowerCase().startsWith('ta')) : undefined) ||
+          (isHindi ? voices.find((v) => v.lang.toLowerCase().startsWith('hi') && !isFastSynthVoice(v)) : undefined) ||
           (isHindi ? voices.find((v) => v.lang.toLowerCase().startsWith('hi')) : undefined) ||
+          voices.find((v) => v.lang.toLowerCase().startsWith('en') && !isFastSynthVoice(v)) ||
           voices.find((v) => v.lang.toLowerCase().startsWith('en'));
         if (chosen) utter.voice = chosen;
         utter.lang = isTamil ? 'ta-IN' : isHindi ? 'hi-IN' : 'en-IN';
-        utter.rate = speechRate;
+        utter.rate = computeSafeSpeechRate(speechRate, chosen);
 
         stopKeepAliveRef.current?.();
         stopKeepAliveRef.current = startSpeechSynthesisKeepAlive();
@@ -251,7 +255,7 @@ export function SmartScreenReaderBar({
           <input
             id="reader-speed"
             type="range"
-            min={0.6}
+            min={0.5}
             max={1.8}
             step={0.05}
             value={speechRate}

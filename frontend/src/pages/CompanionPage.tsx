@@ -56,11 +56,13 @@ import {
 } from '../lib/accessibility';
 import { parseCommandIntent } from '../lib/ultronControl';
 import { startSpeechSynthesisKeepAlive } from '../lib/commandPipeline';
+import { computeSafeSpeechRate, isFastSynthVoice } from '../lib/tts';
 import { DesktopSessionBar } from '../components/Companion/DesktopSessionBar';
 import { VisualOverlayPreview } from '../components/Companion/VisualOverlayPreview';
 import { TaskExecutionPanel } from '../components/Companion/TaskExecutionPanel';
 import { SmartScreenReaderBar } from '../components/Companion/SmartScreenReaderBar';
 import { DesktopBridgePanel } from '../components/Companion/DesktopBridgePanel';
+import { WorkspaceSuitePanel } from '../components/Companion/WorkspaceSuitePanel';
 
 interface ChatTurn {
   id: string;
@@ -133,7 +135,7 @@ export function CompanionPage() {
   const [language, setLanguage] = useState<CompanionLanguage>('en-IN');
   const [provider, setProvider] = useState<'auto' | 'gemini' | 'ollama'>('auto');
   const [speakReplies, setSpeakReplies] = useState(true);
-  const [speechRate, setSpeechRate] = useState(1.05);
+  const [speechRate, setSpeechRate] = useState(0.88);
   const [browserVoice, setBrowserVoice] = useState('');
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [micActive, setMicActive] = useState(false);
@@ -386,12 +388,15 @@ export function CompanionPage() {
         const isHindi = language === 'hi-IN' || /[\u0900-\u097F]/.test(cleaned);
         const chosen =
           (browserVoice ? list.find((v) => v.name === browserVoice) : undefined) ||
+          (isTamil ? list.find((v) => v.lang.toLowerCase().startsWith('ta') && !isFastSynthVoice(v)) : undefined) ||
           (isTamil ? list.find((v) => v.lang.toLowerCase().startsWith('ta')) : undefined) ||
+          (isHindi ? list.find((v) => v.lang.toLowerCase().startsWith('hi') && !isFastSynthVoice(v)) : undefined) ||
           (isHindi ? list.find((v) => v.lang.toLowerCase().startsWith('hi')) : undefined) ||
+          list.find((v) => v.lang.toLowerCase().startsWith('en') && !isFastSynthVoice(v)) ||
           list.find((v) => v.lang.toLowerCase().startsWith('en'));
         if (chosen) utter.voice = chosen;
         utter.lang = isTamil ? 'ta-IN' : isHindi ? 'hi-IN' : 'en-IN';
-        utter.rate = speechRate;
+        utter.rate = computeSafeSpeechRate(speechRate, chosen);
         keepAliveCleanupRef.current = startSpeechSynthesisKeepAlive();
         utter.onend = utter.onerror = () => {
           keepAliveCleanupRef.current?.();
@@ -1143,7 +1148,7 @@ export function CompanionPage() {
         : 'Browser-Only Mode';
 
   return (
-    <div className="flex flex-col h-full w-full overflow-hidden bg-[var(--color-bg)] text-[var(--color-text)]">
+    <div className="flex flex-col min-h-full h-full w-full overflow-y-auto bg-[var(--color-bg)] text-[var(--color-text)]">
       {/* Screen reader live region */}
       <div className="sr-only" aria-live="assertive" aria-atomic="true">
         {liveAnnouncement}
@@ -1544,6 +1549,7 @@ export function CompanionPage() {
           />
         </div>
       </main>
+      <WorkspaceSuitePanel language={language} />
     </div>
   );
 }

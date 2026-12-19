@@ -25,6 +25,7 @@ import platform
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -81,7 +82,8 @@ ALLOWED_TOOLS = {
     "delete_file",
 }
 
-DEFAULT_YDOTOOL_SOCKET = "/run/user/1000/.ydotool_socket"
+DEFAULT_YDOTOOL_SOCKET = "/run/openultron-ydotoold/1000.sock"
+DEFAULT_PAIRING_CONFIG_PATH = Path.home() / ".config" / "ultron" / "agent-pairing.json"
 
 YDOTOOL_EVDEV_CODES: dict[str, int] = {
     "ctrl": 29, "control": 29, "control_l": 29, "shift": 42, "shift_l": 42,
@@ -211,17 +213,22 @@ class AgentState:
         self.held_keys_released_count = 0
 
     def _resolve_ydotool_socket(self, explicit: str | None = None) -> str:
+        uid = os.getuid() if hasattr(os, "getuid") else 1000
         candidates = [
             explicit or "",
             os.environ.get("ULTRON_YDOTOOL_SOCKET", ""),
             os.environ.get("YDOTOOL_SOCKET", ""),
-            f"/run/user/{os.getuid()}/.ydotool_socket" if hasattr(os, "getuid") else "",
-            DEFAULT_YDOTOOL_SOCKET,
+            f"/run/openultron-ydotoold/{uid}.sock",
+            "/run/openultron-ydotoold/1000.sock",
+            f"/run/user/{uid}/.ydotool_socket",
+            "/run/user/1000/.ydotool_socket",
         ]
+        seen: set[str] = set()
         for raw in candidates:
             val = raw.strip()
-            if not val or "\x00" in val or DANGEROUS_CHARS_RE.search(val):
+            if not val or val in seen or "\x00" in val or DANGEROUS_CHARS_RE.search(val):
                 continue
+            seen.add(val)
             if os.path.isabs(val) and os.path.exists(val):
                 return val
         # Keep explicit/configured socket path for diagnostics even if not present yet
@@ -229,7 +236,36 @@ class AgentState:
             val = raw.strip()
             if val and "\x00" not in val and not DANGEROUS_CHARS_RE.search(val) and os.path.isabs(val):
                 return val
-        return DEFAULT_YDOTOOL_SOCKET
+        return f"/run/openultron-ydotoold/{uid}.sock"
+
+    def _inspect_ydotool_socket(self, socket_path: str | None = None) -> dict[str, Any]:
+        target = socket_path or self.ydotool_socket
+        if not target:
+            return {"path": "", "exists": False, "is_socket": False, "readable": False, "writable": False, "ready": False}
+        try:
+            st = os.stat(target)
+            is_sock = stat.S_ISSOCK(st.st_mode)
+            readable = os.access(target, os.R_OK)
+            writable = os.access(target, os.W_OK)
+            return {
+                "path": target,
+                "exists": True,
+                "is_socket": is_sock,
+                "readable": readable,
+                "writable": writable,
+                "mode": oct(stat.S_IMODE(st.st_mode)),
+                "ready": bool(is_sock and readable and writable),
+            }
+        except OSError as exc:
+            return {
+                "path": target,
+                "exists": False,
+                "is_socket": False,
+                "readable": False,
+                "writable": False,
+                "ready": False,
+                "error": str(exc),
+            }
 
     def _ydotool_env(self) -> dict[str, str]:
         env = os.environ.copy()
@@ -422,7 +458,8 @@ class AgentState:
                 ocr_languages = []
 
         backlight_devices = self._list_sysfs_backlights()
-        ydotool_socket_ready = bool(self.ydotool_socket and os.path.exists(self.ydotool_socket))
+        socket_status = self._inspect_ydotool_socket()
+        ydotool_socket_ready = bool(socket_status["ready"])
         return {
             "platform": platform.system().lower(),
             "desktop_session": session_type,
@@ -430,6 +467,7 @@ class AgentState:
             "tools_installed": bins,
             "ydotool_socket": self.ydotool_socket,
             "ydotool_socket_ready": ydotool_socket_ready,
+            "ydotool_socket_status": socket_status,
             "backlight_devices": [d["name"] for d in backlight_devices],
             "pyatspi_available": has_pyatspi,
             "pillow_resize_available": has_pillow,
@@ -1227,9 +1265,68 @@ class AgentState:
             is_double = tool in ("double_click_element", "mouse_double_click")
             is_right = tool in ("right_click_element", "mouse_right_click")
             is_move_only = tool in ("move_mouse", "mouse_move")
+            is_relative = is_move_only and bool(args.get("relative"))
             at_current = bool(args.get("atCurrentPointer")) and not is_move_only
             x, y = args.get("x"), args.get("y")
             screen_info: str | None = None
+
+            if is_relative:
+                dx = args.get("dx", 0)
+                dy = args.get("dy", 0)
+                if (
+                    isinstance(dx, bool)
+                    or isinstance(dy, bool)
+                    or not isinstance(dx, (int, float))
+                    or not isinstance(dy, (int, float))
+                    or not (-5000 <= dx <= 5000 and -5000 <= dy <= 5000)
+                ):
+                    raise ValueError("Relative move_mouse requires finite dx and dy in [-5000, 5000].")
+                idx, idy = int(round(dx)), int(round(dy))
+                try:
+                    if self._prefer_ydotool() or (shutil.which("ydotool") and not shutil.which("xdotool")):
+                        rc, _, err = self.run_cmd(
+                            ["ydotool", "mousemove", "-x", str(idx), "-y", str(idy)],
+                            timeout=4.0,
+                            env=self._ydotool_env(),
+                        )
+                        if rc != 0:
+                            self._release_stuck_inputs()
+                            raise RuntimeError(err.strip() or f"ydotool relative mousemove exited with status {rc}.")
+                        return {
+                            "ok": True,
+                            "verified": True,
+                            "status": "completed",
+                            "backend": "ydotool",
+                            "relative": True,
+                            "dx": idx,
+                            "dy": idy,
+                            "ydotool_socket": self.ydotool_socket,
+                            "message": f"Moved mouse relatively by ({idx}, {idy}) via ydotool.",
+                        }
+                    if shutil.which("xdotool") and os.environ.get("XDG_SESSION_TYPE", "").lower() != "wayland":
+                        rc, _, err = self.run_cmd(
+                            ["xdotool", "mousemove_relative", "--sync", "--", str(idx), str(idy)],
+                            timeout=4.0,
+                        )
+                        if rc != 0:
+                            self._release_stuck_inputs()
+                            raise RuntimeError(err.strip() or f"xdotool mousemove_relative exited with status {rc}.")
+                        return {
+                            "ok": True,
+                            "verified": True,
+                            "status": "completed",
+                            "backend": "xdotool",
+                            "relative": True,
+                            "dx": idx,
+                            "dy": idy,
+                            "message": f"Moved mouse relatively by ({idx}, {idy}) via xdotool.",
+                        }
+                except (InterruptedError, TimeoutError):
+                    self._release_stuck_inputs()
+                    raise
+                raise RuntimeError(
+                    f"Install ydotool (Wayland, socket {self.ydotool_socket}) or xdotool (X11) for relative pointer movement."
+                )
 
             if is_move_only and args.get("position") == "center":
                 x, y, screen_info = self._get_screen_center()
@@ -1254,7 +1351,7 @@ class AgentState:
                     or not isinstance(y, (int, float))
                     or not (0 <= x <= 10000 and 0 <= y <= 10000)
                 ):
-                    raise ValueError("Pointer coordinates x and y must be finite within 0..10000 (or use position='center' / atCurrentPointer=true).")
+                    raise ValueError("Pointer coordinates x and y must be finite within 0..10000 (or use position='center' / relative=true / atCurrentPointer=true).")
                 ix, iy = int(round(x)), int(round(y))
 
             def _exec_pointer_checked(cmd: list[str], timeout: float, env: dict[str, str] | None = None) -> None:
@@ -1308,7 +1405,7 @@ class AgentState:
             except (InterruptedError, TimeoutError):
                 self._release_stuck_inputs()
                 raise
-            raise RuntimeError("Install ydotool (Wayland, socket /run/user/1000/.ydotool_socket) or xdotool (X11) for desktop pointer control.")
+            raise RuntimeError(f"Install ydotool (Wayland, socket {self.ydotool_socket}) or xdotool (X11) for desktop pointer control.")
 
         if tool in ("scroll_screen", "mouse_scroll"):
             if tool == "scroll_screen":
@@ -1563,6 +1660,7 @@ def make_handler(state: AgentState) -> type[BaseHTTPRequestHandler]:
             if not ok:
                 return
             if self.path == "/v1/health":
+                sock_status = state._inspect_ydotool_socket()
                 self._send_cors_and_json(
                     HTTPStatus.OK,
                     {
@@ -1570,6 +1668,9 @@ def make_handler(state: AgentState) -> type[BaseHTTPRequestHandler]:
                         "status": "ready",
                         "platform": platform.system().lower(),
                         "desktop_session": os.environ.get("XDG_SESSION_TYPE", "unknown").lower(),
+                        "ydotool_socket": state.ydotool_socket,
+                        "ydotool_socket_ready": bool(sock_status["ready"]),
+                        "ydotool_socket_status": sock_status,
                         "generation": state.cancel_generation,
                         "timestamp": int(time.time()),
                     },
@@ -1619,15 +1720,67 @@ def make_handler(state: AgentState) -> type[BaseHTTPRequestHandler]:
     return UltronAgentHandler
 
 
+def resolve_pairing_config_path() -> Path:
+    raw = os.environ.get("ULTRON_AGENT_CONFIG_PATH", "").strip()
+    if raw:
+        return Path(os.path.expanduser(raw)).resolve()
+    return DEFAULT_PAIRING_CONFIG_PATH
+
+
+def load_or_create_pairing_token(config_path: Path | None = None, explicit_token: str = "") -> str:
+    """Reuse persisted mode-0600 pairing token so restarts do not force manual re-pairing."""
+    if len(explicit_token.strip()) >= 16:
+        return explicit_token.strip()
+    target = config_path or resolve_pairing_config_path()
+    try:
+        if target.exists():
+            data = json.loads(target.read_text(encoding="utf-8"))
+            existing = str(data.get("token", "")).strip()
+            if len(existing) >= 16:
+                return existing
+    except Exception:
+        pass
+    return secrets.token_urlsafe(32)
+
+
+def save_pairing_config(url: str, token: str, ydotool_socket: str, config_path: Path | None = None) -> Path:
+    """Persist loopback pairing config with owner-only 0600 permissions."""
+    target = config_path or resolve_pairing_config_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(
+        {
+            "url": url,
+            "token": token,
+            "ydotool_socket": ydotool_socket,
+            "updated_at": int(time.time()),
+        },
+        indent=2,
+    )
+    fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, payload.encode("utf-8"))
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(target, 0o600)
+    except OSError:
+        pass
+    return target
+
+
 def main() -> None:
     host = os.environ.get("ULTRON_AGENT_HOST", DEFAULT_HOST).strip()
     if host not in ("127.0.0.1", "localhost"):
         raise SystemExit("Refusing to start: ULTRON_AGENT_HOST must be 127.0.0.1 or localhost.")
     port = int(os.environ.get("ULTRON_AGENT_PORT", str(DEFAULT_PORT)))
 
-    token = os.environ.get("ULTRON_AGENT_TOKEN", "").strip()
-    if len(token) < 16:
-        token = secrets.token_urlsafe(32)
+    config_path = resolve_pairing_config_path()
+    ephemeral_token = os.environ.get("ULTRON_EPHEMERAL_TOKEN", "").strip() in ("1", "true", "yes")
+    explicit_token = os.environ.get("ULTRON_AGENT_TOKEN", "").strip()
+    if ephemeral_token:
+        token = explicit_token if len(explicit_token) >= 16 else secrets.token_urlsafe(32)
+    else:
+        token = load_or_create_pairing_token(config_path, explicit_token)
 
     extra_raw = os.environ.get("ULTRON_ALLOWED_ORIGINS", "")
     extra_origins = {o.strip() for o in extra_raw.split(",") if o.strip()}
@@ -1642,14 +1795,29 @@ def main() -> None:
         backlight_dir=backlight_dir,
         ydotool_socket=ydotool_socket,
     )
+    url = f"http://{host}:{port}"
+    if not ephemeral_token:
+        try:
+            save_pairing_config(url, token, state.ydotool_socket, config_path)
+        except OSError:
+            pass
+
     server = ThreadingHTTPServer((host, port), make_handler(state))
+    sock_status = state._inspect_ydotool_socket()
+    sock_state = (
+        "ready (read/write socket)"
+        if sock_status["ready"]
+        else f"not ready (exists={sock_status['exists']}, writable={sock_status['writable']})"
+    )
 
     print("=" * 68)
     print("ULTRON LOCAL LINUX DESKTOP AGENT (PHASE 2)")
-    print(f"Listening on   : http://{host}:{port} (loopback only)")
+    print(f"Listening on   : {url} (loopback only)")
     print(f"Pairing token  : {token}")
-    print(f"ydotool socket : {state.ydotool_socket} ({'ready' if os.path.exists(state.ydotool_socket) else 'not found'})")
-    print("Tools          : move_mouse, clicks, type_text, press_key, scroll, brightness, OCR, AT-SPI")
+    if not ephemeral_token:
+        print(f"Pairing config : {config_path} (mode 0600)")
+    print(f"ydotool socket : {state.ydotool_socket} ({sock_state})")
+    print("Tools          : move_mouse (abs/rel), clicks, type_text, press_key, scroll, brightness, OCR, AT-SPI")
     print("=" * 68)
 
     try:

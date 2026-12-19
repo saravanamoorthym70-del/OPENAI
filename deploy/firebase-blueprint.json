@@ -1,0 +1,42 @@
+{
+  "description": "Optional future Firestore schema blueprint for multi-device Ultron cloud sync. Currently the server runs with an owner-only 0600 persistent JSON store partitioned by userId so it operates with zero external database setup.",
+  "collections": {
+    "users/{userId}/memories/{memoryId}": {
+      "fields": {
+        "category": "preferences | projects | conversations | frequent_apps | task_history | language",
+        "content": "string (secret-redacted before write)",
+        "metadata": "map",
+        "createdAt": "timestamp"
+      },
+      "security": "request.auth != null && request.auth.uid == userId"
+    },
+    "users/{userId}/conversations/{conversationId}": {
+      "fields": {
+        "title": "string",
+        "language": "en-IN | ta-IN | ta-Latn | hi-IN",
+        "turns": "array<{role, content, ts, intent}>",
+        "createdAt": "timestamp",
+        "updatedAt": "timestamp"
+      },
+      "security": "request.auth != null && request.auth.uid == userId"
+    },
+    "users/{userId}/preferences/settings": {
+      "fields": {
+        "language": "string",
+        "memoryEnabled": "boolean",
+        "storeConversations": "boolean"
+      },
+      "security": "request.auth != null && request.auth.uid == userId"
+    },
+    "users/{userId}/auditLogs/{auditId}": {
+      "fields": {
+        "action": "string",
+        "category": "string",
+        "status": "ok | blocked | error | pending",
+        "detail": "string (secret-redacted)",
+        "ts": "timestamp"
+      },
+      "security": "request.auth != null && request.auth.uid == userId (read-only for client)"
+    }
+  }
+}

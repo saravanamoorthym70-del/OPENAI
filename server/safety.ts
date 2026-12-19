@@ -647,6 +647,18 @@ export function validateToolArguments(toolName: string, rawArgs: unknown): Valid
 
     case "move_mouse": {
       const out: Record<string, unknown> = {};
+      if (input.relative === true) {
+        if (!isFiniteInRange(input.dx, -5000, 5000) || !isFiniteInRange(input.dy, -5000, 5000)) {
+          return { ok: false, args: {}, error: "Relative move_mouse requires finite dx and dy in [-5000, 5000]." };
+        }
+        out.relative = true;
+        out.dx = Math.round(input.dx);
+        out.dy = Math.round(input.dy);
+        if (input.label !== undefined && isSafeText(input.label, 1, 120)) {
+          out.label = input.label.trim();
+        }
+        return { ok: true, args: out };
+      }
       if (input.position === "center") {
         out.position = "center";
         if (input.label !== undefined && isSafeText(input.label, 1, 120)) {
@@ -655,7 +667,7 @@ export function validateToolArguments(toolName: string, rawArgs: unknown): Valid
         return { ok: true, args: out };
       }
       if (!isFiniteInRange(input.x, 0, 10000) || !isFiniteInRange(input.y, 0, 10000)) {
-        return { ok: false, args: {}, error: "move_mouse requires finite x and y coordinates in [0, 10000] or position: 'center'." };
+        return { ok: false, args: {}, error: "move_mouse requires finite x and y coordinates in [0, 10000], position: 'center', or relative: true with dx/dy." };
       }
       out.x = Math.round(input.x);
       out.y = Math.round(input.y);

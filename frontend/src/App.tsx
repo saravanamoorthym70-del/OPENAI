@@ -10,6 +10,7 @@ import { DataSourcesPage } from './pages/DataSourcesPage';
 import { LogsPage } from './pages/LogsPage';
 import { UltronPage } from './pages/UltronPage';
 import { CompanionPage } from './pages/CompanionPage';
+import { EngineeringPage } from './pages/EngineeringPage';
 import { applyAccessibilityClasses, loadAccessibilitySettings } from './lib/accessibility';
 import { CommandPalette } from './components/CommandPalette';
 import { SetupScreen } from './components/SetupScreen';
@@ -213,6 +214,7 @@ export default function App() {
         <Route element={<Layout />}>
           <Route index element={<ChatPage />} />
           <Route path="companion" element={<CompanionPage />} />
+          <Route path="engineering" element={<EngineeringPage />} />
           <Route path="dashboard" element={<DashboardPage />} />
           <Route path="settings" element={<SettingsPage />} />
           <Route path="get-started" element={<GetStartedPage />} />

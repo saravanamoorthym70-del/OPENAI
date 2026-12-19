@@ -1,3 +1,4 @@
+import { getAuthToken } from './workspaceApi';
 import type { ModelInfo, SavingsData, ServerInfo } from '../types';
 import { serializeToolCallArguments } from './tool-call';
 import { timeZoneHeaders } from './timezone';
@@ -101,7 +102,7 @@ export const getApiKey = (): string => {
 export const authHeaders = (
   extra: Record<string, string> = {},
 ): Record<string, string> => {
-  const key = getApiKey();
+  const key = getApiKey() || getAuthToken() || '';
   return key ? { ...extra, Authorization: `Bearer ${key}` } : { ...extra };
 };
 

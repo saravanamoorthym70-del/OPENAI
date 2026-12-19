@@ -1,3 +1,16 @@
+import { getAuthToken } from './workspaceApi';
+
+function companionFetch(url: string, init: RequestInit = {}): Promise<Response> {
+  const token = getAuthToken();
+  const headers: Record<string, string> = {
+    ...((init.headers as Record<string, string> | undefined) ?? {}),
+  };
+  if (token && !headers.Authorization && !headers.authorization) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return fetch(url, { ...init, headers });
+}
+
 export type CompanionLanguage = 'en-IN' | 'en-US' | 'ta-IN' | 'ta-Latn' | 'hi-IN';
 export type RiskLevel = 'low' | 'medium' | 'high';
 
@@ -217,31 +230,31 @@ export interface ReadableSection {
 }
 
 export async function fetchCompanionStatus(): Promise<CompanionStatus> {
-  const res = await fetch('/v1/companion/status');
+  const res = await companionFetch('/v1/companion/status');
   if (!res.ok) throw new Error(`Status request failed (${res.status})`);
   return res.json();
 }
 
 export async function fetchCapabilityMatrix(): Promise<{ matrix: CapabilityMatrixRow[] }> {
-  const res = await fetch('/v1/companion/capabilities');
+  const res = await companionFetch('/v1/companion/capabilities');
   if (!res.ok) throw new Error(`Capabilities request failed (${res.status})`);
   return res.json();
 }
 
 export async function fetchCompanionApprovals(): Promise<{ approvals: ApprovalRecord[] }> {
-  const res = await fetch('/v1/companion/approvals');
+  const res = await companionFetch('/v1/companion/approvals');
   if (!res.ok) throw new Error(`Approvals request failed (${res.status})`);
   return res.json();
 }
 
 export async function fetchCompanionHistory(): Promise<{ history: CompanionActivityEntry[] }> {
-  const res = await fetch('/v1/companion/history');
+  const res = await companionFetch('/v1/companion/history');
   if (!res.ok) throw new Error(`History request failed (${res.status})`);
   return res.json();
 }
 
 export async function clearCompanionHistory(): Promise<void> {
-  await fetch('/v1/companion/history', { method: 'DELETE' });
+  await companionFetch('/v1/companion/history', { method: 'DELETE' });
 }
 
 export async function updateDesktopSession(payload: {
@@ -260,7 +273,7 @@ export async function updateDesktopSession(payload: {
   seconds?: number;
   reason?: string;
 }): Promise<{ ok: boolean; session: DesktopSessionSnapshot; task: LiveTaskSnapshot }> {
-  const res = await fetch('/v1/companion/session', {
+  const res = await companionFetch('/v1/companion/session', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -282,7 +295,7 @@ export async function ingestVisualFrame(payload: {
   session?: DesktopSessionSnapshot;
   error?: string;
 }> {
-  const res = await fetch('/v1/companion/context/frame', {
+  const res = await companionFetch('/v1/companion/context/frame', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -291,7 +304,7 @@ export async function ingestVisualFrame(payload: {
 }
 
 export async function releaseVisualFrame(): Promise<void> {
-  await fetch('/v1/companion/context/frame', { method: 'DELETE' });
+  await companionFetch('/v1/companion/context/frame', { method: 'DELETE' });
 }
 
 export async function findSemanticElement(payload: {
@@ -300,7 +313,7 @@ export async function findSemanticElement(payload: {
   intendedAction?: string;
   requireFresh?: boolean;
 }): Promise<{ ok: boolean; frameFresh?: boolean; staleFrame?: boolean; target?: SemanticTargetMatch; error?: string }> {
-  const res = await fetch('/v1/companion/elements/find', {
+  const res = await companionFetch('/v1/companion/elements/find', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -318,7 +331,7 @@ export async function runLiveTask(payload: {
   approvals: ApprovalRecord[];
   error?: string;
 }> {
-  const res = await fetch('/v1/companion/tasks/run', {
+  const res = await companionFetch('/v1/companion/tasks/run', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -331,7 +344,7 @@ export async function cancelLiveTask(reason = 'Task cancelled by user.'): Promis
   task: LiveTaskSnapshot;
   session: DesktopSessionSnapshot;
 }> {
-  const res = await fetch('/v1/companion/tasks/cancel', {
+  const res = await companionFetch('/v1/companion/tasks/cancel', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ reason }),
@@ -348,7 +361,7 @@ export async function triggerCompanionStop(reason = 'User pressed Stop'): Promis
   session?: DesktopSessionSnapshot;
   task?: LiveTaskSnapshot;
 }> {
-  const res = await fetch('/v1/companion/stop', {
+  const res = await companionFetch('/v1/companion/stop', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ reason }),
@@ -364,7 +377,7 @@ export async function connectLocalAgent(url: string, token: string): Promise<{
   desktopSession?: string;
   error?: string;
 }> {
-  const res = await fetch('/v1/companion/agent/connect', {
+  const res = await companionFetch('/v1/companion/agent/connect', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ url, token }),
@@ -373,7 +386,7 @@ export async function connectLocalAgent(url: string, token: string): Promise<{
 }
 
 export async function disconnectLocalAgent(): Promise<void> {
-  await fetch('/v1/companion/agent/disconnect', { method: 'POST' });
+  await companionFetch('/v1/companion/agent/disconnect', { method: 'POST' });
 }
 
 export async function analyzeCompanionScreen(payload: {
@@ -384,7 +397,7 @@ export async function analyzeCompanionScreen(payload: {
   language: CompanionLanguage;
   authorized: boolean;
 }): Promise<ScreenAnalysisResult> {
-  const res = await fetch('/v1/companion/vision/analyze', {
+  const res = await companionFetch('/v1/companion/vision/analyze', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -401,7 +414,7 @@ export async function planCompanionGoal(payload: {
   screenSummary?: string;
   language: CompanionLanguage;
 }): Promise<CompanionTaskPlan> {
-  const res = await fetch('/v1/companion/plan', {
+  const res = await companionFetch('/v1/companion/plan', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -430,7 +443,7 @@ export async function executeCompanionTool(payload: {
   approval?: ApprovalRecord;
   result?: Record<string, unknown>;
 }> {
-  const res = await fetch('/v1/companion/tools/execute', {
+  const res = await companionFetch('/v1/companion/tools/execute', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -478,7 +491,7 @@ export async function executeCompanionVoiceCommand(
   command: string,
   signal?: AbortSignal,
 ): Promise<VoiceCommandExecutionReport> {
-  const res = await fetch('/v1/companion/voice-command', {
+  const res = await companionFetch('/v1/companion/voice-command', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ command }),
@@ -505,7 +518,7 @@ export async function decideCompanionApproval(
   session?: DesktopSessionSnapshot;
   result?: Record<string, unknown>;
 }> {
-  const res = await fetch(`/v1/companion/approvals/${encodeURIComponent(id)}/decide`, {
+  const res = await companionFetch(`/v1/companion/approvals/${encodeURIComponent(id)}/decide`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ decision, actionHash }),
@@ -518,7 +531,7 @@ export async function prepareReadAloud(text: string): Promise<{
   totalSections: number;
   totalSentences: number;
 }> {
-  const res = await fetch('/v1/companion/read-aloud', {
+  const res = await companionFetch('/v1/companion/read-aloud', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ text }),
@@ -532,7 +545,7 @@ export async function synthesizeCompanionTts(payload: {
   language: CompanionLanguage;
   voice?: string;
 }): Promise<{ audioBase64: string; mimeType: string; voice: string } | null> {
-  const res = await fetch('/v1/companion/tts', {
+  const res = await companionFetch('/v1/companion/tts', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -554,7 +567,7 @@ export async function* streamCompanionChat(
   },
   signal: AbortSignal,
 ): AsyncGenerator<{ delta?: string; done?: boolean; provider?: string; error?: string; interrupted?: boolean }> {
-  const res = await fetch('/v1/companion/chat/stream', {
+  const res = await companionFetch('/v1/companion/chat/stream', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
