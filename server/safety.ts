@@ -568,6 +568,16 @@ export const ALLOWLISTED_TOOLS: Record<string, ToolDefinition> = {
     reversible: true,
     timeoutMs: 4000,
   },
+  open_url: {
+    name: "open_url",
+    label: "Open Web URL",
+    description: "Open a safe https:// URL (such as YouTube search or playback) in the desktop default browser.",
+    riskLevel: "low",
+    category: "system",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 6000,
+  },
 };
 
 const PROTECTED_APP_CLOSES = new Set([
@@ -790,6 +800,33 @@ export function validateToolArguments(toolName: string, rawArgs: unknown): Valid
         return { ok: false, args: {}, error: `${toolName}.app contains invalid characters.` };
       }
       return { ok: true, args: { app: input.app.trim() } };
+    }
+
+    case "open_url": {
+      if (!isSafeText(input.url, 8, 512) || /[\x00-\x1f\s"'`<>|;$]/.test(input.url.trim())) {
+        return { ok: false, args: {}, error: "open_url.url contains disallowed characters or whitespace." };
+      }
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(input.url.trim());
+      } catch {
+        return { ok: false, args: {}, error: "open_url.url must be a valid URL." };
+      }
+      const isLoopback =
+        parsedUrl.hostname === "127.0.0.1" ||
+        parsedUrl.hostname === "localhost" ||
+        parsedUrl.hostname === "::1";
+      if (parsedUrl.protocol !== "https:" && !(parsedUrl.protocol === "http:" && isLoopback)) {
+        return { ok: false, args: {}, error: "open_url only allows https:// URLs." };
+      }
+      const out: Record<string, unknown> = { url: parsedUrl.toString() };
+      if (input.query !== undefined && isSafeText(input.query, 1, 200)) {
+        out.query = input.query.trim();
+      }
+      if (input.service !== undefined && isSafeText(input.service, 1, 40)) {
+        out.service = input.service.trim();
+      }
+      return { ok: true, args: out };
     }
 
     case "write_clipboard":
@@ -1344,6 +1381,7 @@ const NAVIGATE_TOOLS = new Set([
   "open_application",
   "launch_app",
   "open_document",
+  "open_url",
   "scroll_screen",
   "mouse_scroll",
   "move_mouse",
@@ -1419,6 +1457,24 @@ export function classifyActionRiskTier(
     return { tier: "auto", category: "navigate", requiresApproval: false, reason: "Navigation / reversible UI action." };
   }
   if (ALLOWLISTED_TOOLS[tool]) {
+    if (
+      (tool === "click_element" ||
+        tool === "double_click_element" ||
+        tool === "right_click_element" ||
+        tool === "mouse_click" ||
+        tool === "mouse_double_click") &&
+      typeof args.target === "string" &&
+      /\b(submit|send|delete|remove|trash|pay|purchase|buy|transfer|shutdown|reboot|poweroff|wipe|format|uninstall|confirm)\b/i.test(
+        args.target,
+      )
+    ) {
+      return {
+        tier: "approval",
+        category: "action",
+        requiresApproval: true,
+        reason: `Clicking sensitive control "${args.target.slice(0, 60)}" requires explicit user confirmation.`,
+      };
+    }
     if (ALLOWLISTED_TOOLS[tool].riskLevel === "high") {
       return {
         tier: "approval",

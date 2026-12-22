@@ -329,6 +329,53 @@ export function parseDesktopVoiceCommand(rawInput: string): ParsedDesktopVoiceCo
     }
   }
 
+  // 3b. YouTube Play / Search / Open (EN / Tanglish)
+  const makeYouTubeAction = (rawQuery: string, verbLabel: string): ParsedDesktopVoiceCommand => {
+    const cleanQuery = rawQuery.trim().replace(/^["']|["']$/g, "").trim();
+    const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(cleanQuery)}`;
+    return makeParsed(
+      "open_url",
+      { url, query: cleanQuery, service: "youtube" },
+      `${verbLabel} "${cleanQuery}" on YouTube`,
+    );
+  };
+
+  const ytPlayMatch = text.match(
+    /^(?:please\s+)?(?:play|stream|put\s+on|listen\s+to)\s+(?:the\s+)?(.+?)\s+(?:in|on)\s+youtube(?:\s+(?:for\s+me|now|please))?$/i,
+  );
+  if (ytPlayMatch?.[1]?.trim()) {
+    return makeYouTubeAction(ytPlayMatch[1], "Open YouTube to play");
+  }
+
+  const ytOpenAndDoMatch = text.match(
+    /^(?:please\s+)?(?:open|launch|go\s+to)\s+youtube(?:\s+and)?\s+(?:search(?:\s+for)?|find|look\s+up|play)\s+(.+?)(?:\s+(?:in|on)\s+youtube)?(?:\s+please)?$/i,
+  );
+  if (ytOpenAndDoMatch?.[1]?.trim()) {
+    return makeYouTubeAction(ytOpenAndDoMatch[1], "Open YouTube and play/search");
+  }
+
+  const ytSearchMatch = text.match(
+    /^(?:please\s+)?(?:search(?:\s+for)?|find|look\s+up)\s+(.+?)\s+(?:in|on)\s+youtube(?:\s+please)?$/i,
+  );
+  if (ytSearchMatch?.[1]?.trim()) {
+    return makeYouTubeAction(ytSearchMatch[1], "Search YouTube for");
+  }
+
+  const ytTanglishMatch = text.match(
+    /^(?:please\s+)?youtube[\s-]*(?:la|il)\s+(.+?)\s+(?:play\s+pannu|play\s+pannunga|podu|podunga|search\s+pannu|thedu)$/i,
+  );
+  if (ytTanglishMatch?.[1]?.trim()) {
+    return makeYouTubeAction(ytTanglishMatch[1], "Open YouTube to play");
+  }
+
+  if (/^(?:please\s+)?(?:open|launch|start|go\s+to)\s+youtube$/i.test(lower)) {
+    return makeParsed(
+      "open_url",
+      { url: "https://www.youtube.com", service: "youtube" },
+      "Open YouTube in default browser",
+    );
+  }
+
   // 4. Media Playback Control
   if (/\b(play\s*\/?\s*pause|toggle\s+(?:music|media|playback))\b/i.test(lower)) {
     return makeParsed("control_media", { action: "play-pause" }, "Toggle media play/pause");
@@ -704,7 +751,7 @@ const VOICE_REJECT_PATTERNS: RegExp[] = [
 ];
 
 const VOICE_APPROVE_PATTERNS: RegExp[] = [
-  /^(?:yes|yeah|yep|yup|sure|confirm|approve|approved|proceed|continue|go\s+ahead|do\s+it|execute|run\s+it|confirmed)(?:\s+(?:confirm|approve|proceed|continue|it|that|this|now|please|go\s+ahead|do\s+it|action|command))?$/i,
+  /^(?:yes|yeah|yep|yup|sure|ok|okay|confirm|approve|approved|proceed|continue|go\s+ahead|do\s+it|execute|run\s+it|confirmed)(?:\s+(?:confirm|approve|proceed|continue|it|that|this|now|please|go\s+ahead|do\s+it|action|command))?$/i,
   /^(?:ok|okay)\s+(?:confirm|approve|proceed|go\s+ahead|do\s+it|run\s+it|execute)$/i,
   /^(?:yes\s+confirm|yes\s+approve|yes\s+proceed|yes\s+go\s+ahead|yes\s+do\s+it)$/i,
   // Tanglish confirmations

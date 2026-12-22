@@ -1044,6 +1044,98 @@ class TestUltronLinuxAgent(unittest.TestCase):
         self.assertEqual(c_cr, 200)
         self.assertEqual(d_cr["text"], "copied hello")
 
+    def test_vision_capture_with_and_without_tesseract_and_missing_tools(self) -> None:
+        # 1. Successful capture + active window + OCR via tesseract (and temp file unlinked)
+        created_tmp: list[Path] = []
+
+        def fake_capture(mode: str = "full", max_width: int = 1024) -> Path:
+            fd, name = tempfile.mkstemp(prefix="ultron_test_cap_", suffix=".png")
+            os.close(fd)
+            p = Path(name)
+            p.write_bytes(b"\x89PNG\r\n\x1a\nfakeframe")
+            os.chmod(p, 0o600)
+            created_tmp.append(p)
+            return p
+
+        with mock.patch("ultron_linux_agent.shutil.which", side_effect=lambda n: f"/usr/bin/{n}" if n in ("tesseract", "xdotool") else None):
+            with mock.patch.object(self.state, "_capture_temp_png", side_effect=fake_capture):
+                with mock.patch.object(
+                    self.state,
+                    "run_cmd",
+                    side_effect=[
+                        (0, "VS Code — main.py\n", ""),
+                        (0, "TypeError: cannot read properties\n", ""),
+                    ],
+                ):
+                    code, data = self._request("/vision/capture?image=1&ocr=1", token=self.token)
+
+        self.assertEqual(code, 200)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["active_window"], "VS Code — main.py")
+        self.assertTrue(data["ocr_available"])
+        self.assertIn("TypeError: cannot read properties", data["ocr_text"])
+        self.assertTrue(data["imageDataUrl"].startswith("data:image/png;base64,"))
+        self.assertTrue(all(not p.exists() for p in created_tmp))
+
+        # 2. Graceful degradation when tesseract binary is absent
+        with mock.patch("ultron_linux_agent.shutil.which", return_value=None):
+            with mock.patch.object(self.state, "_capture_temp_png", side_effect=fake_capture):
+                code2, data2 = self._request(
+                    "/vision/capture",
+                    method="POST",
+                    body={"mode": "window", "include_ocr": True, "include_image": False},
+                    token=self.token,
+                )
+
+        self.assertEqual(code2, 200)
+        self.assertTrue(data2["ok"])
+        self.assertFalse(data2["ocr_available"])
+        self.assertEqual(data2["ocr_text"], "")
+        self.assertNotIn("imageDataUrl", data2)
+        self.assertTrue(all(not p.exists() for p in created_tmp))
+
+        # 3. Missing screen-capture binaries returns structured 422 error without crashing server
+        with mock.patch("ultron_linux_agent.shutil.which", return_value=None):
+            code3, data3 = self._request("/vision/capture", token=self.token)
+        self.assertEqual(code3, 422)
+        self.assertFalse(data3["ok"])
+        self.assertIn("screen-capture backend", data3["error"].lower())
+
+    def test_open_url_valid_youtube_and_rejects_unsafe_urls(self) -> None:
+        yt_url = "https://www.youtube.com/results?search_query=aeroplane%20from%20scene"
+        with mock.patch("ultron_linux_agent.shutil.which", side_effect=lambda n: "/usr/bin/xdg-open" if n == "xdg-open" else None):
+            with mock.patch("ultron_linux_agent.subprocess.Popen") as popen_mock:
+                code, data = self._request(
+                    "/v1/execute",
+                    method="POST",
+                    body={"tool": "open_url", "args": {"url": yt_url, "query": "aeroplane from scene", "service": "youtube"}},
+                    token=self.token,
+                )
+        self.assertEqual(code, 200)
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["verified"])
+        self.assertEqual(data["url"], yt_url)
+        popen_mock.assert_called_once()
+        argv = popen_mock.call_args[0][0]
+        self.assertEqual(argv, ["/usr/bin/xdg-open", yt_url])
+        self.assertEqual(popen_mock.call_args[1].get("shell"), False)
+
+        for bad_url in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://www.youtube.com/results?q=test;rm+-rf",
+            "https://youtube.com/watch?v=abc def",
+            "",
+        ]:
+            c_bad, _ = self._request(
+                "/v1/execute",
+                method="POST",
+                body={"tool": "open_url", "args": {"url": bad_url}},
+                token=self.token,
+            )
+            self.assertEqual(c_bad, 400, f"Expected 400 for unsafe URL: {bad_url!r}")
+
 
 if __name__ == "__main__":
     unittest.main()
+

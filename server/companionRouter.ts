@@ -49,6 +49,7 @@ import {
   type ParsedDesktopVoiceCommand,
   type VoiceApprovalDecision,
 } from "./voiceCommandRouter.ts";
+import { extractProposedActionCommand } from "./intentRouter.ts";
 import {
   controlsPercentToOverlayAnnotations,
   DEFAULT_OVERLAY_DURATION_MS,
@@ -96,7 +97,8 @@ export interface CompanionRuntime {
     accessibilitySummary: string;
   };
   getActiveAiProvider: () => Promise<{
-    provider: "gemini" | "nvidia" | "ollama" | "unconfigured";
+    provider: "gemini" | "nvidia" | "omniroute" | "ollama" | "unconfigured";
+    activeProvider: string;
     model: string;
     activeKeySlot?: "primary" | "secondary" | "none";
     ollamaReachable: boolean;
@@ -108,6 +110,7 @@ export interface CompanionRuntime {
     includeScreenContext?: boolean;
     allowLocalContext?: boolean;
     activeWindowHint?: string | null;
+    screenContext?: string;
     signal?: AbortSignal;
     onDelta: (delta: string) => void;
   }) => Promise<{ provider: "gemini" | "nvidia" | "omniroute" | "ollama" | "unconfigured"; model: string; interrupted?: boolean }>;
@@ -115,9 +118,22 @@ export interface CompanionRuntime {
     rawText: string,
     onStage?: (ev: VoiceCommandStageEvent) => void,
   ) => Promise<VoiceCommandExecutionReport>;
+  executeParsedDesktopCommand: (
+    parsed: ParsedDesktopVoiceCommand,
+    rawText?: string,
+    onStage?: (ev: VoiceCommandStageEvent) => void,
+  ) => Promise<VoiceCommandExecutionReport>;
+  setPendingProposedAction: (conversationId: string, command: ParsedDesktopVoiceCommand | null) => void;
+  getPendingProposedAction: (conversationId?: string) => ParsedDesktopVoiceCommand | null;
+  clearPendingProposedAction: (conversationId?: string) => void;
   resolvePendingApprovalByVoice: (
     rawText: string,
     onStage?: (ev: VoiceCommandStageEvent) => void,
+    context?: {
+      conversationId?: string;
+      previousAssistantMessage?: string;
+      previousUserMessage?: string;
+    },
   ) => Promise<VoiceApprovalResolutionReport>;
   runWebResearch: (params: {
     query: string;
@@ -290,10 +306,43 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
   const sessionManager = new DesktopSessionManager();
   const activeControllers = new Set<AbortController>();
   const activityHistory: CompanionActivityEntry[] = [];
+  const PROPOSED_ACTION_TTL_MS = 180_000;
+  const pendingProposedActions = new Map<string, { command: ParsedDesktopVoiceCommand; createdAt: number }>();
   let localAgent: LocalAgentConfig | null = null;
   let wakeWordEnabled = false;
   let wakeWordLastTriggerAt: number | null = null;
   let wakeWordLastPhrase: string | null = null;
+
+  const normalizeConvKey = (conversationId?: string): string =>
+    (typeof conversationId === "string" && conversationId.trim() ? conversationId.trim().slice(0, 120) : "default");
+
+  const getPendingProposedAction = (conversationId?: string): ParsedDesktopVoiceCommand | null => {
+    const key = normalizeConvKey(conversationId);
+    const entry = pendingProposedActions.get(key);
+    if (!entry) return null;
+    if (Date.now() - entry.createdAt > PROPOSED_ACTION_TTL_MS) {
+      pendingProposedActions.delete(key);
+      return null;
+    }
+    return entry.command;
+  };
+
+  const setPendingProposedAction = (conversationId: string, command: ParsedDesktopVoiceCommand | null) => {
+    const key = normalizeConvKey(conversationId);
+    if (!command) {
+      pendingProposedActions.delete(key);
+      return;
+    }
+    pendingProposedActions.set(key, { command, createdAt: Date.now() });
+  };
+
+  const clearPendingProposedAction = (conversationId?: string) => {
+    if (conversationId) {
+      pendingProposedActions.delete(normalizeConvKey(conversationId));
+    } else {
+      pendingProposedActions.clear();
+    }
+  };
 
   const pushActivity = (entry: Omit<CompanionActivityEntry, "id" | "ts">) => {
     activityHistory.unshift({
@@ -461,6 +510,7 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
     activeControllers.clear();
 
     const cancelledApprovals = approvalStore.cancelAllPending(reason);
+    pendingProposedActions.clear();
     sessionManager.cancelAll(reason);
     wakeWordEnabled = false;
 
@@ -657,8 +707,9 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
     }
   }
 
-  async function executeVoiceDesktopCommand(
-    rawText: string,
+  async function executeParsedDesktopCommand(
+    parsed: ParsedDesktopVoiceCommand,
+    rawText = parsed.intentSummary,
     onStage?: (ev: VoiceCommandStageEvent) => void,
   ): Promise<VoiceCommandExecutionReport> {
     const stages: VoiceCommandStageEvent[] = [];
@@ -666,19 +717,6 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
       stages.push(ev);
       onStage?.(ev);
     };
-
-    const parsed = parseDesktopVoiceCommand(rawText);
-    if (!parsed) {
-      return {
-        matched: false,
-        finalStage: "command_received",
-        ok: false,
-        executed: false,
-        verified: false,
-        reply: "",
-        stages,
-      };
-    }
 
     emit({
       stage: "command_received",
@@ -781,6 +819,10 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
         summary: `Voice command "${parsed.tool}" blocked: local Linux agent disconnected`,
         status: "blocked",
       });
+      const openUrlHint =
+        parsed.tool === "open_url" && typeof parsed.args?.url === "string"
+          ? ` Direct link: ${parsed.args.url}`
+          : "";
       return {
         matched: true,
         parsed,
@@ -788,7 +830,7 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
         ok: false,
         executed: false,
         verified: false,
-        reply: `Local Linux agent is disconnected, so I did not change your desktop. To execute "${parsed.intentSummary}", start python3 local_agent/ultron_linux_agent.py on your Linux machine and pair it in Companion → Linux Bridge.`,
+        reply: `Local Linux agent is disconnected, so I did not change your desktop. To execute "${parsed.intentSummary}", start python3 local_agent/ultron_linux_agent.py on your Linux machine and pair it in Companion → Linux Bridge.${openUrlHint}`,
         stages,
       };
     }
@@ -1095,20 +1137,49 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
     };
   }
 
+  async function executeVoiceDesktopCommand(
+    rawText: string,
+    onStage?: (ev: VoiceCommandStageEvent) => void,
+  ): Promise<VoiceCommandExecutionReport> {
+    const parsed = parseDesktopVoiceCommand(rawText);
+    if (!parsed) {
+      return {
+        matched: false,
+        finalStage: "command_received",
+        ok: false,
+        executed: false,
+        verified: false,
+        reply: "",
+        stages: [],
+      };
+    }
+    return executeParsedDesktopCommand(parsed, rawText, onStage);
+  }
+
   // -------------------------------------------------------------------------
   // Status, Desktop Session & Capabilities
   // -------------------------------------------------------------------------
 
+  const formatNvidiaSlotLabel = (slot: "primary" | "secondary" | "none"): string =>
+    slot === "primary" ? "NVIDIA Slot 1" : slot === "secondary" ? "NVIDIA Slot 2" : "NVIDIA NIM";
+
   router.get("/status", async (_req: Request, res: Response) => {
     const geminiConfigured = isGeminiConfigured();
+    const nvidiaStatus = getNvidiaStatus();
+    const prefer = process.env.ULTRON_PREFER_PROVIDER?.trim().toLowerCase();
     const ollamaUrl = process.env.OLLAMA_BASE_URL?.trim() || "http://127.0.0.1:11434";
     const ollamaModel = process.env.OLLAMA_MODEL?.trim() || "qwen3.5:2b";
-    const ollama = await checkOllamaStatus(ollamaUrl);
+
+    const [ollama, probe] = await Promise.all([
+      getCachedOllama(ollamaUrl),
+      localAgent
+        ? callLocalAgent(localAgent, "/v1/health", { timeoutMs: 1500 })
+        : Promise.resolve(null),
+    ]);
 
     let agentHealthy = false;
     let agentError: string | undefined;
-    if (localAgent) {
-      const probe = await callLocalAgent(localAgent, "/v1/health", { timeoutMs: 1800 });
+    if (localAgent && probe) {
       agentHealthy = probe.ok;
       if (probe.ok && probe.data) {
         localAgent.platform = String(probe.data.platform || "linux");
@@ -1118,9 +1189,20 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
       }
     }
 
+    const activeProvider =
+      prefer === "nvidia" && nvidiaStatus.configured
+        ? formatNvidiaSlotLabel(nvidiaStatus.activeKeySlot)
+        : geminiConfigured && prefer !== "ollama" && prefer !== "nvidia"
+          ? "Gemini"
+          : nvidiaStatus.configured && prefer !== "ollama"
+            ? formatNvidiaSlotLabel(nvidiaStatus.activeKeySlot)
+            : ollama.reachable
+              ? "Ollama"
+              : "Unconfigured";
+
     const mode = agentHealthy
       ? "hybrid"
-      : geminiConfigured
+      : geminiConfigured || nvidiaStatus.configured
         ? "browser-only"
         : ollama.reachable
           ? "offline-ollama"
@@ -1128,6 +1210,7 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
 
     res.json({
       mode,
+      activeProvider,
       interruptGeneration: deps.getInterruptGeneration(),
       activeStreams: activeControllers.size,
       pendingApprovals: approvalStore.list().filter((a) => a.status === "pending").length,
@@ -1140,9 +1223,10 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
         transcribeModel: "gemini-3.5-transcribe",
         ttsModel: "gemini-3.8-flash-lite-tts",
       },
+      nvidia: nvidiaStatus,
       ollama: {
         reachable: ollama.reachable,
-        baseUrl: ollama.baseUrl,
+        baseUrl: ollamaUrl,
         configuredModel: ollamaModel,
         models: ollama.models,
         error: ollama.error,
@@ -2356,22 +2440,73 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
   async function resolvePendingApprovalByVoice(
     rawText: string,
     onStage?: (ev: VoiceCommandStageEvent) => void,
+    context?: {
+      conversationId?: string;
+      previousAssistantMessage?: string;
+      previousUserMessage?: string;
+    },
   ): Promise<VoiceApprovalResolutionReport> {
     const decision = parseVoiceApprovalDecision(rawText);
     if (!decision) return { matched: false };
 
+    const isTamilScript = /[\u0B80-\u0BFF]/.test(rawText);
+    const isTanglish = /\b(aamam|aama|ama|amam|seri|sari|venda|vendam|venam|illai|illa|pannu|pannunga|rattu|ratthu)\b/i.test(rawText);
+
     const pending = approvalStore
       .list()
       .filter((a) => a.status === "pending");
-    if (pending.length === 0) return { matched: false };
+
+    if (pending.length === 0) {
+      const convKey = normalizeConvKey(context?.conversationId);
+      const proposed =
+        getPendingProposedAction(convKey) ??
+        extractProposedActionCommand(context?.previousAssistantMessage, context?.previousUserMessage);
+      if (!proposed) return { matched: false };
+
+      clearPendingProposedAction(convKey);
+
+      if (decision === "reject") {
+        const reply = isTamilScript
+          ? `ரத்து செய்யப்பட்டது: "${proposed.intentSummary}" இயக்கப்படவில்லை.`
+          : isTanglish
+            ? `Cancel pannitten: "${proposed.intentSummary}" run pannala.`
+            : `Cancelled "${proposed.intentSummary}".`;
+        onStage?.({
+          stage: "completed",
+          label: "Action cancelled",
+          detail: reply,
+          tool: proposed.tool,
+        });
+        return {
+          matched: true,
+          decision: "reject",
+          ok: true,
+          status: "cancelled",
+          executed: false,
+          reply,
+          tool: proposed.tool,
+          args: proposed.args,
+        };
+      }
+
+      const execReport = await executeParsedDesktopCommand(proposed, rawText, onStage);
+      return {
+        matched: true,
+        decision: "approve",
+        approvalId: execReport.approvalId,
+        ok: execReport.ok,
+        status: execReport.finalStage,
+        executed: execReport.executed,
+        reply: execReport.reply,
+        tool: proposed.tool,
+        args: proposed.args,
+      };
+    }
 
     // Resolve the most recent pending approval (list() returns newest-first).
     const target = pending.reduce((latest, item) =>
       item.createdAt >= latest.createdAt ? item : latest,
     );
-
-    const isTamilScript = /[\u0B80-\u0BFF]/.test(rawText);
-    const isTanglish = /\b(aamam|aama|ama|amam|seri|sari|venda|vendam|venam|illai|illa|pannu|pannunga|rattu|ratthu)\b/i.test(rawText);
 
     onStage?.({
       stage: "command_understood",
@@ -2595,6 +2730,7 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
       const nv = getNvidiaStatus();
       return {
         provider: "nvidia" as const,
+        activeProvider: formatNvidiaSlotLabel(nv.activeKeySlot),
         model: nv.defaultModel,
         activeKeySlot: nv.activeKeySlot,
         ollamaReachable: false,
@@ -2605,6 +2741,7 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
     if (isGeminiConfigured() && prefer !== "ollama" && prefer !== "nvidia") {
       return {
         provider: "gemini" as const,
+        activeProvider: "Gemini",
         model: getActiveGeminiTextModel(),
         ollamaReachable: false,
         ollamaBaseUrl: ollamaUrl,
@@ -2615,6 +2752,7 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
       const nv = getNvidiaStatus();
       return {
         provider: "nvidia" as const,
+        activeProvider: formatNvidiaSlotLabel(nv.activeKeySlot),
         model: nv.defaultModel,
         activeKeySlot: nv.activeKeySlot,
         ollamaReachable: false,
@@ -2622,24 +2760,39 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
       };
     }
 
-    const ollama = await checkOllamaStatus(ollamaUrl);
+    const omniUrl = process.env.OMNIROUTE_URL?.trim();
+    const [ollama, omni] = await Promise.all([
+      getCachedOllama(ollamaUrl),
+      omniUrl ? getCachedOmniRoute(omniUrl) : Promise.resolve(null),
+    ]);
+    if (omni?.reachable) {
+      return {
+        provider: "omniroute" as const,
+        activeProvider: "OmniRoute",
+        model: omni.model,
+        ollamaReachable: ollama.reachable,
+        ollamaBaseUrl: ollamaUrl,
+      };
+    }
     if (ollama.reachable) {
       const activeModel = ollama.models.includes(ollamaModel)
         ? ollamaModel
         : ollama.models[0] || ollamaModel;
       return {
         provider: "ollama" as const,
+        activeProvider: "Ollama",
         model: activeModel,
         ollamaReachable: true,
-        ollamaBaseUrl: ollama.baseUrl,
+        ollamaBaseUrl: ollamaUrl,
       };
     }
 
     return {
       provider: "unconfigured" as const,
+      activeProvider: "Unconfigured",
       model: "none",
       ollamaReachable: false,
-      ollamaBaseUrl: ollama.baseUrl,
+      ollamaBaseUrl: ollamaUrl,
     };
   };
 
@@ -2699,6 +2852,7 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
       (screenStatus.geminiVisionAuthorized || Boolean(params.allowLocalContext));
     const ocrParts = [
       params.activeWindowHint ? `Active window: ${params.activeWindowHint}` : "",
+      allowScreen && params.screenContext ? redactSecrets(params.screenContext).slice(0, 1500) : "",
       allowScreen && screenStatus.hasOcr ? screenStatus.ocrText : "",
     ].filter(Boolean);
     const ocrText = ocrParts.length > 0 ? ocrParts.join("\n\n") : undefined;
@@ -3066,26 +3220,52 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
     let annotations: OverlayAnnotation[] = [];
 
     if (localAgent && !capturedImageDataUrl) {
-      const winOutcome = await executeOnLocalAgent("list_windows", {}, gen);
-      const rawWindows = Array.isArray(winOutcome.result?.windows)
-        ? (winOutcome.result.windows as unknown[])
-        : [];
-      const focusedLine = rawWindows
-        .map((w) => String(w || ""))
-        .find((w) => w.includes("[focused]"));
-      if (focusedLine) {
-        activeWindow = focusedLine.replace(/\s*\[focused\]\s*$/, "").trim();
-      } else if (rawWindows.length > 0) {
-        activeWindow = String(rawWindows[0] || "").trim() || null;
+      let visionFetched = false;
+      const visionRes = await callLocalAgent(localAgent, "/vision/capture?image=1&ocr=1", { timeoutMs: 4500 });
+      if (visionRes.ok && visionRes.data?.ok) {
+        visionFetched = true;
+        if (typeof visionRes.data.active_window === "string" && visionRes.data.active_window.trim()) {
+          activeWindow = visionRes.data.active_window.trim();
+        }
+        if (typeof visionRes.data.imageDataUrl === "string") {
+          capturedImageDataUrl = visionRes.data.imageDataUrl;
+          sessionManager.visual.updateScreenFrame(
+            typeof visionRes.data.frame_sha256 === "string" ? visionRes.data.frame_sha256 : "vision",
+          );
+        }
+        const ocrFromVision =
+          typeof visionRes.data.ocr_text === "string"
+            ? visionRes.data.ocr_text
+            : typeof visionRes.data.ocrText === "string"
+              ? visionRes.data.ocrText
+              : "";
+        if (ocrFromVision.trim()) {
+          sessionManager.visual.updateOcrText(ocrFromVision);
+        }
       }
 
-      const capOutcome = await executeOnLocalAgent("capture_screen", { mode: "full", maxWidth: 1024 }, gen);
-      if (typeof capOutcome.result?.imageDataUrl === "string") {
-        capturedImageDataUrl = capOutcome.result.imageDataUrl;
-      }
-      await executeOnLocalAgent("inspect_accessibility_tree", {}, gen);
-      if (sessionManager.visual.getAccessibilityNodes().length === 0) {
-        await executeOnLocalAgent("read_ocr", { lang: "eng+tam" }, gen);
+      if (!visionFetched) {
+        const winOutcome = await executeOnLocalAgent("list_windows", {}, gen);
+        const rawWindows = Array.isArray(winOutcome.result?.windows)
+          ? (winOutcome.result.windows as unknown[])
+          : [];
+        const focusedLine = rawWindows
+          .map((w) => String(w || ""))
+          .find((w) => w.includes("[focused]"));
+        if (focusedLine) {
+          activeWindow = focusedLine.replace(/\s*\[focused\]\s*$/, "").trim();
+        } else if (rawWindows.length > 0) {
+          activeWindow = String(rawWindows[0] || "").trim() || null;
+        }
+
+        const capOutcome = await executeOnLocalAgent("capture_screen", { mode: "full", maxWidth: 1024 }, gen);
+        if (typeof capOutcome.result?.imageDataUrl === "string") {
+          capturedImageDataUrl = capOutcome.result.imageDataUrl;
+        }
+        await executeOnLocalAgent("inspect_accessibility_tree", {}, gen).catch(() => {});
+        if (sessionManager.visual.getAccessibilityNodes().length === 0) {
+          await executeOnLocalAgent("read_ocr", { lang: "eng+tam" }, gen).catch(() => {});
+        }
       }
     }
 
@@ -3328,6 +3508,10 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
     getActiveAiProvider,
     streamConversation,
     executeVoiceDesktopCommand,
+    executeParsedDesktopCommand,
+    setPendingProposedAction,
+    getPendingProposedAction,
+    clearPendingProposedAction,
     resolvePendingApprovalByVoice,
     runWebResearch,
     getWakeWordStatus,

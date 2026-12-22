@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import json
 import logging
 import os
 import re
@@ -20,6 +21,8 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -41,6 +44,7 @@ _DESTRUCTIVE_PATTERNS = re.compile(
     r"rm\s+-rf|rm\s+-r|delete|remove\s+file|unlink|wipe|format|mkfs|dd\s+if=|"
     r"shutdown|reboot|poweroff|halt|kill\s+-9|killall|pkill|"
     r"send\s+(?:this\s+)?(?:email|mail|message|dm|reply|slack)|"
+    r"click\s+(?:on\s+)?(?:the\s+)?(?:submit|send|delete|remove|pay|purchase|buy|confirm)\b|"
     r"git\s+push\s+--force|git\s+reset\s+--hard|drop\s+table|sudo\s+"
     r")\b",
     re.IGNORECASE,
@@ -163,14 +167,36 @@ def _capture_wayland_screen_b64() -> tuple[Optional[str], str]:
     fd, tmp_name = tempfile.mkstemp(prefix="ultron-skydive-", suffix=".png")
     os.close(fd)
     tmp_path = Path(tmp_name)
+    try:
+        os.chmod(tmp_path, 0o600)
+    except OSError:
+        pass
     ocr_text = ""
     try:
         captured = False
-        for cmd in (
+        cmds: list[list[str]] = [
             ["grim", str(tmp_path)],
             ["gnome-screenshot", "-f", str(tmp_path)],
             ["spectacle", "-b", "-n", "-o", str(tmp_path)],
-        ):
+        ]
+        if shutil.which("gdbus"):
+            cmds.append(
+                [
+                    "gdbus",
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.gnome.Shell.Screenshot",
+                    "--object-path",
+                    "/org/gnome/Shell/Screenshot",
+                    "--method",
+                    "org.gnome.Shell.Screenshot.Screenshot",
+                    "false",
+                    "false",
+                    str(tmp_path),
+                ]
+            )
+        for cmd in cmds:
             if shutil.which(cmd[0]):
                 rc, _, _ = _run_argv(cmd, timeout=6.0)
                 if rc == 0 and tmp_path.exists() and tmp_path.stat().st_size > 0:
@@ -192,6 +218,48 @@ def _capture_wayland_screen_b64() -> tuple[Optional[str], str]:
         return None, ""
     finally:
         tmp_path.unlink(missing_ok=True)
+
+
+def _fetch_agent_vision_capture(
+    agent_url: Optional[str] = None,
+    timeout: float = 4.0,
+) -> tuple[Optional[str], str, Optional[str]]:
+    """Query the local Linux agent /vision/capture endpoint, falling back locally on failure."""
+    url = (agent_url or os.environ.get("ULTRON_AGENT_URL") or "").strip()
+    token = os.environ.get("ULTRON_AGENT_TOKEN", "").strip()
+    if not url or not token:
+        cfg_path = Path(
+            os.environ.get("ULTRON_AGENT_CONFIG_PATH")
+            or (Path.home() / ".config" / "ultron" / "agent-pairing.json")
+        )
+        try:
+            if cfg_path.exists():
+                parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if not url and isinstance(parsed.get("url"), str):
+                    url = parsed["url"].strip()
+                if not token and isinstance(parsed.get("token"), str):
+                    token = parsed["token"].strip()
+        except Exception:
+            pass
+
+    target_url = f"{(url or 'http://127.0.0.1:47821').rstrip('/')}/vision/capture?image=1&ocr=1"
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    req = urllib.request.Request(target_url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if 200 <= resp.status < 300:
+                data = json.loads(resp.read().decode("utf-8"))
+                if isinstance(data, dict) and data.get("ok"):
+                    img = data.get("imageDataUrl")
+                    ocr = _redact(str(data.get("ocr_text") or data.get("ocrText") or "").strip())[:3000]
+                    win = data.get("active_window")
+                    active_win = _redact(str(win).strip())[:160] if isinstance(win, str) and win.strip() else None
+                    return (img if isinstance(img, str) else None), ocr, active_win
+    except Exception as exc:
+        logger.debug("Local agent /vision/capture fallback to direct capture: %s", exc)
+
+    b64, ocr = _capture_wayland_screen_b64()
+    return b64, ocr, None
 
 
 def _write_clipboard(text: str) -> bool:
@@ -660,11 +728,22 @@ async def run_skydive_command(req: SkydiveCommandRequest) -> SkydiveCommandRespo
             pending_action={"id": pending_id, "summary": summary, "tool": "safety_gate"},
         )
 
-    # 3. Optional Wayland screenshot + OCR capture, then invoke ultron_brain
+    # 3. Optional Wayland screenshot + OCR capture (local agent first, direct fallback), then invoke ultron_brain
     screenshot_b64: Optional[str] = None
     ocr_text = ""
+    actions_taken: list[SkydiveActionItem] = []
     if req.include_screen:
-        screenshot_b64, ocr_text = await asyncio.to_thread(_capture_wayland_screen_b64)
+        screenshot_b64, ocr_text, agent_win = await asyncio.to_thread(_fetch_agent_vision_capture)
+        if agent_win and not (req.active_window and req.active_window.strip()):
+            target_app = agent_win
+        if screenshot_b64 or ocr_text or agent_win:
+            actions_taken.append(
+                SkydiveActionItem(
+                    tool="vision_capture",
+                    status="executed",
+                    detail=f"Captured screen context for {target_app}",
+                )
+            )
 
     reply_text, brain_actions = await _call_ultron_brain(
         transcript=transcript,
@@ -674,7 +753,6 @@ async def run_skydive_command(req: SkydiveCommandRequest) -> SkydiveCommandRespo
         screenshot_b64=screenshot_b64,
     )
 
-    actions_taken: list[SkydiveActionItem] = []
     for act in brain_actions[:3]:
         act_type = str(act.get("tool") or "")
         act_payload = dict(act.get("args") or {})

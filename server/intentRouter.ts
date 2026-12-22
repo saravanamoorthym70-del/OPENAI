@@ -1,5 +1,6 @@
 import {
   parseDesktopVoiceCommand,
+  parseVoiceApprovalDecision,
   type ParsedDesktopVoiceCommand,
 } from "./voiceCommandRouter.ts";
 
@@ -487,13 +488,87 @@ function matchMixedTask(
   return null;
 }
 
+export interface IntentClassificationContext {
+  previousAssistantMessage?: string;
+  previousUserMessage?: string;
+  pendingProposedCommand?: ParsedDesktopVoiceCommand | null;
+}
+
+export function isShortConfirmation(rawInput: string): boolean {
+  return parseVoiceApprovalDecision(rawInput) === "approve";
+}
+
+/**
+ * Extracts a concrete desktop command when the assistant's previous message
+ * proposed an action (e.g., "Would you like me to open your default browser to YouTube...?").
+ */
+export function extractProposedActionCommand(
+  assistantMessage?: string,
+  previousUserMessage?: string,
+): ParsedDesktopVoiceCommand | null {
+  const assistant = (assistantMessage || "").trim();
+  if (!assistant) return null;
+
+  const looksLikeProposal =
+    /\b(?:would you like|shall i|should i|do you want me to|want me to|can i|say\s+["']?(?:yes|confirm)["']?|confirm\s+(?:before|if))\b/i.test(
+      assistant,
+    ) ||
+    (/\?/.test(assistant) && /\b(?:open|launch|play|search|click|run|execute|youtube|browser)\b/i.test(assistant));
+
+  if (!looksLikeProposal) return null;
+
+  // 1. If the user's preceding request already maps to a concrete desktop command (e.g. play X on YouTube), reuse it.
+  if (previousUserMessage) {
+    const fromPrevUser = parseDesktopVoiceCommand(previousUserMessage);
+    if (fromPrevUser) return fromPrevUser;
+  }
+
+  // 2. Explicit https:// URL in assistant proposal
+  const urlMatch = assistant.match(/https:\/\/[^\s"'<>)]+/i);
+  if (urlMatch?.[0]) {
+    const url = urlMatch[0].replace(/[.,?!]+$/, "");
+    return {
+      tool: "open_url",
+      args: { url, ...(url.includes("youtube.com") ? { service: "youtube" } : {}) },
+      intentSummary: `Open ${url}`,
+      requiresConfirmation: false,
+      riskTier: "auto",
+      riskCategory: "navigate",
+    };
+  }
+
+  // 3. YouTube proposal in assistant text ("open your default browser to YouTube and search for '...'")
+  if (/\byoutube\b/i.test(assistant)) {
+    const quotedQuery = assistant.match(
+      /(?:search(?:\s+for)?|play|find|look\s+up)\s+["']([^"']{2,160})["']/i,
+    );
+    if (quotedQuery?.[1]) {
+      return parseDesktopVoiceCommand(`open youtube and play ${quotedQuery[1]}`);
+    }
+    return parseDesktopVoiceCommand("open youtube");
+  }
+
+  // 4. Browser / named application proposal
+  const appProposal = assistant.match(
+    /\b(?:open|launch|start)\s+(?:your\s+(?:default\s+)?)?(?:web\s+)?(firefox|chrome|google\s+chrome|chromium|browser|vs\s*code|terminal|calculator|files)\b/i,
+  );
+  if (appProposal?.[1]) {
+    return parseDesktopVoiceCommand(`open ${appProposal[1]}`);
+  }
+
+  return null;
+}
+
 /**
  * Classifies a natural-language user utterance (English, Tamil, or Tanglish)
  * into one of seven canonical execution paths:
  *   NORMAL_CONVERSATION | DESKTOP_ACTION | SCREEN_UNDERSTANDING |
  *   WEB_RESEARCH | DEVELOPER_TASK | MULTI_STEP_TASK | CLARIFICATION_REQUIRED
  */
-export function classifyIntent(rawInput: string): IntentClassification {
+export function classifyIntent(
+  rawInput: string,
+  context?: IntentClassificationContext,
+): IntentClassification {
   const text = rawInput.trim().replace(/[.?!]+$/, "").trim();
   const language = detectLanguage(rawInput);
 
@@ -514,6 +589,22 @@ export function classifyIntent(rawInput: string): IntentClassification {
 
   const lower = text.toLowerCase();
 
+  // 0. Short confirmations ("yes", "yeah", "ok", "aamam") when previous turn proposed an action
+  if (isShortConfirmation(rawInput)) {
+    const proposed =
+      context?.pendingProposedCommand ??
+      extractProposedActionCommand(context?.previousAssistantMessage, context?.previousUserMessage);
+    if (proposed) {
+      return makeClassification({
+        intent: "desktop_action",
+        confidence: 0.95,
+        reason: `Confirmed pending proposed action: ${proposed.intentSummary}.`,
+        language,
+        desktopCommand: proposed,
+      });
+    }
+  }
+
   // 1. Ambiguous bare/referential commands ("start", "do it", "click it", "click the button")
   const ambiguous = matchAmbiguousCommand(text, lower, language);
   if (ambiguous) {
@@ -524,6 +615,20 @@ export function classifyIntent(rawInput: string): IntentClassification {
   const mixed = matchMixedTask(text, lower, language);
   if (mixed) {
     return mixed;
+  }
+
+  // 2b. Explicit YouTube / URL playback & search commands before web_research or conversation
+  if (/\byoutube\b/i.test(lower)) {
+    const ytCmd = parseDesktopVoiceCommand(rawInput);
+    if (ytCmd) {
+      return makeClassification({
+        intent: "desktop_action",
+        confidence: 0.94,
+        reason: `Matched YouTube desktop action: ${ytCmd.intentSummary}.`,
+        language,
+        desktopCommand: ytCmd,
+      });
+    }
   }
 
   // 3. Screen understanding ("What is on my screen?", "Screen la enna irukku?", "ஸ்கிரீன்ல என்ன இருக்கு?")

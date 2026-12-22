@@ -15,7 +15,11 @@ import {
   runGroundedWebResearch,
   type CompanionLanguage,
 } from './server/gemini.ts';
-import { classifyIntent, detectAutonomousScreenContext } from './server/intentRouter.ts';
+import {
+  classifyIntent,
+  detectAutonomousScreenContext,
+  extractProposedActionCommand,
+} from './server/intentRouter.ts';
 import {
   AuditLogger,
   SessionAuthManager,
@@ -747,6 +751,7 @@ async function startServer() {
     const activeAi = await companion.getActiveAiProvider();
     res.json({
       activeProvider: activeAi.provider,
+      activeProviderLabel: activeAi.activeProvider,
       activeModel: activeAi.model,
       gemini: {
         configured: isGeminiConfigured(),
@@ -1934,27 +1939,72 @@ async function startServer() {
 
   app.get('/v1/ultron/provider-status', async (_req, res) => {
     const omniUrl = process.env.OMNIROUTE_URL?.trim() || 'http://127.0.0.1:20128';
+    const omniExplicit = Boolean(process.env.OMNIROUTE_URL?.trim());
     const ollamaUrl = process.env.OLLAMA_BASE_URL?.trim() || 'http://127.0.0.1:11434';
     const configuredLocalModel = process.env.OLLAMA_MODEL?.trim() || 'qwen3.5:2b';
+    const prefer = process.env.ULTRON_PREFER_PROVIDER?.trim().toLowerCase();
+    const geminiConfigured = isGeminiConfigured();
+    const nvidiaStatus = getNvidiaStatus();
+    const nvidiaConfigured = nvidiaStatus.configured;
+
+    const shouldProbeOmni = omniExplicit || (!geminiConfigured && !nvidiaConfigured);
     const [omni, ollama] = await Promise.all([
-      checkOmniRouteStatus(omniUrl),
+      shouldProbeOmni
+        ? checkOmniRouteStatus(omniUrl)
+        : Promise.resolve({ reachable: false, baseUrl: omniUrl, model: 'ultron-free' }),
       checkOllamaStatus(ollamaUrl),
     ]);
-    const cloudAvailable = isGeminiConfigured() || isNvidiaConfigured() || omni.reachable;
-    const cloudName = isGeminiConfigured()
-      ? 'Gemini'
-      : isNvidiaConfigured()
-        ? 'NVIDIA NIM'
-        : omni.reachable
-          ? 'OmniRoute'
-          : 'Unconfigured';
-    const cloudModel = isGeminiConfigured()
-      ? getActiveGeminiTextModel()
-      : isNvidiaConfigured()
-        ? DEFAULT_NVIDIA_MODEL
-        : omni.model;
+
+    const nvidiaSlotLabel =
+      nvidiaStatus.activeKeySlot === 'primary'
+        ? 'NVIDIA Slot 1'
+        : nvidiaStatus.activeKeySlot === 'secondary'
+          ? 'NVIDIA Slot 2'
+          : 'NVIDIA NIM';
+
+    let cloudName = 'Unconfigured';
+    let cloudModel = 'none';
+    let cloudAvailable = false;
+    let activeSlot: string | undefined;
+
+    if (prefer === 'nvidia' && nvidiaConfigured) {
+      cloudName = nvidiaSlotLabel;
+      cloudModel = nvidiaStatus.defaultModel || DEFAULT_NVIDIA_MODEL;
+      cloudAvailable = true;
+      activeSlot = nvidiaStatus.activeKeySlot;
+    } else if (omniExplicit && omni.reachable && prefer !== 'gemini' && prefer !== 'nvidia' && prefer !== 'ollama') {
+      cloudName = 'OmniRoute';
+      cloudModel = omni.model;
+      cloudAvailable = true;
+    } else if (geminiConfigured && prefer !== 'ollama' && prefer !== 'nvidia') {
+      cloudName = 'Gemini';
+      cloudModel = getActiveGeminiTextModel();
+      cloudAvailable = true;
+    } else if (nvidiaConfigured && prefer !== 'ollama') {
+      cloudName = nvidiaSlotLabel;
+      cloudModel = nvidiaStatus.defaultModel || DEFAULT_NVIDIA_MODEL;
+      cloudAvailable = true;
+      activeSlot = nvidiaStatus.activeKeySlot;
+    } else if (omni.reachable && prefer !== 'ollama') {
+      cloudName = 'OmniRoute';
+      cloudModel = omni.model;
+      cloudAvailable = true;
+    }
+
+    const activeProvider = cloudAvailable
+      ? cloudName
+      : ollama.reachable
+        ? 'Ollama'
+        : 'Unconfigured';
+
     res.json({
-      cloud: { name: cloudName, model: cloudModel, available: cloudAvailable },
+      active_provider: activeProvider,
+      cloud: {
+        name: cloudName,
+        model: cloudModel,
+        available: cloudAvailable,
+        ...(activeSlot ? { active_slot: activeSlot } : {}),
+      },
       local: {
         name: 'Ollama',
         available: ollama.reachable,
@@ -2002,7 +2052,23 @@ async function startServer() {
       ? req.body.messages
       : [];
     const emitEvents = Boolean(req.body?.events);
-    const lastUser = ([...messages].reverse().find((m) => m.role === 'user')?.content || '').trim();
+    const convId =
+      typeof req.body?.conversation_id === 'string' && req.body.conversation_id.trim()
+        ? req.body.conversation_id.trim().slice(0, 120)
+        : `voice:${userId}`;
+    let lastUserIdx = -1;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i]?.role === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    const lastUser = (lastUserIdx >= 0 ? messages[lastUserIdx]?.content || '' : '').trim();
+    const priorMessages = lastUserIdx > 0 ? messages.slice(0, lastUserIdx) : [];
+    const previousAssistantMessage =
+      [...priorMessages].reverse().find((m) => m?.role === 'assistant')?.content?.trim() || undefined;
+    const previousUserMessage =
+      [...priorMessages].reverse().find((m) => m?.role === 'user')?.content?.trim() || undefined;
     const lower = lastUser.toLowerCase();
 
     const writeEvent = (ev: Record<string, unknown>) => {
@@ -2018,7 +2084,12 @@ async function startServer() {
     res.setHeader('Cache-Control', 'no-cache');
     res.flushHeaders?.();
 
-    const intent = classifyIntent(lastUser);
+    const pendingProposedCommand = companion.getPendingProposedAction(convId);
+    const intent = classifyIntent(lastUser, {
+      previousAssistantMessage,
+      previousUserMessage,
+      pendingProposedCommand,
+    });
     writeEvent({
       type: 'status',
       stage: 'intent_routed',
@@ -2081,8 +2152,12 @@ async function startServer() {
         : undefined;
     const autoCtx = detectAutonomousScreenContext(lastUser);
 
-    // Path 0: Hands-free voice confirmation / cancellation for pending riskTier="approval" actions
-    const voiceApproval = await companion.resolvePendingApprovalByVoice(lastUser, emitStage);
+    // Path 0: Hands-free voice confirmation / cancellation for pending approvals or proposed actions
+    const voiceApproval = await companion.resolvePendingApprovalByVoice(lastUser, emitStage, {
+      conversationId: convId,
+      previousAssistantMessage,
+      previousUserMessage,
+    });
     if (voiceApproval.matched) {
       reply = voiceApproval.reply || (voiceApproval.decision === 'approve' ? 'Confirmed.' : 'Cancelled.');
       if (voiceApproval.tool) {
@@ -2210,7 +2285,12 @@ async function startServer() {
     }
     // Path 4: DESKTOP_ACTION (allowlisted EN / Tamil / Tanglish commands)
     else if (intent.intent === 'desktop_action') {
-      const desktopReport = await companion.executeVoiceDesktopCommand(lastUser, emitStage);
+      const desktopReport = intent.desktopCommand
+        ? await companion.executeParsedDesktopCommand(intent.desktopCommand, lastUser, emitStage)
+        : await companion.executeVoiceDesktopCommand(lastUser, emitStage);
+      if (pendingProposedCommand && intent.desktopCommand) {
+        companion.clearPendingProposedAction(convId);
+      }
       reply = desktopReport.reply;
       if (desktopReport.parsed) {
         if (desktopReport.executed && typeof desktopReport.parsed.args?.app === 'string') {
@@ -2267,7 +2347,11 @@ async function startServer() {
         reply = `${resResearch.answer}${resResearch.sources.length ? `\n\nSources: ${resResearch.sources.slice(0, 4).map((s) => `${s.title} — ${s.url}`).join(', ')}` : ''}`;
         toolUsed = { name: 'web_research', args: { query: intent.researchQuery }, result: `${resResearch.source} (${resResearch.sources.length} source(s))` };
       } else if (intent.desktopCommand) {
-        const desktopReport = await companion.executeVoiceDesktopCommand(lastUser, emitStage);
+        const desktopReport = await companion.executeParsedDesktopCommand(
+          intent.desktopCommand,
+          lastUser,
+          emitStage,
+        );
         reply = desktopReport.reply;
         toolUsed = {
           name: intent.desktopCommand.tool,
@@ -2517,6 +2601,13 @@ async function startServer() {
             reply = `I could not reach the configured AI provider (${shortMsg}). Check GEMINI_API_KEY, NVIDIA_API_KEY_1 / NVIDIA_API_KEY_2, or your local Ollama service.`;
           }
         }
+      }
+    }
+
+    if (!toolUsed && reply && intent.intent === 'conversation') {
+      const proposed = extractProposedActionCommand(reply, lastUser);
+      if (proposed) {
+        companion.setPendingProposedAction(convId, proposed);
       }
     }
 

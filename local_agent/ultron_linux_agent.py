@@ -34,7 +34,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 try:
     from wake_word import WakeWordEngine
@@ -100,6 +100,7 @@ ALLOWED_TOOLS = {
     "system_power",
     "clipboard_read",
     "clipboard_write",
+    "open_url",
 }
 
 PROTECTED_PROCESS_NAMES = {
@@ -1145,31 +1146,116 @@ class AgentState:
             "message": f"{verb} display brightness on {device_name} from {before_pct}% to {after_pct}% (verified via {applied_backend}).",
         }
 
+    def _get_active_window_title(self) -> str | None:
+        """Best-effort active window title inspection without blocking."""
+        session = self._detect_session_type()
+        if (session == "wayland" or os.environ.get("WAYLAND_DISPLAY")) and shutil.which("gdbus"):
+            js = (
+                "(() => { const w = global.display.focus_window; "
+                "return w ? ((w.get_wm_class() || '') + ' — ' + (w.get_title() || '')) : ''; })()"
+            )
+            ok, payload, _ = self._gnome_shell_eval(js)
+            if ok and payload.strip():
+                return redact_secrets(payload.strip().strip("'\""))[:160]
+
+        if shutil.which("xdotool"):
+            rc, out, _ = self.run_cmd(["xdotool", "getactivewindow", "getwindowname"], timeout=2.0)
+            if rc == 0 and out.strip():
+                return redact_secrets(out.strip())[:160]
+
+        if shutil.which("wmctrl"):
+            rc, out, _ = self.run_cmd(["wmctrl", "-l"], timeout=2.0)
+            if rc == 0:
+                lines = [line.strip() for line in out.splitlines() if line.strip()]
+                if lines:
+                    return redact_secrets(lines[0])[:160]
+
+        return None
+
     def _capture_temp_png(self, mode: str = "full", max_width: int = 1024) -> Path:
         fd, tmp_name = tempfile.mkstemp(prefix="ultron_ephemeral_", suffix=".png")
         os.close(fd)
         tmp_path = Path(tmp_name)
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
 
+        attempts: list[tuple[str, list[str]]] = []
         if shutil.which("gnome-screenshot"):
             cmd = ["gnome-screenshot", "-f", str(tmp_path)]
             if mode == "window":
                 cmd.insert(1, "-w")
-        elif shutil.which("grim"):
-            cmd = ["grim", str(tmp_path)]
-        elif shutil.which("spectacle"):
+            attempts.append(("gnome-screenshot", cmd))
+        if shutil.which("grim"):
+            attempts.append(("grim", ["grim", str(tmp_path)]))
+        if shutil.which("spectacle"):
             cmd = ["spectacle", "-b", "-n", "-o", str(tmp_path)]
             if mode == "window":
                 cmd.insert(1, "-a")
-        else:
+            attempts.append(("spectacle", cmd))
+        if shutil.which("gdbus"):
+            if mode == "window":
+                attempts.append((
+                    "gnome-dbus-screenshot",
+                    [
+                        "gdbus",
+                        "call",
+                        "--session",
+                        "--dest",
+                        "org.gnome.Shell.Screenshot",
+                        "--object-path",
+                        "/org/gnome/Shell/Screenshot",
+                        "--method",
+                        "org.gnome.Shell.Screenshot.ScreenshotWindow",
+                        "true",
+                        "false",
+                        "false",
+                        str(tmp_path),
+                    ],
+                ))
+            else:
+                attempts.append((
+                    "gnome-dbus-screenshot",
+                    [
+                        "gdbus",
+                        "call",
+                        "--session",
+                        "--dest",
+                        "org.gnome.Shell.Screenshot",
+                        "--object-path",
+                        "/org/gnome/Shell/Screenshot",
+                        "--method",
+                        "org.gnome.Shell.Screenshot.Screenshot",
+                        "false",
+                        "false",
+                        str(tmp_path),
+                    ],
+                ))
+
+        if not attempts:
             tmp_path.unlink(missing_ok=True)
             raise RuntimeError(
-                "No supported Linux screen-capture binary found (install gnome-screenshot, grim, or spectacle)."
+                "No supported Linux screen-capture backend found (install gnome-screenshot, grim, spectacle, or GNOME D-Bus Screenshot)."
             )
 
-        rc, _, err = self.run_cmd(cmd, timeout=8.0)
-        if rc != 0 or not tmp_path.exists() or tmp_path.stat().st_size == 0:
+        captured_backend: str | None = None
+        last_err = ""
+        for backend_name, cmd in attempts:
+            rc, _, err = self.run_cmd(cmd, timeout=8.0)
+            if rc == 0 and tmp_path.exists() and tmp_path.stat().st_size > 0:
+                captured_backend = backend_name
+                break
+            if err and err.strip():
+                last_err = f"{backend_name}: {err.strip()}"
+
+        if not captured_backend or not tmp_path.exists() or tmp_path.stat().st_size == 0:
             tmp_path.unlink(missing_ok=True)
-            raise RuntimeError(f"Screen capture failed or was denied by OS portal: {err.strip() or 'no frame'}")
+            raise RuntimeError(
+                f"Screen capture failed or was denied by OS portal ({last_err or 'no frame captured'})."
+            )
+
+        self._last_capture_backend = captured_backend
 
         # Intelligent downscaling for i7-1185G7 / Iris Xe responsiveness
         if max_width < 1920 and importlib.util.find_spec("PIL") is not None:
@@ -1185,7 +1271,97 @@ class AgentState:
             except Exception:
                 pass
 
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
         return tmp_path
+
+    def capture_vision(
+        self,
+        *,
+        mode: str = "full",
+        max_width: int = 1024,
+        include_ocr: bool = True,
+        include_image: bool = True,
+        lang: str = "eng+tam",
+    ) -> dict[str, Any]:
+        """Wayland-safe ephemeral screenshot + active window + optional tesseract OCR."""
+        if mode not in ("full", "window"):
+            raise ValueError("mode must be 'full' or 'window'.")
+        max_width = max(320, min(1920, int(max_width)))
+        if not SAFE_OCR_LANG_RE.match(lang):
+            raise ValueError("Invalid Tesseract language code.")
+
+        acquired = self.exec_semaphore.acquire(blocking=True, timeout=2.0)
+        if not acquired:
+            raise RuntimeError("Local agent vision queue is busy (bounded concurrency limit reached).")
+
+        try:
+            active_window = self._get_active_window_title()
+            tesseract_bin = shutil.which("tesseract")
+            self._last_capture_backend = "screen-capture"
+            try:
+                tmp_path = self._capture_temp_png(mode=mode, max_width=max_width)
+            except RuntimeError as exc:
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "active_window": active_window,
+                    "backend": None,
+                    "ocr_available": bool(tesseract_bin),
+                    "ocr_text": "",
+                    "ocrText": "",
+                    "error": redact_secrets(str(exc)),
+                }
+
+            ocr_text = ""
+            ocr_error: str | None = None
+            raw = b""
+            try:
+                raw = tmp_path.read_bytes()
+                if include_ocr and tesseract_bin:
+                    rc, out, err = self.run_cmd(
+                        ["tesseract", str(tmp_path), "stdout", "-l", lang], timeout=10.0
+                    )
+                    if rc != 0 and lang != "eng":
+                        rc, out, err = self.run_cmd(
+                            ["tesseract", str(tmp_path), "stdout", "-l", "eng"], timeout=10.0
+                        )
+                    if rc == 0:
+                        ocr_text = redact_secrets(out.strip())[:4000]
+                        if ocr_text:
+                            self.cached_ocr_text = ocr_text
+                    else:
+                        ocr_error = redact_secrets((err or "tesseract failed").strip())[:240]
+                elif include_ocr and not tesseract_bin:
+                    ocr_error = "tesseract binary not installed"
+            finally:
+                tmp_path.unlink(missing_ok=True)
+
+            digest = hashlib.sha256(raw).hexdigest()
+            self.last_frame_ts = time.time()
+            self.last_frame_sha256 = digest
+
+            payload: dict[str, Any] = {
+                "ok": True,
+                "verified": True,
+                "active_window": active_window,
+                "backend": getattr(self, "_last_capture_backend", "screen-capture"),
+                "frame_sha256": digest,
+                "ocr_available": bool(tesseract_bin),
+                "ocr_text": ocr_text,
+                "ocrText": ocr_text,
+                "timestamp": int(time.time()),
+            }
+            if ocr_error:
+                payload["ocr_error"] = ocr_error
+            if include_image:
+                b64 = base64.b64encode(raw).decode("ascii")
+                payload["imageDataUrl"] = f"data:image/png;base64,{b64}"
+            return payload
+        finally:
+            self.exec_semaphore.release()
 
     def _find_visible_element_local(self, query: str, role: str = "", intended_action: str = "click") -> dict[str, Any]:
         candidates: list[dict[str, Any]] = []
@@ -1913,6 +2089,34 @@ class AgentState:
                 return {"ok": True, "verified": True, "message": f"Launched application '{app_name}'."}
             raise RuntimeError(f"Application '{app_name}' was not found on PATH or desktop entries.")
 
+        if tool == "open_url":
+            raw_url = str(args.get("url", "")).strip()
+            if not raw_url or len(raw_url) > 512 or re.search(r"[\x00-\x1f\s\"'`<>|;$]", raw_url):
+                raise ValueError("open_url.url contains disallowed characters or whitespace.")
+            parsed_url = urlparse(raw_url)
+            is_loopback = parsed_url.hostname in ("127.0.0.1", "localhost", "::1")
+            if parsed_url.scheme != "https" and not (parsed_url.scheme == "http" and is_loopback):
+                raise ValueError("open_url only allows https:// URLs.")
+            if not parsed_url.netloc:
+                raise ValueError("open_url.url must include a host.")
+            opener = shutil.which("xdg-open") or shutil.which("firefox") or shutil.which("google-chrome") or shutil.which("chromium")
+            if not opener:
+                raise RuntimeError("No browser opener (xdg-open, firefox, google-chrome, or chromium) is installed.")
+            subprocess.Popen([opener, raw_url], shell=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            query = str(args.get("query", "")).strip()
+            msg = (
+                f"Opened YouTube in default browser for '{query}'."
+                if query and "youtube.com" in (parsed_url.hostname or "")
+                else f"Opened URL '{raw_url}' in default browser."
+            )
+            return {
+                "ok": True,
+                "verified": True,
+                "url": raw_url,
+                "opener": Path(opener).name,
+                "message": msg,
+            }
+
         if tool == "find_recent_documents":
             query = str(args.get("query", "")).strip().lower()
             limit = max(1, min(30, int(args.get("limit", 12))))
@@ -2457,7 +2661,9 @@ def make_handler(state: AgentState) -> type[BaseHTTPRequestHandler]:
             ok, origin = self._check_access()
             if not ok:
                 return
-            if self.path == "/v1/health":
+            parsed_url = urlparse(self.path)
+            path = parsed_url.path
+            if path == "/v1/health":
                 sock_status = state._inspect_ydotool_socket()
                 self._send_cors_and_json(
                     HTTPStatus.OK,
@@ -2476,11 +2682,38 @@ def make_handler(state: AgentState) -> type[BaseHTTPRequestHandler]:
                     origin,
                 )
                 return
-            if self.path == "/v1/capabilities":
+            if path == "/v1/capabilities":
                 self._send_cors_and_json(HTTPStatus.OK, state.probe_capabilities(), origin)
                 return
-            if self.path == "/v1/wake-word/status":
+            if path == "/v1/wake-word/status":
                 self._send_cors_and_json(HTTPStatus.OK, state.wake_word.get_status(), origin)
+                return
+            if path in ("/vision/capture", "/v1/vision/capture"):
+                qs = parse_qs(parsed_url.query)
+                mode = (qs.get("mode", ["full"])[0] or "full").strip()
+                lang = (qs.get("lang", ["eng+tam"])[0] or "eng+tam").strip()
+                max_width_raw = qs.get("maxWidth", ["1024"])[0]
+                include_ocr = qs.get("ocr", ["1"])[0].lower() not in ("0", "false", "no")
+                include_image = qs.get("image", ["1"])[0].lower() not in ("0", "false", "no")
+                try:
+                    max_width = int(max_width_raw) if str(max_width_raw).isdigit() else 1024
+                    result = state.capture_vision(
+                        mode=mode,
+                        max_width=max_width,
+                        include_ocr=include_ocr,
+                        include_image=include_image,
+                        lang=lang,
+                    )
+                    status_code = HTTPStatus.OK if result.get("ok") else HTTPStatus.UNPROCESSABLE_ENTITY
+                    self._send_cors_and_json(status_code, result, origin)
+                except ValueError as exc:
+                    self._send_cors_and_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}, origin)
+                except Exception as exc:
+                    self._send_cors_and_json(
+                        HTTPStatus.UNPROCESSABLE_ENTITY,
+                        {"ok": False, "error": redact_secrets(str(exc))},
+                        origin,
+                    )
                 return
             self._send_cors_and_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown endpoint."}, origin)
 
@@ -2488,24 +2721,25 @@ def make_handler(state: AgentState) -> type[BaseHTTPRequestHandler]:
             ok, origin = self._check_access()
             if not ok:
                 return
+            path = urlparse(self.path).path
             try:
                 body = self._read_json_body()
             except Exception as exc:
                 self._send_cors_and_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}, origin)
                 return
 
-            if self.path == "/v1/stop":
+            if path == "/v1/stop":
                 result = state.stop_all(str(body.get("reason", "User Stop")))
                 self._send_cors_and_json(HTTPStatus.OK, result, origin)
                 return
 
-            if self.path == "/v1/wake-word/toggle":
+            if path == "/v1/wake-word/toggle":
                 enabled = bool(body.get("enabled", False))
                 result = state.wake_word.set_enabled(enabled)
                 self._send_cors_and_json(HTTPStatus.OK, result, origin)
                 return
 
-            if self.path == "/v1/wake-word/trigger":
+            if path == "/v1/wake-word/trigger":
                 phrase = str(body.get("phrase", "Hey Ultron")).strip() or "Hey Ultron"
                 ttl_raw = body.get("ttl_seconds", 30.0)
                 ttl = float(ttl_raw) if isinstance(ttl_raw, (int, float)) else 30.0
@@ -2513,7 +2747,34 @@ def make_handler(state: AgentState) -> type[BaseHTTPRequestHandler]:
                 self._send_cors_and_json(HTTPStatus.OK, result, origin)
                 return
 
-            if self.path == "/v1/execute":
+            if path in ("/vision/capture", "/v1/vision/capture"):
+                mode = str(body.get("mode", "full")).strip() or "full"
+                lang = str(body.get("lang", "eng+tam")).strip() or "eng+tam"
+                max_width_raw = body.get("maxWidth", 1024)
+                include_ocr = body.get("include_ocr", True) is not False
+                include_image = body.get("include_image", True) is not False
+                try:
+                    max_width = int(max_width_raw) if isinstance(max_width_raw, (int, float)) else 1024
+                    result = state.capture_vision(
+                        mode=mode,
+                        max_width=max_width,
+                        include_ocr=include_ocr,
+                        include_image=include_image,
+                        lang=lang,
+                    )
+                    status_code = HTTPStatus.OK if result.get("ok") else HTTPStatus.UNPROCESSABLE_ENTITY
+                    self._send_cors_and_json(status_code, result, origin)
+                except ValueError as exc:
+                    self._send_cors_and_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}, origin)
+                except Exception as exc:
+                    self._send_cors_and_json(
+                        HTTPStatus.UNPROCESSABLE_ENTITY,
+                        {"ok": False, "error": redact_secrets(str(exc))},
+                        origin,
+                    )
+                return
+
+            if path == "/v1/execute":
                 tool = str(body.get("tool", "")).strip()
                 args = body.get("args") if isinstance(body.get("args"), dict) else {}
                 try:

@@ -135,3 +135,69 @@ test("Language detection distinguishes English, Tamil script, and Tanglish", () 
   assert.equal(classifyIntent("பயர்பாக்ஸ் திற.").language, "ta-IN");
   assert.equal(classifyIntent("Firefox open pannu.").language, "ta-Latn");
 });
+
+test("YOUTUBE DESKTOP_ACTION: play/open/search YouTube phrases map to open_url without falling back to conversation", () => {
+  const cases: Array<[string, string, string]> = [
+    [
+      "play a tamil song aeroplane from scene in youtube",
+      "https://www.youtube.com/results?search_query=a%20tamil%20song%20aeroplane%20from%20scene",
+      "a tamil song aeroplane from scene",
+    ],
+    [
+      "open youtube and search AR Rahman hits",
+      "https://www.youtube.com/results?search_query=AR%20Rahman%20hits",
+      "AR Rahman hits",
+    ],
+    [
+      "open youtube and play lofi beats",
+      "https://www.youtube.com/results?search_query=lofi%20beats",
+      "lofi beats",
+    ],
+    [
+      "search python asyncio on youtube",
+      "https://www.youtube.com/results?search_query=python%20asyncio",
+      "python asyncio",
+    ],
+    [
+      "youtube la rowdy baby play pannu",
+      "https://www.youtube.com/results?search_query=rowdy%20baby",
+      "rowdy baby",
+    ],
+  ];
+
+  for (const [phrase, expectedUrl, expectedQuery] of cases) {
+    const res = classifyIntent(phrase);
+    assert.equal(res.intent, "desktop_action", `Expected desktop_action for "${phrase}", got ${res.intent}`);
+    assert.equal(res.category, "DESKTOP_ACTION");
+    assert.ok(res.desktopCommand);
+    assert.equal(res.desktopCommand.tool, "open_url");
+    assert.equal(res.desktopCommand.args.url, expectedUrl);
+    assert.equal(res.desktopCommand.args.query, expectedQuery);
+  }
+
+  const bareYoutube = classifyIntent("open youtube");
+  assert.equal(bareYoutube.intent, "desktop_action");
+  assert.equal(bareYoutube.desktopCommand?.tool, "open_url");
+  assert.equal(bareYoutube.desktopCommand?.args.url, "https://www.youtube.com/");
+});
+
+test("Short confirmations ('yes', 'yeah', 'ok', 'aamam') route to pending proposed action when prior turn proposed one", () => {
+  const proposal =
+    "Would you like me to open your default browser to YouTube and search for 'aeroplane from scene'?";
+
+  for (const reply of ["yes", "yeah", "ok", "aamam"]) {
+    const res = classifyIntent(reply, {
+      previousAssistantMessage: proposal,
+      previousUserMessage: "play a tamil song aeroplane from scene in youtube",
+    });
+    assert.equal(res.intent, "desktop_action", `Expected desktop_action for "${reply}"`);
+    assert.equal(res.category, "DESKTOP_ACTION");
+    assert.equal(res.desktopCommand?.tool, "open_url");
+    assert.ok(String(res.desktopCommand?.args.url || "").startsWith("https://www.youtube.com/results?search_query="));
+
+    // Without prior proposal or pending command, bare confirmation remains ordinary conversation
+    const bare = classifyIntent(reply);
+    assert.equal(bare.intent, "conversation", `Expected bare "${reply}" without proposal to remain conversation`);
+  }
+});
+

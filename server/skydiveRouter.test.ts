@@ -1,13 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import express from "express";
-import type { Server } from "node:http";
+import http, { type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createCompanionRuntime } from "./companionRouter.ts";
 import { createSkydiveRouter } from "./skydiveRouter.ts";
 import { AuditLogger } from "./security.ts";
 
-async function createTestServer(): Promise<{ server: Server; base: string }> {
+async function createTestServer(opts?: {
+  visionAgentUrl?: string;
+  visionAgentToken?: string;
+  visionFetchTimeoutMs?: number;
+}): Promise<{ server: Server; base: string }> {
   const auditLogger = new AuditLogger();
   let generation = 1;
   const companion = createCompanionRuntime({
@@ -21,6 +25,9 @@ async function createTestServer(): Promise<{ server: Server; base: string }> {
     companion,
     auditLogger,
     getUserId: () => "test-user",
+    visionAgentUrl: opts?.visionAgentUrl,
+    visionAgentToken: opts?.visionAgentToken,
+    visionFetchTimeoutMs: opts?.visionFetchTimeoutMs,
   });
   const app = express();
   app.use(express.json());
@@ -155,6 +162,194 @@ test("Skydive conversational continuation preserves active_window without error 
     assert.equal(json.needs_confirmation, false);
     assert.ok(json.reply_text.length > 0);
   } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("Skydive include_screen=true fetches local agent /vision/capture OCR & active window and enforces confirmation on sensitive clicks", async () => {
+  let visionHits = 0;
+  const mockAgent = http.createServer((req, res) => {
+    if (req.url?.startsWith("/vision/capture")) {
+      visionHits += 1;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          active_window: "Mozilla Firefox — Checkout",
+          ocr_available: true,
+          ocr_text: "Error 422: Missing tax ID field\n[Submit Order]",
+          imageDataUrl: "data:image/png;base64,iVBORw0KGgo=",
+          frame_sha256: "abc123",
+        }),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => mockAgent.listen(0, "127.0.0.1", () => resolve()));
+  const agentPort = (mockAgent.address() as AddressInfo).port;
+
+  const auditLogger = new AuditLogger();
+  let generation = 1;
+  const companion = createCompanionRuntime({
+    getInterruptGeneration: () => generation,
+    bumpInterruptGeneration: () => ++generation,
+  });
+
+  let capturedStreamArgs: { screenContext?: string; activeWindowHint?: string | null; includeScreenContext?: boolean } | null = null;
+  companion.streamConversation = async (params) => {
+    capturedStreamArgs = {
+      screenContext: params.screenContext,
+      activeWindowHint: params.activeWindowHint,
+      includeScreenContext: params.includeScreenContext,
+    };
+    const msg = `Detected screen error in ${params.activeWindowHint}: ${params.screenContext}`;
+    params.onDelta(msg);
+    return { provider: "nvidia", model: "nvidia/nemotron-3.5-lightning-30b-a3b" };
+  };
+
+  const skydive = createSkydiveRouter({
+    companion,
+    auditLogger,
+    getUserId: () => "test-user",
+    visionAgentUrl: `http://127.0.0.1:${agentPort}`,
+    visionAgentToken: "test-token",
+    visionFetchTimeoutMs: 1500,
+  });
+  const app = express();
+  app.use(express.json());
+  app.use("/v1/companion", companion.router);
+  app.use("/api/skydive", skydive.router);
+  const server = await new Promise<Server>((resolve) => {
+    const s = app.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  try {
+    const res = await fetch(`${base}/api/skydive/command`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        transcript: "read the error in this window",
+        include_screen: true,
+        conversation_id: "sky-vision-1",
+      }),
+    });
+    assert.equal(res.status, 200);
+    const json = (await res.json()) as {
+      ok: boolean;
+      target_app: string;
+      reply_text: string;
+      screen_captured?: boolean;
+      needs_confirmation: boolean;
+      actions_taken: Array<{ tool: string; status: string }>;
+    };
+    assert.equal(json.ok, true);
+    assert.equal(visionHits, 1);
+    assert.equal(json.screen_captured, true);
+    assert.equal(json.target_app, "Mozilla Firefox — Checkout");
+    assert.equal(json.needs_confirmation, false);
+    assert.equal(capturedStreamArgs?.includeScreenContext, true);
+    assert.equal(capturedStreamArgs?.activeWindowHint, "Mozilla Firefox — Checkout");
+    assert.ok(capturedStreamArgs?.screenContext?.includes("Missing tax ID field"));
+    assert.ok(json.actions_taken.some((a) => a.tool === "vision_capture" && a.status === "executed"));
+    assert.ok(json.reply_text.includes("Missing tax ID field"));
+
+    // Sensitive click command with include_screen=true must still require explicit confirmation
+    const clickRes = await fetch(`${base}/api/skydive/command`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        transcript: "click the submit button",
+        include_screen: true,
+        active_window: "Mozilla Firefox — Checkout",
+        conversation_id: "sky-vision-1",
+      }),
+    });
+    assert.equal(clickRes.status, 200);
+    const clickJson = (await clickRes.json()) as {
+      needs_confirmation: boolean;
+      pending_approval?: { tool: string };
+    };
+    assert.equal(clickJson.needs_confirmation, true);
+    assert.equal(clickJson.pending_approval?.tool, "click_element");
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    mockAgent.closeAllConnections?.();
+    await new Promise<void>((resolve) => mockAgent.close(() => resolve()));
+  }
+});
+
+test("Skydive include_screen=true degrades gracefully when local agent is unreachable and /v1/companion/status reports NVIDIA Slot 1 fast", async () => {
+  const closedPort = await new Promise<number>((resolve) => {
+    const tmp = http.createServer();
+    tmp.listen(0, "127.0.0.1", () => {
+      const port = (tmp.address() as AddressInfo).port;
+      tmp.close(() => resolve(port));
+    });
+  });
+
+  const prevNvidia1 = process.env.NVIDIA_API_KEY_1;
+  const prevNvidiaLegacy = process.env["NVIDIABuild-Autogen-11"];
+  const prevGemini = process.env.GEMINI_API_KEY;
+  const prevGoogle = process.env.GOOGLE_API_KEY;
+  process.env.NVIDIA_API_KEY_1 = "nvapi-test-key-0123456789abcdef0123456789";
+  delete process.env["NVIDIABuild-Autogen-11"];
+  delete process.env.GEMINI_API_KEY;
+  delete process.env.GOOGLE_API_KEY;
+
+  const { server, base } = await createTestServer({
+    visionAgentUrl: `http://127.0.0.1:${closedPort}`,
+    visionFetchTimeoutMs: 500,
+  });
+
+  try {
+    const started = Date.now();
+    const statusRes = await fetch(`${base}/v1/companion/status`);
+    assert.equal(statusRes.status, 200);
+    const statusJson = (await statusRes.json()) as {
+      activeProvider: string;
+      nvidia?: { configured: boolean; activeKeySlot: string };
+    };
+    assert.equal(statusJson.nvidia?.configured, true);
+    assert.equal(statusJson.nvidia?.activeKeySlot, "primary");
+    assert.equal(statusJson.activeProvider, "NVIDIA Slot 1");
+    assert.ok(Date.now() - started < 2500);
+
+    const cmdRes = await fetch(`${base}/api/skydive/command`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        transcript: "summarize this window",
+        active_window: "GNOME Terminal",
+        include_screen: true,
+        conversation_id: "sky-offline-screen",
+      }),
+    });
+    assert.equal(cmdRes.status, 200);
+    const cmdJson = (await cmdRes.json()) as {
+      ok: boolean;
+      reply_text: string;
+      screen_captured?: boolean;
+      needs_confirmation: boolean;
+    };
+    assert.equal(cmdJson.ok, true);
+    assert.equal(cmdJson.screen_captured, false);
+    assert.equal(cmdJson.needs_confirmation, false);
+    assert.ok(cmdJson.reply_text.length > 0);
+  } finally {
+    if (prevNvidia1 === undefined) delete process.env.NVIDIA_API_KEY_1;
+    else process.env.NVIDIA_API_KEY_1 = prevNvidia1;
+    if (prevNvidiaLegacy === undefined) delete process.env["NVIDIABuild-Autogen-11"];
+    else process.env["NVIDIABuild-Autogen-11"] = prevNvidiaLegacy;
+    if (prevGemini === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGemini;
+    if (prevGoogle === undefined) delete process.env.GOOGLE_API_KEY;
+    else process.env.GOOGLE_API_KEY = prevGoogle;
     server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

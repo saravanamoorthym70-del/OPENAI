@@ -1,5 +1,12 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { Router, type Request, type Response } from "express";
-import { classifyIntent, detectAutonomousScreenContext } from "./intentRouter.ts";
+import {
+  classifyIntent,
+  detectAutonomousScreenContext,
+  extractProposedActionCommand,
+} from "./intentRouter.ts";
 import { redactSecrets } from "./safety.ts";
 import type { CompanionRuntime } from "./companionRouter.ts";
 import type { OverlayAnnotation } from "../frontend/src/lib/overlayAnnotations.ts";
@@ -25,6 +32,95 @@ export interface SkydiveRouterDeps {
   auditLogger: AuditLogger;
   getUserId: (req: Request) => string;
   recordUltronAction?: (tool: string, args: Record<string, unknown>, result: string, channel?: string) => void;
+  visionAgentUrl?: string;
+  visionAgentToken?: string;
+  visionFetchTimeoutMs?: number;
+}
+
+interface AgentVisionPayload {
+  activeWindow: string | null;
+  ocrText: string;
+  imageDataUrl?: string;
+}
+
+function resolveLocalAgentPairing(deps: SkydiveRouterDeps): { url: string; token: string } {
+  const envUrl = process.env.ULTRON_AGENT_URL?.trim();
+  const envToken = process.env.ULTRON_AGENT_TOKEN?.trim() || "";
+  if (deps.visionAgentUrl || deps.visionAgentToken) {
+    return {
+      url: (deps.visionAgentUrl || envUrl || "http://127.0.0.1:47821").replace(/\/+$/, ""),
+      token: deps.visionAgentToken || envToken,
+    };
+  }
+  if (process.env.ULTRON_DISABLE_PERSISTED_PAIRING !== "1") {
+    try {
+      const cfgPath =
+        process.env.ULTRON_AGENT_CONFIG_PATH?.trim() ||
+        path.join(os.homedir(), ".config", "ultron", "agent-pairing.json");
+      if (fs.existsSync(cfgPath)) {
+        const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf-8")) as { url?: unknown; token?: unknown };
+        const diskUrl = typeof parsed.url === "string" ? parsed.url.trim() : "";
+        const diskToken = typeof parsed.token === "string" ? parsed.token.trim() : "";
+        return {
+          url: (envUrl || diskUrl || "http://127.0.0.1:47821").replace(/\/+$/, ""),
+          token: envToken || diskToken,
+        };
+      }
+    } catch {
+      // Ignore invalid/unreadable pairing config and use default loopback URL
+    }
+  }
+  return {
+    url: (envUrl || "http://127.0.0.1:47821").replace(/\/+$/, ""),
+    token: envToken,
+  };
+}
+
+async function fetchAgentVisionCapture(
+  deps: SkydiveRouterDeps,
+): Promise<AgentVisionPayload | null> {
+  const { url, token } = resolveLocalAgentPairing(deps);
+  const timeoutMs = deps.visionFetchTimeoutMs ?? 3500;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const headers: Record<string, string> = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch(`${url}/vision/capture?image=1&ocr=1`, {
+      method: "GET",
+      headers,
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      ok?: boolean;
+      active_window?: unknown;
+      ocr_text?: unknown;
+      ocrText?: unknown;
+      imageDataUrl?: unknown;
+    };
+    if (!data?.ok) return null;
+    const activeWindow =
+      typeof data.active_window === "string" && data.active_window.trim()
+        ? redactSecrets(data.active_window.trim()).slice(0, 160)
+        : null;
+    const rawOcr =
+      typeof data.ocr_text === "string"
+        ? data.ocr_text
+        : typeof data.ocrText === "string"
+          ? data.ocrText
+          : "";
+    const ocrText = redactSecrets(rawOcr.trim()).slice(0, 2000);
+    const imageDataUrl =
+      typeof data.imageDataUrl === "string" && data.imageDataUrl.startsWith("data:image/")
+        ? data.imageDataUrl
+        : undefined;
+    return { activeWindow, ocrText, imageDataUrl };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 const EXIT_SKYDIVE_RE =
@@ -126,13 +222,19 @@ export function createSkydiveRouter(deps: SkydiveRouterDeps): {
       typeof req.body?.conversation_id === "string" && req.body.conversation_id.trim()
         ? req.body.conversation_id.trim().slice(0, 120)
         : state.conversationId;
+    const previousAssistantMessage =
+      typeof req.body?.previous_assistant_message === "string" && req.body.previous_assistant_message.trim()
+        ? req.body.previous_assistant_message.trim()
+        : undefined;
+    const previousUserMessage =
+      typeof req.body?.previous_user_message === "string" && req.body.previous_user_message.trim()
+        ? req.body.previous_user_message.trim()
+        : undefined;
 
+    const reqActiveWindow =
+      typeof req.body?.active_window === "string" ? req.body.active_window.trim() : "";
     const detectedWindow = await deps.companion.getActiveWindowTitle().catch(() => null);
-    const targetApp =
-      (typeof req.body?.active_window === "string" && req.body.active_window.trim()) ||
-      detectedWindow ||
-      state.activeWindow ||
-      "Active Desktop App";
+    let targetApp = reqActiveWindow || detectedWindow || state.activeWindow || "Active Desktop App";
 
     if (EXIT_SKYDIVE_RE.test(transcript)) {
       state.active = false;
@@ -187,8 +289,12 @@ export function createSkydiveRouter(deps: SkydiveRouterDeps): {
       });
     }
 
-    // 1. Voice confirmation/cancellation ("confirm" / "cancel" / "aamam" / "venda")
-    const voiceApproval = await deps.companion.resolvePendingApprovalByVoice(transcript);
+    // 1. Voice confirmation/cancellation ("confirm" / "cancel" / "yes" / "ok" / "aamam" / "venda")
+    const voiceApproval = await deps.companion.resolvePendingApprovalByVoice(transcript, undefined, {
+      conversationId,
+      previousAssistantMessage,
+      previousUserMessage,
+    });
     if (voiceApproval.matched) {
       actionsTaken.push({
         tool: voiceApproval.tool || "approval_gate",
@@ -212,12 +318,22 @@ export function createSkydiveRouter(deps: SkydiveRouterDeps): {
       });
     }
 
-    const intent = classifyIntent(transcript);
+    const pendingProposedCommand = deps.companion.getPendingProposedAction(conversationId);
+    const intent = classifyIntent(transcript, {
+      previousAssistantMessage,
+      previousUserMessage,
+      pendingProposedCommand,
+    });
 
     // 2. Direct voice desktop action routed into the active app via local agent / safety gate
     if (intent.intent === "desktop_action" || intent.desktopCommand) {
       state.status = "acting";
-      const report = await deps.companion.executeVoiceDesktopCommand(transcript);
+      const report = intent.desktopCommand
+        ? await deps.companion.executeParsedDesktopCommand(intent.desktopCommand, transcript)
+        : await deps.companion.executeVoiceDesktopCommand(transcript);
+      if (pendingProposedCommand && intent.desktopCommand) {
+        deps.companion.clearPendingProposedAction(conversationId);
+      }
       if (report.approvalId) {
         const pending = deps.companion.getPendingApprovals().find((a) => a.id === report.approvalId);
         actionsTaken.push({
@@ -310,14 +426,21 @@ export function createSkydiveRouter(deps: SkydiveRouterDeps): {
       intent.intent === "screen_understanding";
 
     let screenSummary = "";
-    if (shouldObserveScreen && (deps.companion.isLocalAgentConnected() || screenFrame)) {
+    let screenOcr = "";
+    let effectiveScreenFrame = screenFrame;
+    if (shouldObserveScreen && (deps.companion.isLocalAgentConnected() || effectiveScreenFrame)) {
       const observed = await deps.companion.observeScreenContext({
         prompt: transcript,
         language: intent.language,
-        imageDataUrl: screenFrame,
-        includeVision: Boolean(screenFrame) || deps.companion.getScreenStatus().geminiVisionAuthorized,
+        imageDataUrl: effectiveScreenFrame,
+        includeVision: Boolean(effectiveScreenFrame) || deps.companion.getScreenStatus().geminiVisionAuthorized,
       });
       annotations = observed.annotations;
+      if (observed.activeWindow && !reqActiveWindow) {
+        targetApp = observed.activeWindow;
+        state.activeWindow = targetApp;
+      }
+      if (observed.ocrText) screenOcr = observed.ocrText;
       if (observed.hasContext) {
         screenSummary = observed.visionSummary || observed.summary;
         actionsTaken.push({
@@ -330,23 +453,78 @@ export function createSkydiveRouter(deps: SkydiveRouterDeps): {
       }
     }
 
+    if (shouldObserveScreen && !screenSummary) {
+      const captured = await fetchAgentVisionCapture(deps);
+      if (captured) {
+        if (captured.activeWindow && !reqActiveWindow) {
+          targetApp = captured.activeWindow;
+          state.activeWindow = targetApp;
+        }
+        if (captured.ocrText) {
+          screenOcr = captured.ocrText;
+        }
+        if (captured.imageDataUrl) {
+          effectiveScreenFrame = captured.imageDataUrl;
+          const observed = await deps.companion.observeScreenContext({
+            prompt: transcript,
+            language: intent.language,
+            imageDataUrl: captured.imageDataUrl,
+            includeVision: true,
+          }).catch(() => null);
+          if (observed) {
+            annotations = observed.annotations;
+            if (observed.visionSummary) {
+              screenSummary = observed.visionSummary;
+            }
+          }
+        }
+        if (!screenSummary) {
+          const parts = [
+            captured.activeWindow ? `Active window: ${captured.activeWindow}` : "",
+            captured.ocrText ? `Visible OCR: ${captured.ocrText.slice(0, 500)}` : "Live desktop frame captured",
+          ].filter(Boolean);
+          screenSummary = parts.join(" | ");
+        } else if (captured.ocrText && !screenSummary.includes(captured.ocrText.slice(0, 40))) {
+          screenSummary = `${screenSummary} | Visible OCR: ${captured.ocrText.slice(0, 360)}`;
+        }
+        actionsTaken.push({
+          tool: "vision_capture",
+          status: "executed",
+          detail: captured.activeWindow
+            ? `Captured Wayland screen & OCR from ${captured.activeWindow}`
+            : "Captured Wayland screen & OCR context",
+        });
+      }
+    }
+
     let replyText = "";
-    const contextPrefix = `[Skydive Floating Overlay · Active App: ${targetApp}${screenSummary ? ` · Screen: ${screenSummary.slice(0, 600)}` : ""}]`;
-    const outcome = await deps.companion.streamConversation({
-      messages: [
-        {
-          role: "user",
-          content: `${contextPrefix}\nRespond concisely in 1-3 spoken sentences ready for voice playback.\n\n${transcript}`,
+    let outcome: { provider: string; model: string; interrupted?: boolean } = {
+      provider: "unconfigured",
+      model: "none",
+    };
+    const conciseScreen = screenSummary ? screenSummary.slice(0, 700) : "";
+    const contextPrefix = `[Skydive Floating Overlay · Active App: ${targetApp}${conciseScreen ? ` · Screen: ${conciseScreen}` : ""}]`;
+    try {
+      outcome = await deps.companion.streamConversation({
+        messages: [
+          {
+            role: "user",
+            content: `${contextPrefix}\nRespond concisely in 1-3 spoken sentences ready for voice playback.\n\n${transcript}`,
+          },
+        ],
+        language: intent.language,
+        includeScreenContext: Boolean(screenSummary),
+        allowLocalContext: Boolean(screenSummary) || deps.companion.isLocalAgentConnected(),
+        activeWindowHint: targetApp,
+        screenContext: screenOcr || conciseScreen || undefined,
+        onDelta: (delta) => {
+          replyText += delta;
         },
-      ],
-      language: intent.language,
-      includeScreenContext: Boolean(screenSummary),
-      allowLocalContext: Boolean(screenSummary) || deps.companion.isLocalAgentConnected(),
-      activeWindowHint: targetApp,
-      onDelta: (delta) => {
-        replyText += delta;
-      },
-    });
+      });
+    } catch (err) {
+      const msg = redactSecrets(err instanceof Error ? err.message : String(err));
+      console.warn(`[skydive] streamConversation failed gracefully (${targetApp}): ${msg}`);
+    }
 
     if (!replyText.trim() && !outcome.interrupted) {
       if (screenSummary) {
@@ -355,8 +533,13 @@ export function createSkydiveRouter(deps: SkydiveRouterDeps): {
         const activeAi = await deps.companion.getActiveAiProvider();
         replyText =
           `Heard "${transcript.slice(0, 120)}" for ${targetApp}, ` +
-          `but no live AI provider is configured right now (local Ollama checked at ${activeAi.ollamaBaseUrl}).`;
+          `but no live AI provider answered right now (checked ${activeAi.activeProvider}).`;
       }
+    }
+
+    const proposedAction = extractProposedActionCommand(replyText, transcript);
+    if (proposedAction) {
+      deps.companion.setPendingProposedAction(conversationId, proposedAction);
     }
 
     deps.auditLogger.record({
@@ -376,6 +559,7 @@ export function createSkydiveRouter(deps: SkydiveRouterDeps): {
       actions_taken: actionsTaken,
       target_app: targetApp,
       needs_confirmation: false,
+      screen_captured: Boolean(screenSummary),
       annotations,
       stage: "completed",
     });
