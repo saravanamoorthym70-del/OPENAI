@@ -15,6 +15,7 @@
   "dependencies": {
     "@google/genai": "^3.11.1",
     "express": "^5.1.0",
+    "three": "0.170.0",
     "tsx": "^4.19.3"
   },
   "devDependencies": {

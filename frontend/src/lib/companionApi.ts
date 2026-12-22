@@ -493,16 +493,143 @@ export interface VoiceCommandExecutionReport {
   error?: string;
   session?: DesktopSessionSnapshot;
   approvals?: ApprovalRecord[];
+  task_id?: string | null;
+  routing_target?: string;
+  unified?: UnifiedVoiceResponse;
+}
+
+export interface UnifiedVoiceContext {
+  conversationId: string;
+  userId: string;
+  currentTaskId: string | null;
+  activeUaeExecution: {
+    taskId: string;
+    status: string;
+    progress: number;
+    currentStepLabel: string | null;
+  } | null;
+  pendingApproval: {
+    source: 'uae' | 'desktop';
+    taskId?: string;
+    approvalId: string;
+    toolId: string;
+    scope: string;
+    reason: string;
+  } | null;
+  lastFailure: {
+    taskId: string;
+    category: string;
+    summary: string;
+    ts: number;
+  } | null;
+  lastRecoveryResult: {
+    taskId: string;
+    outcome: string;
+    detail: string;
+    ts: number;
+  } | null;
+  currentApplicationContext: string | null;
+  interactionMode: 'voice' | 'text' | 'companion' | 'skydive';
+  languagePreference: 'en-IN' | 'ta-IN' | 'ta-Latn';
+  updatedAt: number;
+}
+
+export interface UnifiedVoiceResponse {
+  ok: boolean;
+  recognized_text: string;
+  detected_language: 'en-IN' | 'ta-IN' | 'ta-Latn';
+  detected_intent: string;
+  routing_target: 'conversation' | 'uae' | 'desktop' | 'reliability' | 'approval' | 'interrupt' | 'clarification';
+  task_id: string | null;
+  execution_status: string;
+  permission_status: 'allowed' | 'not_required' | 'approval_required' | 'approved' | 'rejected' | 'denied';
+  verification_status: 'verified' | 'failed' | 'unverified' | 'pending' | 'not_applicable';
+  spoken_response: string;
+  conversationId: string;
+  context: UnifiedVoiceContext;
+  stop_speech?: boolean;
+  duplicate?: boolean;
+  suppressedReason?: string;
+  plan?: Array<{ id: string; toolId: string; label: string; status: string; progress?: number }>;
+  pendingApprovals?: Array<{ id: string; taskId: string; stepId: string; toolId: string; scope: string; reason: string; status: string }>;
+  provider?: string;
+}
+
+export async function sendUnifiedVoiceTurn(
+  payload: {
+    transcript: string;
+    conversationId?: string;
+    interactionMode?: 'voice' | 'text' | 'companion' | 'skydive';
+    language?: CompanionLanguage;
+  },
+  signal?: AbortSignal,
+): Promise<UnifiedVoiceResponse> {
+  const res = await companionFetch('/v1/voice/turn', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal,
+  });
+  if (!res.ok) {
+    throw new Error(`Unified voice turn failed (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function fetchUnifiedVoiceContext(conversationId?: string): Promise<UnifiedVoiceContext> {
+  const qs = conversationId ? `?conversationId=${encodeURIComponent(conversationId)}` : '';
+  const res = await companionFetch(`/v1/voice/context${qs}`);
+  if (!res.ok) throw new Error(`Voice context fetch failed (${res.status})`);
+  const data = (await res.json()) as { context: UnifiedVoiceContext };
+  return data.context;
+}
+
+export async function interruptUnifiedVoice(reason = 'User interrupted task'): Promise<{ ok: boolean; stoppedTasks: number }> {
+  const res = await companionFetch('/v1/voice/interrupt', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ reason }),
+  });
+  if (!res.ok) throw new Error(`Voice interrupt failed (${res.status})`);
+  return res.json();
+}
+
+export async function emergencyStopUnifiedVoice(reason = 'Emergency stop'): Promise<{ ok: boolean; stoppedTasks: number; cancelledJobs: number }> {
+  const res = await companionFetch('/v1/voice/stop-all', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ reason }),
+  });
+  if (!res.ok) throw new Error(`Emergency voice stop failed (${res.status})`);
+  return res.json();
+}
+
+export async function decideUaeVoiceApproval(
+  taskId: string,
+  approvalId: string,
+  decision: 'approve' | 'reject',
+): Promise<{ ok: boolean; task?: { taskId: string; status: string; summary: string } }> {
+  const res = await companionFetch(`/v1/uae/tasks/${encodeURIComponent(taskId)}/approve`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ approvalId, decision }),
+  });
+  return res.json();
 }
 
 export async function executeCompanionVoiceCommand(
   command: string,
   signal?: AbortSignal,
+  options?: { conversationId?: string; language?: CompanionLanguage },
 ): Promise<VoiceCommandExecutionReport> {
   const res = await companionFetch('/v1/companion/voice-command', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ command }),
+    body: JSON.stringify({
+      command,
+      ...(options?.conversationId ? { conversationId: options.conversationId } : {}),
+      ...(options?.language ? { language: options.language } : {}),
+    }),
     signal,
   });
   if (!res.ok) {
@@ -567,6 +694,7 @@ export async function* streamCompanionChat(
     messages: Array<{ role: 'user' | 'assistant'; content: string }>;
     language: CompanionLanguage;
     provider: 'auto' | 'gemini' | 'ollama';
+    conversationId?: string;
     screenFrameDataUrl?: string;
     ocrText?: string;
     accessibilitySummary?: string;
@@ -574,7 +702,15 @@ export async function* streamCompanionChat(
     geminiVisionAuthorized?: boolean;
   },
   signal: AbortSignal,
-): AsyncGenerator<{ delta?: string; done?: boolean; provider?: string; error?: string; interrupted?: boolean }> {
+): AsyncGenerator<{
+  delta?: string;
+  done?: boolean;
+  provider?: string;
+  error?: string;
+  interrupted?: boolean;
+  uaeHandoff?: boolean;
+  unified?: UnifiedVoiceResponse;
+}> {
   const res = await companionFetch('/v1/companion/chat/stream', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -605,6 +741,8 @@ export async function* streamCompanionChat(
             provider?: string;
             error?: string;
             interrupted?: boolean;
+            uaeHandoff?: boolean;
+            unified?: UnifiedVoiceResponse;
           };
           yield parsed;
         } catch {
@@ -616,3 +754,4 @@ export async function* streamCompanionChat(
     reader.releaseLock();
   }
 }
+

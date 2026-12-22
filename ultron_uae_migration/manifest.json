@@ -1,0 +1,28 @@
+{
+  "name": "ultron-uae-migration",
+  "version": "1.0.0",
+  "additive": true,
+  "requires": "ultron-autonomous-control-migration >= 1.1.0",
+  "protected_paths_excluded": [
+    "src/ultron/",
+    "src/ultron/server/linux_desktop_control.py",
+    "scripts/start-ultron-linux.sh",
+    "openultron-ydotoold.service",
+    ".env",
+    "~/.config/ultron/secrets.env"
+  ],
+  "files": [
+    "server.ts",
+    "server/universalToolRegistry.ts",
+    "server/universalActionEngine.ts",
+    "server/uaeRouter.ts",
+    "frontend/src/lib/uaeApi.ts",
+    "frontend/src/pages/UniversalActionCenterPage.tsx",
+    "frontend/src/App.tsx",
+    "frontend/src/components/Sidebar/Sidebar.tsx"
+  ],
+  "tests": [
+    "server/universalActionEngine.test.ts",
+    "frontend/src/lib/uaeApi.test.ts"
+  ]
+}

@@ -300,6 +300,7 @@ export function SettingsPage() {
   }, []);
   const switchAvatar = (look: string) => {
     setAvatar(look);
+    try { localStorage.setItem('ultron.look', look === 'humanoid' ? 'humanoid' : 'orb'); } catch { /* ignore */ }
     fetch(`/v1/ultron/sentinel?on=${look === 'humanoid'}`, { method: 'POST', headers: authHeaders() }).catch(() => {});
     showSaved();
   };

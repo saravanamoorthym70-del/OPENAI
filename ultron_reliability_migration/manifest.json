@@ -1,0 +1,28 @@
+{
+  "package": "ultron-reliability-migration",
+  "version": "1.0.0",
+  "phase": "Real-World Reliability & Self-Healing System (RRS)",
+  "mode": "additive",
+  "files": [
+    "server.ts",
+    "server/reliabilityEngine.ts",
+    "server/reliabilityRouter.ts",
+    "server/safety.ts",
+    "frontend/src/lib/reliabilityApi.ts",
+    "frontend/src/pages/ReliabilityCenterPage.tsx",
+    "frontend/src/App.tsx",
+    "frontend/src/components/Sidebar/Sidebar.tsx"
+  ],
+  "tests": [
+    "server/reliabilityEngine.test.ts",
+    "frontend/src/lib/reliabilityApi.test.ts"
+  ],
+  "protected_paths_excluded": [
+    "src/ultron/",
+    "src/ultron/server/linux_desktop_control.py",
+    "scripts/start-ultron-linux.sh",
+    "openultron-ydotoold.service",
+    ".env",
+    "~/.config/ultron/secrets.env"
+  ]
+}

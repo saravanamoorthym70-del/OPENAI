@@ -509,6 +509,58 @@ function matchMixedTask(
     }
   }
 
+  // Pattern 6: Cross-app YouTube + VS Code / notes / file creation
+  if (/\byoutube\b/i.test(lower) && /\b(?:vs\s*code|vscode|notes?|file)\b/i.test(lower)) {
+    const createNotes = /\b(?:create|write|make|save)\b/i.test(lower);
+    return makeClassification({
+      intent: "mixed_task",
+      confidence: 0.93,
+      reason: "Multi-step cross-app YouTube + editor/notes workflow.",
+      language,
+      planSteps: [
+        { id: "step_1", kind: "desktop", description: "Open YouTube search results" },
+        { id: "step_2", kind: "screen", description: "Observe YouTube results" },
+        { id: "step_3", kind: "desktop", description: "Open VS Code" },
+        ...(createNotes
+          ? [{ id: "step_4", kind: "desktop" as const, description: "Create notes file", requiresConfirmation: true }]
+          : []),
+      ],
+    });
+  }
+
+  // Pattern 7: Tanglish compound workflow ("En project open panni tests run pannu")
+  if (/\bproject\s+open\s+panni\b/i.test(lower) && /\btests?\b/i.test(lower)) {
+    return makeClassification({
+      intent: "mixed_task",
+      confidence: 0.91,
+      reason: "Tanglish multi-step project inspection and test execution.",
+      language,
+      planSteps: [
+        { id: "step_1", kind: "ai", description: "Inspect project status and workspace files" },
+        { id: "step_2", kind: "desktop", description: "Run project tests" },
+      ],
+    });
+  }
+
+  // Pattern 8: Multi-step project/file discovery + test/report/create action
+  if (
+    (/\b(?:python\s+files|workspace|project|repo(?:sitory)?)\b/i.test(lower) &&
+      /\b(?:and|then|,)\s+(?:generate|create|write|run|explain|summarize|check|list)\b/i.test(lower) &&
+      /\b(?:tests?|lint|build|report|dependencies|imports?|notes?|memory)\b/i.test(lower)) ||
+    /\bcheck\s+(?:system\s+)?(?:stats|memory)\s+(?:and|then)\s+(?:list|check|open|save)\b/i.test(lower)
+  ) {
+    return makeClassification({
+      intent: "mixed_task",
+      confidence: 0.89,
+      reason: "Multi-step workspace/system workflow suitable for UAE orchestration.",
+      language,
+      planSteps: [
+        { id: "step_1", kind: "ai", description: "Gather workspace or system context" },
+        { id: "step_2", kind: "ai", description: "Execute follow-up analysis, test, or output step" },
+      ],
+    });
+  }
+
   return null;
 }
 

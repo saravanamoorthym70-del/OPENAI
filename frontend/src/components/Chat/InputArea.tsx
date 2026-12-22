@@ -654,11 +654,13 @@ export function InputArea() {
 
       if (intent.kind === 'look') {
         if (!fromVoice) setInput('');
-        fetch(`/v1/ultron/sentinel?on=${intent.look === 'humanoid'}`, {
+        try { localStorage.setItem('ultron.look', intent.look); } catch { /* ignore */ }
+        void fetch(`/v1/ultron/sentinel?on=${intent.look === 'humanoid'}`, {
           method: 'POST',
           headers: authHeaders(),
-        }).catch(() => undefined);
-        navigate('/ultron');
+        })
+          .catch(() => undefined)
+          .finally(() => navigate('/ultron'));
         return;
       }
 

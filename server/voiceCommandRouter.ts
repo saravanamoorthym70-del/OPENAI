@@ -830,6 +830,157 @@ export function parseDesktopVoiceCommand(rawInput: string): ParsedDesktopVoiceCo
     return makeParsed("find_recent_documents", { query, limit: 10 }, `List recent documents${query ? ` matching "${query}"` : ""}`);
   }
 
+  // 9c. Autonomous Linux System, File & Controlled Terminal Control (EN / Tamil / Tanglish)
+  // Level 1: Installed applications
+  if (
+    /\b(?:check\s+which\s+applications?\s+are\s+installed|which\s+(?:apps?|applications?)\s+are\s+installed|list\s+installed\s+(?:apps?|applications?)|show\s+installed\s+(?:apps?|applications?)|get\s+installed\s+(?:apps?|applications?)|installed\s+(?:apps?|applications?)\s+(?:kaatu|kaatunga|sollu|sollunga|list))\b/i.test(lower) ||
+    /நிறுவப்பட்ட\s*(?:செயலி(?:கள்|களை|கை)?|ஆப்கள்|ஆப்களை|பயன்பாடுகள்|பயன்பாடுகளை)/.test(text)
+  ) {
+    return makeParsed("get_installed_apps", {}, "List installed Linux desktop applications");
+  }
+
+  // Level 1: Running processes
+  if (
+    /\b(?:show|list|get|check|what\s+are)\s+(?:the\s+|all\s+)?(?:running\s+)?processes\b/i.test(lower) ||
+    /\b(?:running\s+)?processes\s+(?:kaatu|kaatunga|sollu|sollunga|list\s+pannu)\b/i.test(lower) ||
+    /(?:இயங்கும்\s*)?செயல்முறை(?:கள்|களை)?/.test(text)
+  ) {
+    return makeParsed("list_processes", {}, "List running Linux processes");
+  }
+
+  // Level 1: Services
+  if (
+    /\b(?:show|list|get|check|what\s+are)\s+(?:the\s+|all\s+|running\s+)?(?:systemd\s+|system\s+|user\s+)?services\b/i.test(lower) ||
+    /\bservices\s+(?:kaatu|kaatunga|sollu|sollunga|list\s+pannu|status\s+sollu)\b/i.test(lower) ||
+    /(?:சிஸ்டம்\s*)?சேவை(?:கள்|களை)?/.test(text)
+  ) {
+    const scope = /\buser\s+services\b/i.test(lower) ? "user" : "system";
+    return makeParsed("list_services", { scope }, `List ${scope} systemd services`);
+  }
+
+  // Level 1: Directory listing ("open my Documents folder", "list directory src", "Documents folder open pannu")
+  const tamilDirMatch = text.match(/^(?:என்\s+)?["']?([A-Za-z0-9_./~-]+|ஆவணங்கள்|டெஸ்க்டாப்|பதிவிறக்கங்கள்)["']?\s*(?:கோப்புறையை|ஃபோல்டரை|கோப்புறை)\s*(?:திற|காட்டு|பார்)$/);
+  if (tamilDirMatch?.[1]) {
+    const raw = tamilDirMatch[1].trim();
+    const mapped =
+      raw === "ஆவணங்கள்"
+        ? "Documents"
+        : raw === "டெஸ்க்டாப்"
+          ? "Desktop"
+          : raw === "பதிவிறக்கங்கள்"
+            ? "Downloads"
+            : raw;
+    return makeParsed("list_directory", { path: mapped }, `List directory "${mapped}"`);
+  }
+  const tanglishDirMatch = text.match(/^(?:please\s+)?(?:en\s+)?["']?([A-Za-z0-9_./~-]+)["']?\s+(?:folder|directory)\s+(?:open\s+pannu|open\s+pannunga|kaatu|kaatunga|list\s+pannu)$/i)
+    || text.match(/^(?:please\s+)?["']?([A-Za-z0-9_./~-]+)["']?\s+la\s+enna\s+files?\s+irukku$/i);
+  if (tanglishDirMatch?.[1]) {
+    const target = tanglishDirMatch[1].trim();
+    return makeParsed("list_directory", { path: target }, `List directory "${target}"`);
+  }
+  const enDirMatch = text.match(/^(?:please\s+)?(?:open|list|show|browse)\s+(?:my\s+|the\s+)?["']?([A-Za-z0-9_./~-]+)["']?\s+(?:folder|directory)$/i)
+    || text.match(/^(?:please\s+)?(?:list\s+directory|list\s+folder|ls)\s+["']?([A-Za-z0-9_./~-]+)["']?$/i);
+  if (enDirMatch?.[1]) {
+    const target = enDirMatch[1].trim();
+    return makeParsed("list_directory", { path: target }, `List directory "${target}"`);
+  }
+
+  // Level 1: File search by extension ("find all Python files in ...")
+  const extAliases: Record<string, string> = {
+    python: "py",
+    py: "py",
+    typescript: "ts",
+    ts: "ts",
+    tsx: "tsx",
+    javascript: "js",
+    js: "js",
+    markdown: "md",
+    md: "md",
+    json: "json",
+    shell: "sh",
+    bash: "sh",
+    pdf: "pdf",
+    text: "txt",
+    txt: "txt",
+  };
+  const findExtMatch = text.match(
+    /^(?:please\s+)?(?:find|search(?:\s+for)?|list|show)\s+(?:all\s+|my\s+)?(python|py|typescript|ts|tsx|javascript|js|markdown|md|json|shell|bash|pdf|text|txt)\s+files?(?:\s+(?:in|inside|under)\s+(?:my\s+|the\s+)?["']?([A-Za-z0-9_./~-]+)["']?)?$/i,
+  );
+  if (findExtMatch?.[1]) {
+    const ext = extAliases[findExtMatch[1].toLowerCase()] || findExtMatch[1].toLowerCase();
+    const searchPath = findExtMatch[2]?.trim();
+    return makeParsed(
+      "search_files",
+      { extension: ext, ...(searchPath ? { path: searchPath } : {}) },
+      `Search for .${ext} files${searchPath ? ` in "${searchPath}"` : ""}`,
+    );
+  }
+  const tanglishSearchExt = text.match(
+    /^(?:please\s+)?(?:ella\s+)?(python|py|typescript|ts|javascript|js|markdown|md|json|pdf|txt)\s+files?\s+(?:thedu|thedunga|search\s+pannu|kaatu)$/i,
+  );
+  if (tanglishSearchExt?.[1]) {
+    const ext = extAliases[tanglishSearchExt[1].toLowerCase()] || tanglishSearchExt[1].toLowerCase();
+    return makeParsed("search_files", { extension: ext }, `Search for .${ext} files`);
+  }
+  if (/எல்லா\s*(?:Python|பைதான்)\s*கோப்பு.*தேடு/i.test(text)) {
+    return makeParsed("search_files", { extension: "py" }, "Search for .py files");
+  }
+
+  // Level 2: Create directory ("create a folder named experiments", "make directory experiments")
+  const tamilMkdirMatch = text.match(/["']?([A-Za-z0-9_./~-]+)["']?\s*(?:என்ற\s*)?(?:கோப்புறையை|ஃபோல்டரை|கோப்புறை)\s*(?:உருவாக்கு|உருவாக்குங்கள்|செய்)$/);
+  if (tamilMkdirMatch?.[1]) {
+    const target = tamilMkdirMatch[1].trim();
+    return makeParsed("make_directory", { path: target, parents: true }, `Create directory "${target}"`, true);
+  }
+  const tanglishMkdirMatch = text.match(/^(?:please\s+)?["']?([A-Za-z0-9_./~-]+)["']?\s+(?:folder|directory)\s+(?:create\s+pannu|create\s+pannunga|uruvakku)$/i);
+  if (tanglishMkdirMatch?.[1]) {
+    const target = tanglishMkdirMatch[1].trim();
+    return makeParsed("make_directory", { path: target, parents: true }, `Create directory "${target}"`, true);
+  }
+  const enMkdirMatch = text.match(
+    /^(?:please\s+)?(?:create|make|new)\s+(?:a\s+|the\s+)?(?:folder|directory)(?:\s+named|\s+called)?\s+["']?([A-Za-z0-9_./~-]+)["']?$/i,
+  ) || text.match(/^(?:please\s+)?mkdir\s+(?:-p\s+)?["']?([A-Za-z0-9_./~-]+)["']?$/i);
+  if (enMkdirMatch?.[1]) {
+    const target = enMkdirMatch[1].trim();
+    return makeParsed("make_directory", { path: target, parents: true }, `Create directory "${target}"`, true);
+  }
+
+  // Level 2: Copy file ("copy notes.txt to backup.txt", "copy file a.txt to b.txt")
+  const tamilCopyMatch = text.match(/^["']?([A-Za-z0-9_./~-]+)["']?\s*ஐ\s*["']?([A-Za-z0-9_./~-]+)["']?\s*(?:க்கு|இல்)\s*(?:நகலெடு|காப்பி\s*செய்)$/);
+  if (tamilCopyMatch?.[1] && tamilCopyMatch?.[2]) {
+    const source = tamilCopyMatch[1].trim();
+    const destination = tamilCopyMatch[2].trim();
+    return makeParsed("copy_file", { source, destination, overwrite: false }, `Copy "${source}" to "${destination}"`, true);
+  }
+  const tanglishCopyMatch = text.match(/^(?:please\s+)?["']?([A-Za-z0-9_./~-]+)["']?\s+(?:ah|ai|a)\s+["']?([A-Za-z0-9_./~-]+)["']?\s+(?:ku|ukku)\s+copy\s+(?:pannu|pannunga)$/i);
+  if (tanglishCopyMatch?.[1] && tanglishCopyMatch?.[2]) {
+    const source = tanglishCopyMatch[1].trim();
+    const destination = tanglishCopyMatch[2].trim();
+    return makeParsed("copy_file", { source, destination, overwrite: false }, `Copy "${source}" to "${destination}"`, true);
+  }
+  const enCopyFileMatch = text.match(
+    /^(?:please\s+)?copy\s+(?:the\s+)?(?:file|document)?\s*["']?([A-Za-z0-9_./~-]+\.[A-Za-z0-9]+|[A-Za-z0-9_./~-]+\/[A-Za-z0-9_.-]+)["']?\s+to\s+["']?([A-Za-z0-9_./~-]+)["']?$/i,
+  );
+  if (enCopyFileMatch?.[1] && enCopyFileMatch?.[2] && !/^clipboard$/i.test(enCopyFileMatch[2])) {
+    const source = enCopyFileMatch[1].trim();
+    const destination = enCopyFileMatch[2].trim();
+    return makeParsed("copy_file", { source, destination, overwrite: false }, `Copy "${source}" to "${destination}"`, true);
+  }
+
+  // Level 2: Install package / dev dependency ("install dev dependency lodash", "install package jq")
+  const installPkgMatch = text.match(
+    /^(?:please\s+)?install\s+(?:the\s+)?(?:dev\s+dependency|dependency|package|npm\s+package|apt\s+package)\s+["']?([a-z0-9][a-z0-9+.-]{0,80})["']?$/i,
+  );
+  if (installPkgMatch?.[1]) {
+    const pkg = installPkgMatch[1].trim().toLowerCase();
+    return makeParsed("install_package", { packageName: pkg }, `Install package "${pkg}"`, true);
+  }
+
+  // Controlled terminal tests shortcut ("run the ULTRON tests", "run npm test")
+  if (/\b(?:run|execute)\s+(?:the\s+)?ultron\s+tests?\b/i.test(lower) || /^(?:please\s+)?run\s+npm\s+test$/i.test(lower)) {
+    return makeParsed("run_terminal_command", { command: "npm", args: ["test"] }, "Run the ULTRON test suite", true);
+  }
+
   // 10. Open Applications (Tamil / Tanglish / English)
   if (/பயர்பாக்ஸ்\s*திற/.test(text)) {
     return makeParsed("open_application", { app: "firefox" }, 'Launch Linux application "firefox"');
@@ -959,6 +1110,8 @@ export function parseVoiceApprovalDecision(rawText: string): VoiceApprovalDecisi
   const cleaned = trimmed
     .replace(VOICE_APPROVAL_LEADING_RE, "")
     .replace(VOICE_APPROVAL_TRAILING_RE, "")
+    .replace(/,/g, " ")
+    .replace(/\s+/g, " ")
     .trim();
 
   if (!cleaned) return null;
@@ -971,4 +1124,78 @@ export function parseVoiceApprovalDecision(rawText: string): VoiceApprovalDecisi
   }
   return null;
 }
+
+export { parseReliabilityVoiceCommand, type ReliabilityVoiceAction } from "./reliabilityEngine.ts";
+
+export function normalizeVoiceTranscript(rawText: string): string {
+  if (typeof rawText !== "string") return "";
+  return rawText
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^(?:(?:hey|ok(?:ay)?|hi)\s+)?ultron[,\s:!-]+/i, "")
+    .trim();
+}
+
+export type VoiceControlCommand =
+  | { kind: "stop_speech" }
+  | { kind: "stop_all" }
+  | { kind: "stop_task" }
+  | { kind: "pause_task" }
+  | { kind: "resume_task" }
+  | null;
+
+export function parseVoiceControlCommand(rawText: string): VoiceControlCommand {
+  const cleaned = normalizeVoiceTranscript(rawText).replace(/[.?!]+$/, "").trim();
+  const lower = cleaned.toLowerCase();
+  if (!cleaned) return null;
+
+  if (
+    /^(?:stop\s+(?:speaking|talking|reading|tts|audio|voice|speech)|be\s+quiet|shut\s+up|quiet\s+please|mute\s+(?:voice|speech)|pesadhe|pesatha|பேசாதே|சத்தம்\s*நிறுத்து)$/i.test(
+      lower,
+    ) ||
+    /பேசாதே|வாய்ஸ்\s*நிறுத்து/.test(cleaned)
+  ) {
+    return { kind: "stop_speech" };
+  }
+
+  if (
+    /^(?:stop\s+everything|emergency\s+stop|abort\s+all|cancel\s+all|stop\s+all(?:\s+tasks?)?|ellam\s+stop\s+pannu|எல்லாவற்றையும்\s*நிறுத்து)$/i.test(
+      lower,
+    ) ||
+    /எல்லாவற்றையும்\s*நிறுத்து/.test(cleaned)
+  ) {
+    return { kind: "stop_all" };
+  }
+
+  if (
+    /^(?:stop(?:\s+(?:the\s+)?(?:current|active)\s+task|\s+task)?|cancel(?:\s+(?:the\s+)?(?:current|active)\s+task|\s+task)?|abort(?:\s+(?:the\s+)?(?:current|active)\s+task|\s+task)?|niruthu|stop\s+pannu|நடக்கிற\s*வேலையை\s*நிறுத்து|வேலையை\s*நிறுத்து|நிறுத்து)$/i.test(
+      lower,
+    ) ||
+    /^(?:நடக்கிற\s*வேலையை\s*நிறுத்து|வேலையை\s*நிறுத்து|நிறுத்து)$/.test(cleaned)
+  ) {
+    return { kind: "stop_task" };
+  }
+
+  if (
+    /^(?:pause(?:\s+(?:the\s+)?(?:current|active)\s+task|\s+task)?|hold\s+task|pause\s+pannu|நிறுத்தி\s*வை)$/i.test(
+      lower,
+    ) ||
+    /நிறுத்தி\s*வை/.test(cleaned)
+  ) {
+    return { kind: "pause_task" };
+  }
+
+  if (
+    /^(?:resume(?:\s+(?:the\s+)?(?:current|active|paused)\s+task|\s+task)?|continue(?:\s+(?:the\s+)?task)?|thodaru|continue\s+pannu|தொடர்)$/i.test(
+      lower,
+    ) ||
+    /^(?:தொடர்|தொடருங்கள்)$/.test(cleaned)
+  ) {
+    return { kind: "resume_task" };
+  }
+
+  return null;
+}
+
 

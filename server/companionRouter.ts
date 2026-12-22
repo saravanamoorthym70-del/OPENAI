@@ -44,12 +44,15 @@ import {
 } from "./desktopEngine.ts";
 import {
   parseDesktopVoiceCommand,
+  parseReliabilityVoiceCommand,
   parseVoiceApprovalDecision,
+  parseVoiceControlCommand,
   type ExecutionStage,
   type ParsedDesktopVoiceCommand,
   type VoiceApprovalDecision,
 } from "./voiceCommandRouter.ts";
-import { extractProposedActionCommand } from "./intentRouter.ts";
+import { extractProposedActionCommand, type DetectedLanguage } from "./intentRouter.ts";
+import type { VoiceIntelligenceBridge } from "./voiceIntelligenceBridge.ts";
 import {
   controlsPercentToOverlayAnnotations,
   DEFAULT_OVERLAY_DURATION_MS,
@@ -177,6 +180,7 @@ export interface CompanionRuntime {
     args?: Record<string, unknown>;
     label?: string;
   }>;
+  setVoiceBridge: (bridge: VoiceIntelligenceBridge) => void;
   getActiveWindowTitle: () => Promise<string | null>;
 }
 
@@ -246,6 +250,7 @@ export interface CompanionRouterDeps {
   getInterruptGeneration: () => number;
   bumpInterruptGeneration: () => number;
   recordUltronAction: (tool: string, args: Record<string, unknown>, result: string, channel?: string) => void;
+  getUserId?: (req: Request) => string;
   circuitBreaker?: {
     isOpen: (service: "omniroute" | "gemini" | "nvidia" | "ollama" | "local_agent") => boolean;
     recordOutcome: (
@@ -312,6 +317,15 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
   let wakeWordEnabled = false;
   let wakeWordLastTriggerAt: number | null = null;
   let wakeWordLastPhrase: string | null = null;
+  let voiceBridge: VoiceIntelligenceBridge | null = null;
+
+  const resolveReqUserId = (req: Request): string =>
+    deps.getUserId ? deps.getUserId(req) : ((req as { userId?: string }).userId || "local-default");
+
+  const toDetectedLang = (lang: CompanionLanguage): DetectedLanguage => {
+    if (lang === "ta-IN" || lang === "ta-Latn") return lang;
+    return "en-IN";
+  };
 
   const normalizeConvKey = (conversationId?: string): string =>
     (typeof conversationId === "string" && conversationId.trim() ? conversationId.trim().slice(0, 120) : "default");
@@ -1942,6 +1956,53 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
     });
 
     try {
+      // UVIB Automatic UAE Handoff & Reliability/Control Intercept for /v1/companion/chat/stream
+      const lastUserMessage = [...messages].reverse().find((m) => m.role === "user")?.content?.trim() || "";
+      const conversationId = typeof req.body?.conversationId === "string" ? req.body.conversationId : undefined;
+      if (voiceBridge && req.body?.skipUaeHandoff !== true && lastUserMessage) {
+        const handoff = voiceBridge.shouldHandoffToUae(lastUserMessage);
+        const isReliability = Boolean(parseReliabilityVoiceCommand(lastUserMessage));
+        const isControl = Boolean(parseVoiceControlCommand(lastUserMessage));
+        const userId = resolveReqUserId(req);
+        const activeCtx = voiceBridge.getContext(userId, conversationId);
+        const isPendingApproval = Boolean(activeCtx?.pendingApproval && parseVoiceApprovalDecision(lastUserMessage));
+
+        if (handoff.handoff || isReliability || isControl || isPendingApproval) {
+          const unified = await voiceBridge.processTurn({
+            userId,
+            transcript: lastUserMessage,
+            conversationId,
+            interactionMode: "companion",
+            languageOverride: toDetectedLang(language),
+            signal: controller.signal,
+          });
+          writeEvent({
+            meta: {
+              provider: unified.routing_target === "uae" ? "uae" : unified.routing_target,
+              model: "universal-action-engine",
+              generation: startGen,
+            },
+          });
+          writeEvent({
+            uaeHandoff: unified.routing_target === "uae",
+            unified,
+            task_id: unified.task_id,
+            plan: unified.plan,
+            pendingApprovals: unified.pendingApprovals,
+          });
+          if (unified.spoken_response) {
+            writeEvent({ delta: unified.spoken_response });
+          }
+          writeEvent({
+            done: true,
+            provider: unified.routing_target === "uae" ? "uae" : unified.routing_target,
+            uaeHandoff: unified.routing_target === "uae",
+            unified,
+          });
+          return;
+        }
+      }
+
       const prefer = process.env.ULTRON_PREFER_PROVIDER?.trim().toLowerCase();
       const useOllamaOnly =
         providerMode === "ollama" ||
@@ -2680,6 +2741,54 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
     const command = String(req.body?.command || "").trim();
     if (!command) {
       return res.status(400).json({ ok: false, error: "Command text is required." });
+    }
+    const conversationId = typeof req.body?.conversationId === "string" ? req.body.conversationId : undefined;
+    const reqLanguage = req.body?.language ? toDetectedLang(parseLanguage(req.body.language)) : undefined;
+    if (voiceBridge) {
+      const userId = resolveReqUserId(req);
+      const handoff = voiceBridge.shouldHandoffToUae(command);
+      const isReliability = Boolean(parseReliabilityVoiceCommand(command));
+      const isControl = Boolean(parseVoiceControlCommand(command));
+      const existingCtx = voiceBridge.getContext(userId, conversationId);
+      const isPendingApproval = Boolean(existingCtx?.pendingApproval && parseVoiceApprovalDecision(command));
+
+      if (handoff.handoff || isReliability || isControl || isPendingApproval) {
+        const unified = await voiceBridge.processTurn({
+          userId,
+          transcript: command,
+          conversationId,
+          interactionMode: "companion",
+          languageOverride: reqLanguage,
+        });
+        const finalStage: ExecutionStage =
+          unified.permission_status === "approval_required"
+            ? "permission_required"
+            : unified.verification_status === "verified" && unified.ok
+              ? "completed"
+              : unified.ok
+                ? "verifying_result"
+                : "failed";
+        return res.json({
+          matched: true,
+          ok: unified.ok,
+          executed: unified.verification_status === "verified" && unified.execution_status === "completed",
+          verified: unified.verification_status === "verified",
+          finalStage,
+          reply: unified.spoken_response,
+          stages: [
+            { stage: "command_received", label: "Command received", detail: unified.recognized_text },
+            { stage: "command_understood", label: unified.detected_intent, detail: `Routed to ${unified.routing_target}` },
+            { stage: finalStage, label: unified.execution_status, detail: unified.spoken_response },
+          ],
+          task_id: unified.task_id,
+          routing_target: unified.routing_target,
+          plan: unified.plan,
+          pendingApprovals: unified.pendingApprovals,
+          unified,
+          session: sessionManager.getSessionSnapshot(Boolean(localAgent)),
+          approvals: approvalStore.list(),
+        });
+      }
     }
     const report = await executeVoiceDesktopCommand(command);
     res.json({
@@ -3530,6 +3639,9 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
         args: out.args,
         label: out.label,
       };
+    },
+    setVoiceBridge: (bridge: VoiceIntelligenceBridge) => {
+      voiceBridge = bridge;
     },
     getActiveWindowTitle: async () => {
       if (!localAgent) return null;

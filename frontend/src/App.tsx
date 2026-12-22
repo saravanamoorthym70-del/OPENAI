@@ -11,6 +11,10 @@ import { LogsPage } from './pages/LogsPage';
 import { UltronPage } from './pages/UltronPage';
 import { CompanionPage } from './pages/CompanionPage';
 import { EngineeringPage } from './pages/EngineeringPage';
+import { SystemControlPage } from './pages/SystemControlPage';
+import { UniversalActionCenterPage } from './pages/UniversalActionCenterPage';
+import { ReliabilityCenterPage } from './pages/ReliabilityCenterPage';
+import { ProductionReadinessPage } from './pages/ProductionReadinessPage';
 import { applyAccessibilityClasses, loadAccessibilitySettings } from './lib/accessibility';
 import { CommandPalette } from './components/CommandPalette';
 import { SetupScreen } from './components/SetupScreen';
@@ -253,6 +257,10 @@ export default function App() {
           <Route index element={<ChatPage />} />
           <Route path="companion" element={<CompanionPage />} />
           <Route path="engineering" element={<EngineeringPage />} />
+          <Route path="system-control" element={<SystemControlPage />} />
+          <Route path="action-center" element={<UniversalActionCenterPage />} />
+          <Route path="reliability" element={<ReliabilityCenterPage />} />
+          <Route path="readiness" element={<ProductionReadinessPage />} />
           <Route path="dashboard" element={<DashboardPage />} />
           <Route path="settings" element={<SettingsPage />} />
           <Route path="get-started" element={<GetStartedPage />} />

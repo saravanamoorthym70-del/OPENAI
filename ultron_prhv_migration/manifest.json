@@ -1,0 +1,36 @@
+{
+  "package": "ultron-prhv-migration",
+  "version": "1.0.0",
+  "phase": "Production Readiness & Host Validation Framework (PRHV)",
+  "mode": "additive",
+  "files": [
+    "server.ts",
+    "server/readinessEngine.ts",
+    "server/readinessRouter.ts",
+    "server/universalActionEngine.ts",
+    "scripts/ultron-host-validation.sh",
+    "frontend/src/lib/readinessApi.ts",
+    "frontend/src/pages/ProductionReadinessPage.tsx",
+    "frontend/src/App.tsx",
+    "frontend/src/components/Sidebar/Sidebar.tsx"
+  ],
+  "tests": [
+    "server/prhvIntegration.test.ts",
+    "frontend/src/lib/readinessApi.test.ts"
+  ],
+  "docs": [
+    "ULTRON_PRODUCTION_READINESS.md",
+    "ULTRON_INTEGRATION_TEST_REPORT.md",
+    "ULTRON_SECURITY_AUDIT.md",
+    "ULTRON_HOST_VALIDATION_REPORT.md",
+    "ULTRON_KNOWN_LIMITATIONS.md"
+  ],
+  "protected_paths_excluded": [
+    "src/ultron/",
+    "src/ultron/server/linux_desktop_control.py",
+    "scripts/start-ultron-linux.sh",
+    "openultron-ydotoold.service",
+    ".env",
+    "~/.config/ultron/secrets.env"
+  ]
+}

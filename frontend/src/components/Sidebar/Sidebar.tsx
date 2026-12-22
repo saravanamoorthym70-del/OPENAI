@@ -21,6 +21,10 @@ import {
   Sparkles,
   Wrench,
   PictureInPicture2,
+  ShieldCheck,
+  Workflow,
+  HeartPulse,
+  ClipboardCheck,
 } from 'lucide-react';
 import { ConversationList } from './ConversationList';
 import { useAppStore } from '../../lib/store';
@@ -62,6 +66,10 @@ export function Sidebar() {
     { path: '/', icon: MessageSquare, label: 'Chat' },
     { path: '/companion', icon: Sparkles, label: 'Companion' },
     { path: '/engineering', icon: Wrench, label: 'Engineering' },
+    { path: '/system-control', icon: ShieldCheck, label: 'System Control' },
+    { path: '/action-center', icon: Workflow, label: 'Action Center' },
+    { path: '/reliability', icon: HeartPulse, label: 'Reliability' },
+    { path: '/readiness', icon: ClipboardCheck, label: 'Readiness' },
     { path: '/ultron', icon: AudioLines, label: 'Voice Mode' },
     { path: '/dashboard', icon: BarChart3, label: 'Dashboard' },
     { path: '/data-sources', icon: Database, label: 'Data Sources' },

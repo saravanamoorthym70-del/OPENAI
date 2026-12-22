@@ -320,25 +320,66 @@ let bustMeshes = [];   // depth meshes at rest (also used for sampling and proje
 // the synapse network onto any body (procedural or a loaded .glb) without CPU raycasts.
 const SM = { w: 540, h: 520, x0: -2.7, x1: 2.7, y0: -4.0, y1: 1.2, z: null, hit: null };
 function buildSurfaceMap() {
-  const rt = new THREE.WebGLRenderTarget(SM.w, SM.h, { type: THREE.FloatType, depthBuffer: true });
   const cam = new THREE.OrthographicCamera(SM.x0, SM.x1, SM.y1, SM.y0, 0.1, 30);
   cam.position.set(0, 0, 10); cam.lookAt(0, 0, 0);
-  const mat = new THREE.ShaderMaterial({
+  const sc = new THREE.Scene();
+  const prevClear = renderer.getClearAlpha(), prevColor = renderer.getClearColor(new THREE.Color());
+  SM.z = new Float32Array(SM.w * SM.h);
+  SM.hit = new Uint8Array(SM.w * SM.h);
+
+  const gl = renderer.getContext();
+  const canFloatRead = Boolean(renderer.capabilities.isWebGL2 && gl.getExtension('EXT_color_buffer_float'));
+  if (canFloatRead) {
+    try {
+      const rt = new THREE.WebGLRenderTarget(SM.w, SM.h, { type: THREE.FloatType, depthBuffer: true });
+      const mat = new THREE.ShaderMaterial({
+        vertexShader: 'varying float vZ; void main(){ vZ = position.z; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
+        fragmentShader: 'varying float vZ; void main(){ gl_FragColor = vec4(vZ, 1.0, 0.0, 1.0); }',
+        side: THREE.DoubleSide,
+      });
+      for (const m of bustMeshes) sc.add(new THREE.Mesh(m.geometry, mat));
+      renderer.setClearColor(0x000000, 0);
+      renderer.setRenderTarget(rt); renderer.clear(); renderer.render(sc, cam); renderer.setRenderTarget(null);
+      renderer.setClearColor(prevColor, prevClear);
+      const buf = new Float32Array(SM.w * SM.h * 4);
+      renderer.readRenderTargetPixels(rt, 0, 0, SM.w, SM.h, buf);
+      rt.dispose(); mat.dispose();
+      for (let i = 0; i < SM.w * SM.h; i++) { SM.z[i] = buf[i * 4]; SM.hit[i] = buf[i * 4 + 1] > 0.5 ? 1 : 0; }
+      return;
+    } catch (e) {
+      console.warn('Sentinel: float surface map unsupported, falling back to RGBA8 encoding.', e);
+      sc.clear();
+      renderer.setRenderTarget(null);
+      renderer.setClearColor(prevColor, prevClear);
+    }
+  }
+
+  // Fallback for GPUs/drivers without EXT_color_buffer_float: pack z in [-6, 6] into RG 16-bit precision
+  const rt8 = new THREE.WebGLRenderTarget(SM.w, SM.h, { type: THREE.UnsignedByteType, depthBuffer: true });
+  const mat8 = new THREE.ShaderMaterial({
     vertexShader: 'varying float vZ; void main(){ vZ = position.z; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
-    fragmentShader: 'varying float vZ; void main(){ gl_FragColor = vec4(vZ, 1.0, 0.0, 1.0); }',
+    fragmentShader: /* glsl */`
+      varying float vZ;
+      void main(){
+        float norm = clamp((vZ + 6.0) / 12.0, 0.0, 1.0);
+        float hi = floor(norm * 255.0) / 255.0;
+        float lo = fract(norm * 255.0);
+        gl_FragColor = vec4(hi, lo, 1.0, 1.0);
+      }`,
     side: THREE.DoubleSide,
   });
-  const sc = new THREE.Scene();
-  for (const m of bustMeshes) sc.add(new THREE.Mesh(m.geometry, mat));
-  const prevClear = renderer.getClearAlpha(), prevColor = renderer.getClearColor(new THREE.Color());
+  for (const m of bustMeshes) sc.add(new THREE.Mesh(m.geometry, mat8));
   renderer.setClearColor(0x000000, 0);
-  renderer.setRenderTarget(rt); renderer.clear(); renderer.render(sc, cam); renderer.setRenderTarget(null);
+  renderer.setRenderTarget(rt8); renderer.clear(); renderer.render(sc, cam); renderer.setRenderTarget(null);
   renderer.setClearColor(prevColor, prevClear);
-  const buf = new Float32Array(SM.w * SM.h * 4);
-  renderer.readRenderTargetPixels(rt, 0, 0, SM.w, SM.h, buf);
-  rt.dispose(); mat.dispose();
-  SM.z = new Float32Array(SM.w * SM.h); SM.hit = new Uint8Array(SM.w * SM.h);
-  for (let i = 0; i < SM.w * SM.h; i++) { SM.z[i] = buf[i * 4]; SM.hit[i] = buf[i * 4 + 1] > 0.5 ? 1 : 0; }
+  const buf8 = new Uint8Array(SM.w * SM.h * 4);
+  renderer.readRenderTargetPixels(rt8, 0, 0, SM.w, SM.h, buf8);
+  rt8.dispose(); mat8.dispose();
+  for (let i = 0; i < SM.w * SM.h; i++) {
+    const norm = (buf8[i * 4] / 255) + (buf8[i * 4 + 1] / 65025);
+    SM.z[i] = norm * 12.0 - 6.0;
+    SM.hit[i] = buf8[i * 4 + 2] > 128 ? 1 : 0;
+  }
 }
 function surfZ(x, y) {
   const fx = (x - SM.x0) / (SM.x1 - SM.x0) * (SM.w - 1), fy = (y - SM.y0) / (SM.y1 - SM.y0) * (SM.h - 1);
@@ -1360,8 +1401,17 @@ function deformPoint(p) {
 
 
 // ------------------------------------------------------------------------------------------------ the Ultron window
-const OK_PARENT = (o) => { try { const u = new URL(o); return ['localhost', '127.0.0.1'].includes(u.hostname) && u.port === location.port; } catch { return false; } };
-addEventListener('message', (e) => { if (OK_PARENT(e.origin) && e.data?.state) setState(e.data.state, 'ultron'); });
+const OK_PARENT = (o) => {
+  if (!o || o === 'null') return false;
+  if (o === location.origin) return true;
+  try {
+    const u = new URL(o);
+    return ['localhost', '127.0.0.1'].includes(u.hostname) && (!location.port || u.port === location.port);
+  } catch { return false; }
+};
+addEventListener('message', (e) => {
+  if ((e.source === window.parent || OK_PARENT(e.origin)) && e.data?.state) setState(e.data.state, 'ultron');
+});
 
 // ------------------------------------------------------------------------------------------------ sizing & loop
 function fit() {

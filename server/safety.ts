@@ -588,6 +588,97 @@ export const ALLOWLISTED_TOOLS: Record<string, ToolDefinition> = {
     reversible: true,
     timeoutMs: 6000,
   },
+  // --- Autonomous Linux Control: System, File & Structured Terminal Tools ---
+  list_directory: {
+    name: "list_directory",
+    label: "List Directory",
+    description: "List files and subdirectories inside a confined workspace or home directory.",
+    riskLevel: "low",
+    category: "document",
+    requiresLocalAgent: false,
+    reversible: true,
+    timeoutMs: 5000,
+  },
+  search_files: {
+    name: "search_files",
+    label: "Search Files",
+    description: "Search filenames inside confined workspace or home directories (sensitive files excluded).",
+    riskLevel: "low",
+    category: "document",
+    requiresLocalAgent: false,
+    reversible: true,
+    timeoutMs: 8000,
+  },
+  copy_file: {
+    name: "copy_file",
+    label: "Copy File",
+    description: "Copy a file inside confined workspace or home directories (overwrite requires approval).",
+    riskLevel: "medium",
+    category: "document",
+    requiresLocalAgent: false,
+    reversible: true,
+    timeoutMs: 8000,
+  },
+  make_directory: {
+    name: "make_directory",
+    label: "Create Directory",
+    description: "Create a directory inside confined workspace or home directories.",
+    riskLevel: "medium",
+    category: "document",
+    requiresLocalAgent: false,
+    reversible: true,
+    timeoutMs: 5000,
+  },
+  list_processes: {
+    name: "list_processes",
+    label: "List Processes",
+    description: "Inspect running processes with secret-redacted command summaries.",
+    riskLevel: "low",
+    category: "system",
+    requiresLocalAgent: false,
+    reversible: true,
+    timeoutMs: 5000,
+  },
+  list_services: {
+    name: "list_services",
+    label: "List Services",
+    description: "Inspect systemd system or user service states (read-only).",
+    riskLevel: "low",
+    category: "system",
+    requiresLocalAgent: false,
+    reversible: true,
+    timeoutMs: 6000,
+  },
+  get_installed_apps: {
+    name: "get_installed_apps",
+    label: "Get Installed Apps",
+    description: "Discover installed desktop applications via .desktop entries.",
+    riskLevel: "low",
+    category: "system",
+    requiresLocalAgent: false,
+    reversible: true,
+    timeoutMs: 6000,
+  },
+  run_command: {
+    name: "run_command",
+    label: "Run Controlled Command",
+    description: "Execute a validated argv command with shell=False, permission checks, cwd confinement, timeout, and output redaction.",
+    riskLevel: "high",
+    category: "system",
+    requiresLocalAgent: false,
+    reversible: false,
+    timeoutMs: 120000,
+  },
+  run_terminal_command: {
+    name: "run_terminal_command",
+    label: "Run Terminal Command",
+    description: "Structured argv-based terminal execution with shell=False, three-level permission policy, cwd confinement, timeout, cancellation, and secret redaction.",
+    riskLevel: "high",
+    category: "system",
+    requiresLocalAgent: false,
+    reversible: false,
+    timeoutMs: 120000,
+  },
 };
 
 const PROTECTED_APP_CLOSES = new Set([
@@ -1186,6 +1277,167 @@ export function validateToolArguments(toolName: string, rawArgs: unknown): Valid
       return { ok: true, args: { action } };
     }
 
+    case "list_directory": {
+      const out: Record<string, unknown> = {};
+      if (input.path !== undefined) {
+        if (!isSafePath(input.path, true) && input.path !== "." && input.path !== "~") {
+          return { ok: false, args: {}, error: "list_directory.path must be a valid non-system path without '..'." };
+        }
+        out.path = String(input.path).trim();
+      }
+      if (typeof input.showHidden === "boolean") out.showHidden = input.showHidden;
+      if (input.limit !== undefined) {
+        if (!isFiniteInRange(input.limit, 1, 500)) {
+          return { ok: false, args: {}, error: "list_directory.limit must be between 1 and 500." };
+        }
+        out.limit = Math.round(input.limit);
+      }
+      return { ok: true, args: out };
+    }
+
+    case "search_files": {
+      const out: Record<string, unknown> = {};
+      if (input.path !== undefined) {
+        if (!isSafePath(input.path, true) && input.path !== "." && input.path !== "~") {
+          return { ok: false, args: {}, error: "search_files.path must be a valid non-system path without '..'." };
+        }
+        out.path = String(input.path).trim();
+      }
+      const hasQuery = typeof input.query === "string" && input.query.trim().length > 0 && isSafeText(input.query, 1, 160);
+      const hasExt = typeof input.extension === "string" && input.extension.trim().length > 0 && /^[.]?[a-zA-Z0-9]{1,16}$/.test(input.extension.trim());
+      if (!hasQuery && !hasExt) {
+        return { ok: false, args: {}, error: "search_files requires a valid 'query' or 'extension'." };
+      }
+      if (hasQuery) out.query = (input.query as string).trim();
+      if (hasExt) out.extension = (input.extension as string).trim();
+      if (input.maxDepth !== undefined) {
+        if (!isFiniteInRange(input.maxDepth, 0, 8)) {
+          return { ok: false, args: {}, error: "search_files.maxDepth must be between 0 and 8." };
+        }
+        out.maxDepth = Math.round(input.maxDepth);
+      }
+      if (input.limit !== undefined) {
+        if (!isFiniteInRange(input.limit, 1, 200)) {
+          return { ok: false, args: {}, error: "search_files.limit must be between 1 and 200." };
+        }
+        out.limit = Math.round(input.limit);
+      }
+      return { ok: true, args: out };
+    }
+
+    case "copy_file": {
+      if (!isSafePath(input.source, true) || !isSafePath(input.destination, true)) {
+        return { ok: false, args: {}, error: "copy_file requires valid non-system source and destination paths without '..'." };
+      }
+      return {
+        ok: true,
+        args: {
+          source: input.source.trim(),
+          destination: input.destination.trim(),
+          overwrite: Boolean(input.overwrite),
+        },
+      };
+    }
+
+    case "make_directory": {
+      if (!isSafePath(input.path, true)) {
+        return { ok: false, args: {}, error: "make_directory.path must be a valid non-system path without '..'." };
+      }
+      return {
+        ok: true,
+        args: {
+          path: input.path.trim(),
+          parents: input.parents !== false,
+        },
+      };
+    }
+
+    case "list_processes": {
+      const out: Record<string, unknown> = {};
+      if (input.filter !== undefined) {
+        if (!isSafeText(input.filter, 0, 120)) {
+          return { ok: false, args: {}, error: "list_processes.filter must be a string up to 120 chars." };
+        }
+        out.filter = input.filter.trim();
+      }
+      if (input.limit !== undefined) {
+        if (!isFiniteInRange(input.limit, 1, 200)) {
+          return { ok: false, args: {}, error: "list_processes.limit must be between 1 and 200." };
+        }
+        out.limit = Math.round(input.limit);
+      }
+      return { ok: true, args: out };
+    }
+
+    case "list_services": {
+      const out: Record<string, unknown> = {};
+      if (input.scope !== undefined) {
+        if (input.scope !== "system" && input.scope !== "user") {
+          return { ok: false, args: {}, error: "list_services.scope must be 'system' or 'user'." };
+        }
+        out.scope = input.scope;
+      }
+      if (input.filter !== undefined) {
+        if (!isSafeText(input.filter, 0, 120)) {
+          return { ok: false, args: {}, error: "list_services.filter must be a string up to 120 chars." };
+        }
+        out.filter = input.filter.trim();
+      }
+      if (input.limit !== undefined) {
+        if (!isFiniteInRange(input.limit, 1, 200)) {
+          return { ok: false, args: {}, error: "list_services.limit must be between 1 and 200." };
+        }
+        out.limit = Math.round(input.limit);
+      }
+      return { ok: true, args: out };
+    }
+
+    case "get_installed_apps": {
+      const out: Record<string, unknown> = {};
+      if (input.filter !== undefined) {
+        if (!isSafeText(input.filter, 0, 120)) {
+          return { ok: false, args: {}, error: "get_installed_apps.filter must be a string up to 120 chars." };
+        }
+        out.filter = input.filter.trim();
+      }
+      if (input.limit !== undefined) {
+        if (!isFiniteInRange(input.limit, 1, 250)) {
+          return { ok: false, args: {}, error: "get_installed_apps.limit must be between 1 and 250." };
+        }
+        out.limit = Math.round(input.limit);
+      }
+      return { ok: true, args: out };
+    }
+
+    case "run_command":
+    case "run_terminal_command": {
+      if (!isSafeText(input.command, 1, 256) || DANGEROUS_SHELL_RE.test(input.command) || /\s/.test(input.command.trim())) {
+        return { ok: false, args: {}, error: `${toolName}.command must be a single executable name/path without shell metacharacters.` };
+      }
+      const out: Record<string, unknown> = { command: input.command.trim() };
+      if (input.args !== undefined) {
+        if (!Array.isArray(input.args) || input.args.length > 64 || !input.args.every((a) => isSafeText(a, 0, 2048))) {
+          return { ok: false, args: {}, error: "run_command.args must be an array of up to 64 strings." };
+        }
+        out.args = input.args;
+      } else {
+        out.args = [];
+      }
+      if (input.cwd !== undefined) {
+        if (!isSafeText(input.cwd, 1, 512)) {
+          return { ok: false, args: {}, error: "run_command.cwd must be a valid path string." };
+        }
+        out.cwd = input.cwd.trim();
+      }
+      if (input.timeoutMs !== undefined) {
+        if (!isFiniteInRange(input.timeoutMs, 500, 120000)) {
+          return { ok: false, args: {}, error: "run_command.timeoutMs must be between 500 and 120000." };
+        }
+        out.timeoutMs = Math.round(input.timeoutMs);
+      }
+      return { ok: true, args: out };
+    }
+
     default:
       return { ok: false, args: {}, error: `No validator defined for tool "${toolName}".` };
   }
@@ -1343,7 +1595,7 @@ export function redactSecrets(input: string): string {
     .replace(/\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g, "[REDACTED_SLACK_TOKEN]")
     .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED_TOKEN]")
     .replace(
-      /\b(api_?key|access_?token|auth_?token|password|passwd|secret|client_secret)\s*([:=])\s*["']?([^\s"',;]+)["']?/gi,
+      /\b([A-Za-z0-9_]*(?:api_?key|access_?token|auth_?token|agent_?token|refresh_?token|session_?secret|password|passwd|secret|client_secret)[A-Za-z0-9_]*)\s*([:=])\s*["']?([^\s"',;]+)["']?/gi,
       "$1$2[REDACTED]",
     );
 }
@@ -1424,6 +1676,11 @@ const READ_TOOLS = new Set([
   "read_ocr",
   "find_recent_documents",
   "read_file",
+  "list_directory",
+  "search_files",
+  "list_processes",
+  "list_services",
+  "get_installed_apps",
 ]);
 
 const NAVIGATE_TOOLS = new Set([
@@ -1489,7 +1746,7 @@ export function classifyActionRiskTier(
       reason: `System-level action "${tool}" requires explicit user confirmation.`,
     };
   }
-  if ((tool === "create_file" || tool === "move_file" || tool === "rename_file") && args.overwrite === true) {
+  if ((tool === "create_file" || tool === "move_file" || tool === "rename_file" || tool === "copy_file") && args.overwrite === true) {
     return {
       tier: "approval",
       category: "overwrite",

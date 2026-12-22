@@ -1415,6 +1415,128 @@ class TestUltronLinuxAgent(unittest.TestCase):
         finally:
             tmp_bin.cleanup()
 
+    def test_autonomous_system_tools_and_controlled_command(self) -> None:
+        # Prepare confined test files in fake home_dir
+        docs = self.state.home_dir / "Documents"
+        docs.mkdir(parents=True, exist_ok=True)
+        src_file = docs / "hello.txt"
+        src_file.write_text("hello linux", encoding="utf-8")
+        secret_file = docs / ".env"
+        secret_file.write_text("GEMINI_API_KEY=secret123456\n", encoding="utf-8")
+        link_to_secret = docs / "innocent.txt"
+        link_to_secret.symlink_to(secret_file)
+
+        # list_directory hides .env even when showHidden=True
+        code, listed = self._request(
+            "/v1/execute",
+            method="POST",
+            body={"tool": "list_directory", "args": {"path": str(docs), "showHidden": True}},
+            token=self.token,
+        )
+        self.assertEqual(code, 200)
+        names = [e["name"] for e in listed["entries"]]
+        self.assertIn("hello.txt", names)
+        self.assertNotIn(".env", names)
+
+        # search_files finds hello.txt and excludes .env / symlinks
+        code, found = self._request(
+            "/v1/execute",
+            method="POST",
+            body={"tool": "search_files", "args": {"path": str(docs), "query": "hello"}},
+            token=self.token,
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(len(found["matches"]), 1)
+        self.assertEqual(found["matches"][0]["name"], "hello.txt")
+
+        # make_directory
+        new_dir = docs / "sub" / "folder"
+        code, mk = self._request(
+            "/v1/execute",
+            method="POST",
+            body={"tool": "make_directory", "args": {"path": str(new_dir)}},
+            token=self.token,
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue(new_dir.is_dir())
+
+        # copy_file
+        dst_file = new_dir / "hello-copy.txt"
+        code, cp = self._request(
+            "/v1/execute",
+            method="POST",
+            body={"tool": "copy_file", "args": {"source": str(src_file), "destination": str(dst_file)}},
+            token=self.token,
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue(dst_file.is_file())
+
+        # copy_file refuses overwrite without flag
+        code, _ = self._request(
+            "/v1/execute",
+            method="POST",
+            body={"tool": "copy_file", "args": {"source": str(src_file), "destination": str(dst_file)}},
+            token=self.token,
+        )
+        self.assertNotEqual(code, 200)
+
+        # Protected write blocked with 403
+        code, _ = self._request(
+            "/v1/execute",
+            method="POST",
+            body={"tool": "make_directory", "args": {"path": str(self.state.home_dir / "src/ultron/evil")}},
+            token=self.token,
+        )
+        self.assertEqual(code, 403)
+
+        # Inspection tools return structured OK
+        for insp_tool in ("list_processes", "list_services", "get_installed_apps"):
+            code, res = self._request(
+                "/v1/execute",
+                method="POST",
+                body={"tool": insp_tool, "args": {"limit": 10}},
+                token=self.token,
+            )
+            self.assertEqual(code, 200, f"{insp_tool} failed: {res}")
+            self.assertTrue(res["ok"])
+
+        # run_command: safe argv command with metacharacters stays literal (shell=False)
+        code, echo_res = self._request(
+            "/v1/execute",
+            method="POST",
+            body={"tool": "run_command", "args": {"command": "echo", "args": ["safe; api_key=sk-secret9876543210abcdef"], "cwd": str(docs)}},
+            token=self.token,
+        )
+        self.assertEqual(code, 200)
+        self.assertNotIn("sk-secret9876543210abcdef", echo_res["stdout"])
+        self.assertIn("[REDACTED", echo_res["stdout"])
+
+        # run_command: hard-blocked commands must return HTTP 403
+        blocked = [
+            ("sudo", ["ls"]),
+            ("bash", ["-c", "id"]),
+            ("mkfs.ext4", ["/dev/sda1"]),
+            ("ufw", ["disable"]),
+            ("env", []),
+            ("cat", [str(secret_file)]),
+            ("cat", [str(link_to_secret)]),
+            ("git", ["reset", "--hard"]),
+            ("git", ["push", "--force"]),
+            ("git", ["-c", "core.sshCommand=sh", "status"]),
+            ("find", [".", "-exec", "id", ";"]),
+            ("rm", ["-rf", "/"]),
+            ("chmod", ["4755", "x"]),
+            ("systemctl", ["disable", "apparmor"]),
+        ]
+        for cmd, argv in blocked:
+            code, data = self._request(
+                "/v1/execute",
+                method="POST",
+                body={"tool": "run_command", "args": {"command": cmd, "args": argv, "cwd": str(docs)}},
+                token=self.token,
+            )
+            self.assertEqual(code, 403, f"Expected 403 for {cmd} {argv}, got {code}: {data}")
+
 
 if __name__ == "__main__":
     unittest.main()

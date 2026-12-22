@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { classifyIntent, type IntentClassification } from "./intentRouter.ts";
 import { classifyActionRiskTier, type PolicyRiskTier } from "./safety.ts";
 import type { AuditLogger } from "./security.ts";
+import { TOOL_SCOPE_MAP, type PermissionManager } from "./permissionManager.ts";
 
 export type AgentDomain =
   | "desktop"
@@ -9,7 +10,9 @@ export type AgentDomain =
   | "research"
   | "engineering"
   | "security"
-  | "memory";
+  | "memory"
+  | "system"
+  | "terminal";
 
 export type OrchestratorStage =
   | "queued"
@@ -39,6 +42,8 @@ export interface OrchestratorTaskStep {
   tool?: string;
   args?: Record<string, unknown>;
   input?: Record<string, unknown>;
+  /** Explicit permission scope override (e.g., Level 3 restricted scope checks). */
+  permissionScope?: string;
   /** Explicit override; otherwise computed by Tier-1 classifyActionRiskTier. */
   requiresApproval?: boolean;
   riskTier?: PolicyRiskTier;
@@ -88,7 +93,54 @@ export interface OrchestratorRunResult {
   summary: string;
 }
 
-const MUTATING_AGENTS = new Set<AgentDomain>(["desktop", "engineering", "security"]);
+export interface OrchestratorTaskHistoryEntry {
+  taskId: string;
+  userId: string;
+  projectId: string;
+  goal: string;
+  status: OrchestratorRunResult["status"] | "running";
+  startedAt: number;
+  finishedAt?: number;
+  stepCount: number;
+  summary: string;
+}
+
+const MUTATING_AGENTS = new Set<AgentDomain>(["desktop", "engineering", "security", "system", "terminal"]);
+
+const READ_ONLY_TOOLS = new Set<string>([
+  "get_desktop_status",
+  "capture_screen",
+  "read_ocr",
+  "inspect_accessibility_tree",
+  "inspect_accessibility",
+  "find_visible_element",
+  "list_windows",
+  "get_brightness",
+  "get_system_stats",
+  "get_network_status",
+  "list_processes",
+  "list_services",
+  "get_installed_apps",
+  "list_directory",
+  "search_files",
+  "find_recent_documents",
+  "read_file",
+  "read_clipboard",
+  "security_audit",
+  "memory_search",
+  "web_research",
+  "screen_analyze",
+  "git_status",
+  "inspect_repo",
+]);
+
+function isMutatingStep(step: OrchestratorTaskStep): boolean {
+  if (step.tool && READ_ONLY_TOOLS.has(step.tool)) return false;
+  if (step.agent === "memory" || step.agent === "research" || step.agent === "vision") {
+    return step.input?.mode === "store";
+  }
+  return MUTATING_AGENTS.has(step.agent);
+}
 
 /**
  * Deterministic planner mapping natural-language requests to existing domain modules
@@ -157,11 +209,27 @@ export function planMultiAgentTask(
       requiresApproval: false,
     });
   } else if (intent.intent === "desktop_action" && intent.desktopCommand) {
+    const toolName = intent.desktopCommand.tool;
+    const systemTools = new Set([
+      "list_directory",
+      "search_files",
+      "copy_file",
+      "make_directory",
+      "list_processes",
+      "list_services",
+      "get_installed_apps",
+    ]);
+    const agent: AgentDomain =
+      toolName === "run_command" || toolName === "run_terminal_command"
+        ? "terminal"
+        : systemTools.has(toolName)
+          ? "system"
+          : "desktop";
     steps.push({
       id: "step_1",
-      agent: "desktop",
+      agent,
       label: intent.desktopCommand.intentSummary,
-      tool: intent.desktopCommand.tool,
+      tool: toolName,
       args: intent.desktopCommand.args,
       requiresApproval: intent.desktopCommand.requiresConfirmation,
     });
@@ -284,26 +352,65 @@ function evaluateStepRisk(step: OrchestratorTaskStep): {
 
 /**
  * Lightweight, deterministic multi-agent coordinator with:
- * - shared AbortSignal cancellation propagation
- * - Tier-1 risk gate (`classifyActionRiskTier`) before mutating sub-agent calls
+ * - shared AbortSignal cancellation propagation and emergency stop (`cancelAllForUser`)
+ * - centralized PermissionManager + Tier-1 risk gate before mutating sub-agent calls
+ * - zero auto-retries on mutating/destructive operations; bounded retries on read-only steps
+ * - per-step timeouts and in-memory task history
  * - structured `agent`, `step`, and `status` events for HUD visibility
  */
 export class MultiAgentOrchestrator {
   private readonly handlers: AgentHandlerMap;
   private readonly auditLogger?: Pick<AuditLogger, "record">;
+  private readonly permissionManager?: PermissionManager;
+  private readonly defaultStepTimeoutMs: number;
+  private readonly maxReadOnlyRetries: number;
+  private readonly activeTasks = new Map<string, { userId: string; controller: AbortController }>();
+  private readonly history: OrchestratorTaskHistoryEntry[] = [];
+  private readonly maxHistory = 100;
 
   constructor(options: {
     handlers: AgentHandlerMap;
     auditLogger?: Pick<AuditLogger, "record">;
+    permissionManager?: PermissionManager;
+    defaultStepTimeoutMs?: number;
+    maxReadOnlyRetries?: number;
   }) {
     this.handlers = options.handlers;
     this.auditLogger = options.auditLogger;
+    this.permissionManager = options.permissionManager;
+    this.defaultStepTimeoutMs = Math.max(1000, Math.min(180_000, options.defaultStepTimeoutMs ?? 30_000));
+    this.maxReadOnlyRetries = Math.max(0, Math.min(3, options.maxReadOnlyRetries ?? 1));
+  }
+
+  cancelTask(taskId: string, userId?: string): boolean {
+    const entry = this.activeTasks.get(taskId);
+    if (!entry) return false;
+    if (userId && entry.userId !== userId) return false;
+    entry.controller.abort(new Error("Task cancelled by user."));
+    return true;
+  }
+
+  cancelAllForUser(userId?: string): number {
+    let count = 0;
+    for (const entry of this.activeTasks.values()) {
+      if (!userId || entry.userId === userId) {
+        entry.controller.abort(new Error("Emergency stop triggered."));
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  listTasks(userId?: string, limit = 30): OrchestratorTaskHistoryEntry[] {
+    const filtered = userId ? this.history.filter((h) => h.userId === userId) : this.history;
+    return filtered.slice(0, Math.max(1, Math.min(100, limit))).map((h) => ({ ...h }));
   }
 
   async execute(params: {
     plan: OrchestratorPlan;
     userId: string;
     signal?: AbortSignal;
+    stepTimeoutMs?: number;
     onEvent?: (event: OrchestratorEvent) => void;
     /** Optional synchronous/async approval resolver for `riskTier === "approval"` steps. */
     approveStep?: (step: OrchestratorTaskStep, reason: string) => Promise<boolean>;
@@ -312,6 +419,23 @@ export class MultiAgentOrchestrator {
     const events: OrchestratorEvent[] = [];
     const results: Array<{ step: OrchestratorTaskStep; result: AgentStepResult }> = [];
     const localController = new AbortController();
+    const stepTimeoutMs = Math.max(50, Math.min(180_000, params.stepTimeoutMs ?? this.defaultStepTimeoutMs));
+
+    const historyEntry: OrchestratorTaskHistoryEntry = {
+      taskId: plan.taskId,
+      userId,
+      projectId: plan.projectId,
+      goal: plan.goal.slice(0, 200),
+      status: "running",
+      startedAt: Date.now(),
+      stepCount: plan.steps.length,
+      summary: "Running...",
+    };
+    this.history.unshift(historyEntry);
+    if (this.history.length > this.maxHistory) {
+      this.history.length = this.maxHistory;
+    }
+    this.activeTasks.set(plan.taskId, { userId, controller: localController });
 
     const onParentAbort = () => localController.abort(params.signal?.reason);
     if (params.signal) {
@@ -407,23 +531,78 @@ export class MultiAgentOrchestrator {
           riskTier: risk.tier,
         });
 
-        // Tier-1 risk gate before executing any mutating sub-agent action.
-        if (risk.requiresApproval) {
+        // Centralized PermissionManager gate (hard-blocks Level 3; checks Level 2 grants/approvals)
+        let permRequiresApproval = false;
+        let permReason = "";
+        if (this.permissionManager && (step.permissionScope || step.tool)) {
+          const scope = step.permissionScope || (step.tool ? TOOL_SCOPE_MAP[step.tool] : undefined);
+          if (scope) {
+            const permCheck = this.permissionManager.checkPermission({
+              userId,
+              scope,
+              action: step.tool || scope,
+              detail: step.label,
+            });
+            if (permCheck.decision === "deny") {
+              const denied: AgentStepResult = {
+                ok: false,
+                status: "blocked",
+                summary: `Blocked by Permission Manager (${permCheck.scope}): ${permCheck.reason}`,
+              };
+              results.push({ step, result: denied });
+              historyEntry.status = "approval_required";
+              historyEntry.finishedAt = Date.now();
+              historyEntry.summary = denied.summary;
+              logAudit("orchestrator_step_denied", "blocked", denied.summary, step.agent);
+              emit({
+                type: "step",
+                agent: step.agent,
+                stepId: step.id,
+                stepIndex: i,
+                totalSteps: plan.steps.length,
+                stage: "blocked",
+                label: `Blocked: ${step.label}`,
+                detail: permCheck.reason,
+                riskTier: "approval",
+              });
+              return {
+                taskId: plan.taskId,
+                status: "approval_required",
+                activeAgent: step.agent,
+                steps: results,
+                events,
+                summary: denied.summary,
+              };
+            }
+            if (permCheck.decision === "require_approval") {
+              permRequiresApproval = true;
+              permReason = permCheck.reason;
+            }
+          }
+        }
+
+        // Tier-1 risk gate + PermissionManager L2 check before executing any mutating sub-agent action.
+        const effectiveRequiresApproval = risk.requiresApproval || permRequiresApproval;
+        const effectiveReason = permRequiresApproval ? permReason : risk.reason;
+        if (effectiveRequiresApproval) {
           let approved = false;
           if (params.approveStep) {
-            approved = await params.approveStep(step, risk.reason);
+            approved = await params.approveStep(step, effectiveReason);
           }
           if (!approved) {
             const blocked: AgentStepResult = {
               ok: false,
               status: "blocked",
-              summary: `Approval required (${risk.category}): ${risk.reason}`,
+              summary: `Approval required (${risk.category}): ${effectiveReason}`,
             };
             results.push({ step, result: blocked });
+            historyEntry.status = "approval_required";
+            historyEntry.finishedAt = Date.now();
+            historyEntry.summary = blocked.summary;
             logAudit(
               "orchestrator_step_blocked",
               "pending",
-              `${step.agent}/${step.tool || step.id}: ${risk.reason}`,
+              `${step.agent}/${step.tool || step.id}: ${effectiveReason}`,
               step.agent,
             );
             emit({
@@ -434,7 +613,7 @@ export class MultiAgentOrchestrator {
               totalSteps: plan.steps.length,
               stage: "blocked",
               label: `Approval required for ${step.agent}`,
-              detail: risk.reason,
+              detail: effectiveReason,
               riskTier: "approval",
             });
             return {
@@ -489,28 +668,57 @@ export class MultiAgentOrchestrator {
           riskTier: risk.tier,
         });
 
-        let stepResult: AgentStepResult;
-        try {
-          stepResult = await handler(step, {
-            taskId: plan.taskId,
-            userId,
-            projectId: plan.projectId,
-            signal: localController.signal,
-            emit,
-          });
-        } catch (err) {
-          if (localController.signal.aborted) {
-            stepResult = {
-              ok: false,
-              status: "cancelled",
-              summary: "Step aborted by shared cancellation token.",
-            };
-          } else {
-            stepResult = {
-              ok: false,
-              status: "failed",
-              summary: err instanceof Error ? err.message : `Sub-agent "${step.agent}" failed.`,
-            };
+        const mutating = isMutatingStep(step);
+        const maxAttempts = mutating ? 1 : 1 + this.maxReadOnlyRetries;
+        let stepResult: AgentStepResult = {
+          ok: false,
+          status: "failed",
+          summary: `Sub-agent "${step.agent}" did not run.`,
+        };
+
+        for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+          const stepController = new AbortController();
+          const onLocalAbort = () => stepController.abort(localController.signal.reason);
+          localController.signal.addEventListener("abort", onLocalAbort, { once: true });
+          const timer = setTimeout(() => {
+            stepController.abort(new Error(`Step timed out after ${stepTimeoutMs}ms.`));
+          }, stepTimeoutMs);
+
+          try {
+            stepResult = await handler(step, {
+              taskId: plan.taskId,
+              userId,
+              projectId: plan.projectId,
+              signal: stepController.signal,
+              emit,
+            });
+          } catch (err) {
+            if (localController.signal.aborted) {
+              stepResult = {
+                ok: false,
+                status: "cancelled",
+                summary: "Step aborted by shared cancellation token.",
+              };
+            } else if (stepController.signal.aborted) {
+              stepResult = {
+                ok: false,
+                status: "failed",
+                summary: `Step timed out after ${stepTimeoutMs}ms.`,
+              };
+            } else {
+              stepResult = {
+                ok: false,
+                status: "failed",
+                summary: err instanceof Error ? err.message : `Sub-agent "${step.agent}" failed.`,
+              };
+            }
+          } finally {
+            clearTimeout(timer);
+            localController.signal.removeEventListener("abort", onLocalAbort);
+          }
+
+          if (stepResult.ok || stepResult.status === "cancelled" || stepResult.status === "blocked" || localController.signal.aborted) {
+            break;
           }
         }
 
@@ -542,6 +750,9 @@ export class MultiAgentOrchestrator {
         });
 
         if (stepResult.status === "cancelled") {
+          historyEntry.status = "cancelled";
+          historyEntry.finishedAt = Date.now();
+          historyEntry.summary = stepResult.summary;
           return {
             taskId: plan.taskId,
             status: "cancelled",
@@ -552,6 +763,9 @@ export class MultiAgentOrchestrator {
           };
         }
         if (stepResult.status === "blocked") {
+          historyEntry.status = "approval_required";
+          historyEntry.finishedAt = Date.now();
+          historyEntry.summary = stepResult.summary;
           return {
             taskId: plan.taskId,
             status: "approval_required",
@@ -562,6 +776,9 @@ export class MultiAgentOrchestrator {
           };
         }
         if (!stepResult.ok || stepResult.status === "failed") {
+          historyEntry.status = "failed";
+          historyEntry.finishedAt = Date.now();
+          historyEntry.summary = stepResult.summary;
           return {
             taskId: plan.taskId,
             status: "failed",
@@ -577,6 +794,10 @@ export class MultiAgentOrchestrator {
         results.length > 0
           ? results.map((r) => `[${r.step.agent}] ${r.result.summary}`).join(" | ")
           : "No steps required.";
+
+      historyEntry.status = "completed";
+      historyEntry.finishedAt = Date.now();
+      historyEntry.summary = finalSummary.slice(0, 240);
 
       emit({
         type: "status",
@@ -596,6 +817,7 @@ export class MultiAgentOrchestrator {
         summary: finalSummary,
       };
     } finally {
+      this.activeTasks.delete(plan.taskId);
       params.signal?.removeEventListener("abort", onParentAbort);
     }
   }

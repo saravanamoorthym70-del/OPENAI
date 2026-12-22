@@ -18,7 +18,9 @@ import {
   clearCompanionHistory,
   connectLocalAgent,
   decideCompanionApproval,
+  decideUaeVoiceApproval,
   disconnectLocalAgent,
+  emergencyStopUnifiedVoice,
   executeCompanionTool,
   executeCompanionVoiceCommand,
   fetchCapabilityMatrix,
@@ -27,6 +29,7 @@ import {
   fetchCompanionStatus,
   findSemanticElement,
   ingestVisualFrame,
+  interruptUnifiedVoice,
   planCompanionGoal,
   releaseVisualFrame,
   runLiveTask,
@@ -46,6 +49,7 @@ import {
   type PlannedStep,
   type ScreenAnalysisResult,
   type ScreenControlHighlight,
+  type UnifiedVoiceResponse,
   type VoiceCommandStageEvent,
 } from '../lib/companionApi';
 import {
@@ -143,6 +147,8 @@ export function CompanionPage() {
   const [continuousPermissionPrompt, setContinuousPermissionPrompt] = useState(false);
   const [interimTranscript, setInterimTranscript] = useState('');
   const [micNotice, setMicNotice] = useState<string | null>(null);
+  const [unifiedTurn, setUnifiedTurn] = useState<UnifiedVoiceResponse | null>(null);
+  const [voiceConversationId] = useState(() => `conv_${Date.now()}`);
 
   // Screen awareness & Phase 2 live session state (strictly ephemeral in memory)
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -285,9 +291,22 @@ export function CompanionPage() {
       }
 
       try {
-        const res = await triggerCompanionStop(reason);
+        const [res] = await Promise.all([
+          triggerCompanionStop(reason),
+          emergencyStopUnifiedVoice(reason).catch(() => null),
+        ]);
         if (res.session) setSessionState(res.session);
         if (res.task) setLiveTask(res.task);
+        setUnifiedTurn((prev) =>
+          prev
+            ? {
+                ...prev,
+                execution_status: 'cancelled',
+                pendingApprovals: [],
+                spoken_response: 'Emergency stop triggered.',
+              }
+            : prev,
+        );
         setMessages((prev) => [
           ...prev,
           {
@@ -810,17 +829,28 @@ export function CompanionPage() {
       // "Increase brightness by 10%" execute through the Local Linux Agent and
       // report real verification stages instead of hallucinating success in LLM chat.
       try {
-        const desktopReport = await executeCompanionVoiceCommand(finalText, controller.signal);
+        const desktopReport = await executeCompanionVoiceCommand(finalText, controller.signal, {
+          conversationId: voiceConversationId,
+          language,
+        });
+        if (desktopReport.unified) {
+          setUnifiedTurn(desktopReport.unified);
+          if (desktopReport.unified.stop_speech) {
+            stopAudioOutput();
+          }
+        }
         if (desktopReport.matched) {
           if (desktopReport.session) setSessionState(desktopReport.session);
           if (Array.isArray(desktopReport.approvals)) setApprovals(desktopReport.approvals);
-          const providerBadge = desktopReport.verified
-            ? `desktop · ${desktopReport.tool || 'verified'}`
-            : desktopReport.finalStage === 'permission_required'
-              ? 'desktop · permission required'
-              : desktopReport.finalStage === 'local_agent_disconnected'
-                ? 'desktop · disconnected'
-                : 'desktop · failed';
+          const providerBadge = desktopReport.unified?.routing_target
+            ? `${desktopReport.unified.routing_target} · ${desktopReport.unified.execution_status}`
+            : desktopReport.verified
+              ? `desktop · ${desktopReport.tool || 'verified'}`
+              : desktopReport.finalStage === 'permission_required'
+                ? 'desktop · permission required'
+                : desktopReport.finalStage === 'local_agent_disconnected'
+                  ? 'desktop · disconnected'
+                  : 'desktop · failed';
           setMessages((prev) =>
             prev.map((m) =>
               m.id === assistantId
@@ -835,7 +865,11 @@ export function CompanionPage() {
             ),
           );
           announce(desktopReport.reply);
-          if (desktopReport.reply.trim() && !controller.signal.aborted) {
+          if (
+            desktopReport.reply.trim() &&
+            !controller.signal.aborted &&
+            !desktopReport.unified?.stop_speech
+          ) {
             void speakText(desktopReport.reply);
           }
           if (abortRef.current === controller) abortRef.current = null;
@@ -863,6 +897,7 @@ export function CompanionPage() {
 
       let accumulated = '';
       let usedProvider = 'auto';
+      let chunkUnified: UnifiedVoiceResponse | undefined;
 
       try {
         for await (const chunk of streamCompanionChat(
@@ -870,6 +905,7 @@ export function CompanionPage() {
             messages: historyForApi,
             language,
             provider,
+            conversationId: voiceConversationId,
             screenFrameDataUrl: frameForTurn ?? undefined,
             ocrText: ocrText || undefined,
             accessibilitySummary: accessibilitySummary || undefined,
@@ -880,6 +916,13 @@ export function CompanionPage() {
         )) {
           if (chunk.error) {
             accumulated += `\n[Error: ${chunk.error}]`;
+          }
+          if (chunk.unified) {
+            chunkUnified = chunk.unified;
+            setUnifiedTurn(chunk.unified);
+            if (chunk.unified.stop_speech) {
+              stopAudioOutput();
+            }
           }
           if (chunk.delta) {
             accumulated += chunk.delta;
@@ -894,7 +937,7 @@ export function CompanionPage() {
           );
           if (chunk.interrupted || chunk.done) break;
         }
-        if (accumulated.trim() && !controller.signal.aborted) {
+        if (accumulated.trim() && !controller.signal.aborted && !chunkUnified?.stop_speech) {
           void speakText(accumulated);
         }
       } catch (err) {
@@ -1342,6 +1385,125 @@ export function CompanionPage() {
                 </button>
               </div>
             </div>
+
+            {(micActive || unifiedTurn) && (
+              <div
+                aria-label="Unified Voice Intelligence Bridge Status"
+                className="px-3.5 py-2 border-b border-[var(--color-border)] bg-[var(--color-bg-secondary)]/70 text-[11px] space-y-1.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 font-mono">
+                    <span
+                      className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 ${
+                        micActive
+                          ? 'border-[var(--color-success)]/50 bg-[var(--color-success)]/15 text-[var(--color-success)]'
+                          : 'border-[var(--color-border)] bg-[var(--color-surface)] text-[var(--color-text-secondary)]'
+                      }`}
+                    >
+                      {micActive ? (continuousMode ? 'Listening · Continuous' : 'Listening · PTT') : 'Mic Idle'}
+                    </span>
+                    {unifiedTurn && (
+                      <>
+                        <span className="text-[var(--color-text)]">
+                          {unifiedTurn.detected_language} · {unifiedTurn.detected_intent} → {unifiedTurn.routing_target}
+                        </span>
+                        {unifiedTurn.task_id && (
+                          <span className="text-[var(--color-text-secondary)]">
+                            Task {unifiedTurn.task_id}
+                          </span>
+                        )}
+                        <span
+                          className={`rounded border px-1.5 py-0.5 ${
+                            unifiedTurn.verification_status === 'verified'
+                              ? 'border-[var(--color-success)]/50 bg-[var(--color-success)]/15 text-[var(--color-success)]'
+                              : unifiedTurn.permission_status === 'approval_required'
+                                ? 'border-[var(--color-warning)]/50 bg-[var(--color-warning)]/15 text-[var(--color-warning)]'
+                                : unifiedTurn.verification_status === 'failed'
+                                  ? 'border-[var(--color-error)]/50 bg-[var(--color-error)]/15 text-[var(--color-error)]'
+                                  : 'border-[var(--color-border)] bg-[var(--color-surface)] text-[var(--color-text-secondary)]'
+                          }`}
+                        >
+                          {unifiedTurn.execution_status} / verify:{unifiedTurn.verification_status}
+                        </span>
+                      </>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void interruptUnifiedVoice('User clicked stop task').catch(() => {})}
+                      className="rounded border border-[var(--color-border)] bg-[var(--color-surface)] px-2 py-0.5 text-[10px] font-medium text-[var(--color-text)] hover:border-[var(--color-error)] cursor-pointer"
+                    >
+                      Stop Task
+                    </button>
+                  </div>
+                </div>
+
+                {unifiedTurn?.recognized_text && (
+                  <div className="text-[var(--color-text-secondary)] truncate">
+                    Transcript: <span className="text-[var(--color-text)]">{unifiedTurn.recognized_text}</span>
+                  </div>
+                )}
+
+                {unifiedTurn?.pendingApprovals && unifiedTurn.pendingApprovals.length > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-[var(--color-warning)]/50 bg-[var(--color-warning)]/10 px-2.5 py-1.5">
+                    <span className="text-[var(--color-text)]">
+                      Permission approval needed for <strong>{unifiedTurn.pendingApprovals[0].toolId}</strong> ({unifiedTurn.pendingApprovals[0].scope})
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const ap = unifiedTurn.pendingApprovals![0];
+                          void decideUaeVoiceApproval(ap.taskId, ap.id, 'approve').then((res) => {
+                            if (res.task) {
+                              setUnifiedTurn((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      execution_status: res.task!.status,
+                                      permission_status: 'approved',
+                                      pendingApprovals: [],
+                                      spoken_response: res.task!.summary,
+                                    }
+                                  : prev,
+                              );
+                            }
+                            void refreshAll();
+                          });
+                        }}
+                        className="rounded bg-[var(--color-accent)] px-2 py-0.5 text-[10px] font-semibold text-[var(--color-on-accent)] cursor-pointer"
+                      >
+                        Approve
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const ap = unifiedTurn.pendingApprovals![0];
+                          void decideUaeVoiceApproval(ap.taskId, ap.id, 'reject').then(() => {
+                            setUnifiedTurn((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    execution_status: 'cancelled',
+                                    permission_status: 'rejected',
+                                    pendingApprovals: [],
+                                  }
+                                : prev,
+                            );
+                            void refreshAll();
+                          });
+                        }}
+                        className="rounded border border-[var(--color-border)] bg-[var(--color-surface)] px-2 py-0.5 text-[10px] font-medium cursor-pointer"
+                      >
+                        Reject
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Messages */}
             <div className="flex-1 overflow-y-auto p-3.5 space-y-2.5">

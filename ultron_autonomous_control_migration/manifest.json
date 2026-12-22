@@ -1,0 +1,37 @@
+{
+  "name": "ultron-autonomous-control-migration",
+  "version": "1.1.0",
+  "additive": true,
+  "protected_paths_excluded": [
+    "src/ultron/",
+    "src/ultron/server/linux_desktop_control.py",
+    "scripts/start-ultron-linux.sh",
+    "openultron-ydotoold.service",
+    ".env",
+    "~/.config/ultron/secrets.env"
+  ],
+  "files": [
+    "server.ts",
+    "server/permissionManager.ts",
+    "server/terminalExecutor.ts",
+    "server/systemTools.ts",
+    "server/permissionsRouter.ts",
+    "server/safety.ts",
+    "server/voiceCommandRouter.ts",
+    "server/orchestrator.ts",
+    "local_agent/ultron_linux_agent.py",
+    "frontend/src/lib/systemControlApi.ts",
+    "frontend/src/pages/SystemControlPage.tsx",
+    "frontend/src/App.tsx",
+    "frontend/src/components/Sidebar/Sidebar.tsx"
+  ],
+  "tests": [
+    "server/permissionManager.test.ts",
+    "server/terminalExecutor.test.ts",
+    "server/systemTools.test.ts",
+    "server/permissionsRouter.test.ts",
+    "server/autonomousControlIntegration.test.ts",
+    "frontend/src/lib/systemControlApi.test.ts",
+    "local_agent/test_agent.py"
+  ]
+}

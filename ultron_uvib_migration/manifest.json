@@ -1,0 +1,29 @@
+{
+  "name": "ultron-uvib-migration",
+  "version": "1.0.0",
+  "description": "ULTRON Unified Voice & Intelligence Bridge (UVIB) additive migration bundle",
+  "files": [
+    "server.ts",
+    "server/readinessEngine.ts",
+    "server/reliabilityEngine.ts",
+    "server/voiceCommandRouter.ts",
+    "server/intentRouter.ts",
+    "server/voiceIntelligenceBridge.ts",
+    "server/voiceRouter.ts",
+    "server/companionRouter.ts",
+    "frontend/src/lib/companionApi.ts",
+    "frontend/src/pages/CompanionPage.tsx"
+  ],
+  "tests": [
+    "server/uvib.test.ts",
+    "frontend/src/lib/uvibApi.test.ts"
+  ],
+  "protected_excluded": [
+    ".env",
+    "~/.config/ultron/secrets.env",
+    "openultron-ydotoold.service",
+    "src/ultron/",
+    "src/ultron/server/linux_desktop_control.py",
+    "scripts/start-ultron-linux.sh"
+  ]
+}

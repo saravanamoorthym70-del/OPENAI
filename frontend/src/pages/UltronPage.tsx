@@ -703,24 +703,29 @@ export function UltronPage() {
     };
   }, [screenStream, screenAnalysisEnabled, screenSurface, settings.latencyMode, clearOverlays]);
 
-  // Ultron's look (orb or humanoid) is saved on the server, so a voice command, this panel and the
-  // Settings page agree. It is kept apart from the orb settings: switching must not restart the mic loop.
-  const [look, setLookState] = useState<Look>('orb');
-  const lookRef = useRef<Look>('orb');
+  // Ultron's look (orb or humanoid) is saved on the server and locally, so a voice command,
+  // this panel and the Settings page stay in sync without stale polling reverting a switch.
+  const [look, setLookState] = useState<Look>(() => {
+    try {
+      return localStorage.getItem('ultron.look') === 'humanoid' ? 'humanoid' : 'orb';
+    } catch {
+      return 'orb';
+    }
+  });
+  const lookRef = useRef<Look>(look);
+  const lookUpdatedAtRef = useRef<number>(0);
   lookRef.current = look;
   const setLook = (v: Look) => {
+    lookUpdatedAtRef.current = Date.now();
     setLookState(v);
+    try { localStorage.setItem('ultron.look', v); } catch { /* private mode */ }
     fetch(`/v1/ultron/sentinel?on=${v === 'humanoid'}`, { method: 'POST', headers: authHeaders() }).catch(() => undefined);
   };
 
-  // The humanoid follows this window's voice, or the desktop app's wake-word voice when this window is idle.
-  // It runs from the other local host name, so the browser gives it its own process: its heavy start-up
-  // and rendering never stall this window.
+  // The humanoid runs inside a sandboxed iframe so third-party/WebGL scene scripts remain isolated
+  // from Ultron's API credentials while receiving only valid voice state transitions via postMessage.
   const humanoidRef = useRef<HTMLIFrameElement>(null);
-  const isLocalHost = location.hostname === 'localhost' || location.hostname === '127.0.0.1';
-  const humanoidOrigin = isLocalHost
-    ? `${location.protocol}//${location.hostname === 'localhost' ? '127.0.0.1' : 'localhost'}${location.port ? `:${location.port}` : ''}`
-    : location.origin;
+  const humanoidOrigin = location.origin;
   useEffect(() => {
     if (look !== 'humanoid') return;
     const DESKTOP: Record<string, string> = { hearing: 'listening', follow: 'listening', thinking: 'thinking', speaking: 'speaking' };
@@ -1369,7 +1374,10 @@ export function UltronPage() {
       fetch(`/v1/ultron/events?client=hud&listening=${listening}`, { headers: authHeaders() })
         .then((r) => (r.ok ? r.json() : null))
         .then((d) => {
-          if (d?.look === 'humanoid' || d?.look === 'orb') setLookState(d.look);
+          if (Date.now() - lookUpdatedAtRef.current > 5000 && (d?.look === 'humanoid' || d?.look === 'orb')) {
+            setLookState(d.look);
+            try { localStorage.setItem('ultron.look', d.look); } catch { /* private mode */ }
+          }
           for (const ev of d?.events ?? []) {
             if (phaseRef.current === 'idle' || phaseRef.current === 'listening') void announce(ev.text);
             else say({ role: 'system', text: ev.text });
@@ -1908,9 +1916,16 @@ export function UltronPage() {
     <div className={`jv jv-${phase} jv-look-${look}`} style={{ '--acc': accent } as React.CSSProperties}>
       {look === 'humanoid' && (
         <div className="jv-humanoid" aria-hidden>
-          <iframe ref={humanoidRef} src={`${humanoidOrigin}/sentinel/index.html`} title="Ultron humanoid" tabIndex={-1}
-            // its own opaque origin: code it loads from the CDN can never call Ultron's API
-            sandbox="allow-scripts" />
+          <iframe
+            ref={humanoidRef}
+            src={`${humanoidOrigin}/sentinel/index.html`}
+            title="Ultron humanoid"
+            tabIndex={-1}
+            sandbox="allow-scripts"
+            onLoad={() => {
+              humanoidRef.current?.contentWindow?.postMessage({ state: phaseRef.current }, '*');
+            }}
+          />
         </div>
       )}
       <style>{CSS}</style>
