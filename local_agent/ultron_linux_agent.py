@@ -34,7 +34,8 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote_plus, urlparse
+from urllib.request import Request as UrlRequest, urlopen
 
 try:
     from wake_word import WakeWordEngine
@@ -142,6 +143,105 @@ CLOSE_APP_ALIASES: dict[str, str] = {
     "spotify": "spotify",
     "vlc": "vlc",
 }
+
+SITE_URLS: dict[str, str] = {
+    "github": "https://github.com",
+    "git hub": "https://github.com",
+    "youtube": "https://www.youtube.com",
+    "gmail": "https://mail.google.com",
+    "google": "https://www.google.com",
+    "whatsapp": "https://web.whatsapp.com",
+    "whatsapp web": "https://web.whatsapp.com",
+    "chatgpt": "https://chatgpt.com",
+    "chat gpt": "https://chatgpt.com",
+    "spotify web": "https://open.spotify.com",
+    "web spotify": "https://open.spotify.com",
+    "discord web": "https://discord.com/app",
+    "slack web": "https://app.slack.com",
+    "reddit": "https://www.reddit.com",
+    "stackoverflow": "https://stackoverflow.com",
+    "stack overflow": "https://stackoverflow.com",
+    "twitter": "https://x.com",
+    "x": "https://x.com",
+    "linkedin": "https://www.linkedin.com",
+    "instagram": "https://www.instagram.com",
+    "facebook": "https://www.facebook.com",
+    "netflix": "https://www.netflix.com",
+    "amazon": "https://www.amazon.in",
+    "wikipedia": "https://en.wikipedia.org",
+    "notion": "https://www.notion.so",
+    "figma": "https://www.figma.com",
+    "drive": "https://drive.google.com",
+    "google drive": "https://drive.google.com",
+    "docs": "https://docs.google.com",
+    "google docs": "https://docs.google.com",
+    "sheets": "https://sheets.google.com",
+    "google sheets": "https://sheets.google.com",
+    "calendar": "https://calendar.google.com",
+    "google calendar": "https://calendar.google.com",
+    "maps": "https://maps.google.com",
+    "google maps": "https://maps.google.com",
+    "claude": "https://claude.ai",
+    "gemini": "https://gemini.google.com",
+    "perplexity": "https://www.perplexity.ai",
+    "huggingface": "https://huggingface.co",
+    "hugging face": "https://huggingface.co",
+    "npm": "https://www.npmjs.com",
+    "npmjs": "https://www.npmjs.com",
+    "pypi": "https://pypi.org",
+    "hacker news": "https://news.ycombinator.com",
+    "hackernews": "https://news.ycombinator.com",
+}
+
+APP_LAUNCH_ALIASES: dict[str, list[str]] = {
+    "vs code": ["code", "code-oss", "codium"],
+    "vscode": ["code", "code-oss", "codium"],
+    "visual studio code": ["code", "code-oss", "codium"],
+    "code": ["code", "code-oss", "codium"],
+    "terminal": ["gnome-terminal", "org.gnome.Terminal", "ptyxis", "x-terminal-emulator", "konsole", "alacritty"],
+    "console": ["gnome-terminal", "org.gnome.Terminal", "ptyxis", "x-terminal-emulator"],
+    "gnome-terminal": ["gnome-terminal", "org.gnome.Terminal"],
+    "files": ["nautilus", "org.gnome.Nautilus"],
+    "file manager": ["nautilus", "org.gnome.Nautilus"],
+    "nautilus": ["nautilus", "org.gnome.Nautilus"],
+    "calculator": ["gnome-calculator", "org.gnome.Calculator"],
+    "calc": ["gnome-calculator", "org.gnome.Calculator"],
+    "gnome-calculator": ["gnome-calculator", "org.gnome.Calculator"],
+    "settings": ["gnome-control-center", "org.gnome.Settings"],
+    "system settings": ["gnome-control-center", "org.gnome.Settings"],
+    "gnome-control-center": ["gnome-control-center", "org.gnome.Settings"],
+    "chrome": ["google-chrome", "google-chrome-stable", "com.google.Chrome"],
+    "google chrome": ["google-chrome", "google-chrome-stable", "com.google.Chrome"],
+    "google-chrome": ["google-chrome", "google-chrome-stable", "com.google.Chrome"],
+    "firefox": ["firefox", "firefox_firefox", "org.mozilla.firefox"],
+    "browser": ["google-chrome", "firefox", "chromium"],
+    "web browser": ["google-chrome", "firefox", "chromium"],
+    "chromium": ["chromium", "chromium-browser", "org.chromium.Chromium"],
+    "spotify": ["spotify", "spotify_spotify", "com.spotify.Client"],
+    "discord": ["discord", "discord_discord", "com.discordapp.Discord"],
+    "libreoffice": ["libreoffice", "libreoffice-startcenter", "libreoffice-writer"],
+    "writer": ["libreoffice", "libreoffice-writer"],
+    "antigravity": ["antigravity", "Antigravity"],
+    "text editor": ["gnome-text-editor", "org.gnome.TextEditor", "gedit", "org.gnome.gedit"],
+    "editor": ["gnome-text-editor", "org.gnome.TextEditor", "gedit", "org.gnome.gedit"],
+    "gnome-text-editor": ["gnome-text-editor", "org.gnome.TextEditor"],
+    "gedit": ["gedit", "org.gnome.gedit"],
+    "system monitor": ["gnome-system-monitor", "org.gnome.SystemMonitor"],
+    "telegram": ["telegram-desktop", "org.telegram.desktop"],
+}
+
+DESKTOP_SEARCH_DIRS = (
+    Path.home() / ".local" / "share" / "applications",
+    Path("/usr/local/share/applications"),
+    Path("/usr/share/applications"),
+    Path("/var/lib/snapd/desktop/applications"),
+)
+
+BARE_DOMAIN_RE = re.compile(
+    r"^(?:www\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.[a-z]{2,24}(?:/[^\s\"'`<>|;$]*)?$",
+    re.IGNORECASE,
+)
+YOUTUBE_VIDEO_ID_RE = re.compile(r'"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"')
 
 ACTION_SPEED_PROFILES: dict[str, dict[str, Any]] = {
     "slow": {"move_delay_s": 0.18, "click_delay_s": 0.15, "key_delay_ms": 40},
@@ -353,6 +453,104 @@ class AgentState:
         if self.ydotool_socket:
             env["YDOTOOL_SOCKET"] = self.ydotool_socket
         return env
+
+    def _gui_env(self) -> dict[str, str]:
+        """Preserve Wayland/X11 session variables for detached GUI app and browser launches."""
+        env = self._ydotool_env()
+        uid = os.getuid() if hasattr(os, "getuid") else 1000
+        env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{uid}")
+        if not env.get("DISPLAY") and Path("/tmp/.X11-unix/X0").exists():
+            env["DISPLAY"] = ":0"
+        if not env.get("WAYLAND_DISPLAY"):
+            wayland_sock = Path(env["XDG_RUNTIME_DIR"]) / "wayland-0"
+            if wayland_sock.exists():
+                env["WAYLAND_DISPLAY"] = "wayland-0"
+        if not env.get("DBUS_SESSION_BUS_ADDRESS"):
+            bus_sock = Path(env["XDG_RUNTIME_DIR"]) / "bus"
+            if bus_sock.exists():
+                env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus_sock}"
+        return env
+
+    def _find_desktop_entry(self, candidates: list[str]) -> str | None:
+        """Look up an existing .desktop entry ID safely across standard XDG application dirs."""
+        norm_candidates = [c.strip().lower() for c in candidates if c.strip()]
+        stems_to_try = {c[:-8] if c.endswith(".desktop") else c for c in norm_candidates}
+
+        for base in DESKTOP_SEARCH_DIRS:
+            if not base.is_dir():
+                continue
+            try:
+                entries = sorted(base.iterdir())
+            except OSError:
+                continue
+            # 1. Exact stem match (fast path)
+            for entry in entries:
+                if entry.suffix != ".desktop" or not entry.is_file():
+                    continue
+                stem = entry.stem
+                if DANGEROUS_CHARS_RE.search(stem) or "/" in stem or "\\" in stem:
+                    continue
+                if stem.lower() in stems_to_try:
+                    return stem
+            # 2. Friendly Name= match inside .desktop file
+            for entry in entries:
+                if entry.suffix != ".desktop" or not entry.is_file():
+                    continue
+                stem = entry.stem
+                if DANGEROUS_CHARS_RE.search(stem) or "/" in stem or "\\" in stem:
+                    continue
+                try:
+                    for line in entry.read_text(encoding="utf-8", errors="ignore").splitlines()[:40]:
+                        if line.startswith("Name="):
+                            display_name = line[5:].strip().lower()
+                            if display_name in stems_to_try:
+                                return stem
+                            break
+                except OSError:
+                    continue
+        return None
+
+    def _normalize_open_url(self, raw_target: str) -> str:
+        """Resolve site alias, bare domain, or explicit safe HTTPS (or loopback HTTP) URL."""
+        cleaned = raw_target.strip()
+        if not cleaned or len(cleaned) > 512:
+            raise ValueError("open_url.url must be a non-empty URL or site name.")
+        alias_key = re.sub(r"\s+", " ", cleaned.lower()).strip()
+        if alias_key in SITE_URLS:
+            return SITE_URLS[alias_key]
+        if re.search(r"[\x00-\x1f\s\"'`<>|;$]", cleaned):
+            raise ValueError("open_url.url contains disallowed characters or whitespace.")
+        if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", cleaned):
+            if BARE_DOMAIN_RE.match(cleaned):
+                cleaned = f"https://{cleaned}"
+            elif re.match(r"^(?:localhost|127\.0\.0\.1)(?::\d+)?(?:/.*)?$", cleaned, re.IGNORECASE):
+                cleaned = f"http://{cleaned}"
+            else:
+                raise ValueError(f"open_url.url '{cleaned}' is not a recognized site or valid domain.")
+        parsed_url = urlparse(cleaned)
+        is_loopback = parsed_url.hostname in ("127.0.0.1", "localhost", "::1")
+        if parsed_url.scheme != "https" and not (parsed_url.scheme == "http" and is_loopback):
+            raise ValueError("open_url only allows https:// URLs.")
+        if not parsed_url.netloc:
+            raise ValueError("open_url.url must include a host.")
+        return cleaned
+
+    def _resolve_youtube_autoplay_url(self, query: str, fallback_url: str, timeout: float = 4.0) -> str:
+        """Best-effort lookup of the top YouTube video ID so play commands launch with autoplay=1."""
+        search_url = f"https://www.youtube.com/results?search_query={quote_plus(query)}"
+        try:
+            req = UrlRequest(
+                search_url,
+                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Ultron/1.0"},
+            )
+            with urlopen(req, timeout=timeout) as resp:
+                html = resp.read(655_360).decode("utf-8", errors="ignore")
+            match = YOUTUBE_VIDEO_ID_RE.search(html)
+            if match:
+                return f"https://www.youtube.com/watch?v={match.group(1)}&autoplay=1"
+        except Exception:
+            pass
+        return fallback_url
 
     def _prefer_ydotool(self) -> bool:
         session = os.environ.get("XDG_SESSION_TYPE", "").lower()
@@ -2080,39 +2278,101 @@ class AgentState:
             app_name = str(args.get("app", "")).strip()
             if not SAFE_APP_RE.match(app_name) or DANGEROUS_CHARS_RE.search(app_name):
                 raise ValueError(f"{tool}.app contains disallowed characters.")
+            key = re.sub(r"\s+", " ", app_name.lower()).strip()
+            candidates: list[str] = list(APP_LAUNCH_ALIASES.get(key, []))
+            for variant in (app_name, key, key.replace(" ", "-")):
+                if variant not in candidates:
+                    candidates.append(variant)
+
+            gui_env = self._gui_env()
+            # 1. Prefer verified .desktop entry via gtk-launch on GNOME Wayland
             if shutil.which("gtk-launch"):
-                subprocess.Popen(["gtk-launch", app_name], shell=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                return {"ok": True, "verified": True, "message": f"Launched application '{app_name}' via gtk-launch."}
-            binary = shutil.which(app_name)
-            if binary:
-                subprocess.Popen([binary], shell=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                return {"ok": True, "verified": True, "message": f"Launched application '{app_name}'."}
-            raise RuntimeError(f"Application '{app_name}' was not found on PATH or desktop entries.")
+                desktop_id = self._find_desktop_entry(candidates)
+                if desktop_id:
+                    subprocess.Popen(
+                        ["gtk-launch", desktop_id],
+                        shell=False,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                        env=gui_env,
+                    )
+                    return {
+                        "ok": True,
+                        "verified": True,
+                        "app": app_name,
+                        "desktop_id": desktop_id,
+                        "launcher": "gtk-launch",
+                        "message": f"Launched application '{app_name}' ({desktop_id}) via gtk-launch.",
+                    }
+
+            # 2. Fall back to verified executable on PATH
+            for cand in candidates:
+                if "/" in cand or "\\" in cand or DANGEROUS_CHARS_RE.search(cand):
+                    continue
+                binary = shutil.which(cand)
+                if binary:
+                    subprocess.Popen(
+                        [binary],
+                        shell=False,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                        env=gui_env,
+                    )
+                    return {
+                        "ok": True,
+                        "verified": True,
+                        "app": app_name,
+                        "binary": binary,
+                        "launcher": Path(binary).name,
+                        "message": f"Launched application '{app_name}' via {Path(binary).name}.",
+                    }
+
+            raise FileNotFoundError(
+                f"Application '{app_name}' was not found as an installed executable or .desktop entry."
+            )
 
         if tool == "open_url":
-            raw_url = str(args.get("url", "")).strip()
-            if not raw_url or len(raw_url) > 512 or re.search(r"[\x00-\x1f\s\"'`<>|;$]", raw_url):
-                raise ValueError("open_url.url contains disallowed characters or whitespace.")
-            parsed_url = urlparse(raw_url)
-            is_loopback = parsed_url.hostname in ("127.0.0.1", "localhost", "::1")
-            if parsed_url.scheme != "https" and not (parsed_url.scheme == "http" and is_loopback):
-                raise ValueError("open_url only allows https:// URLs.")
-            if not parsed_url.netloc:
-                raise ValueError("open_url.url must include a host.")
-            opener = shutil.which("xdg-open") or shutil.which("firefox") or shutil.which("google-chrome") or shutil.which("chromium")
-            if not opener:
-                raise RuntimeError("No browser opener (xdg-open, firefox, google-chrome, or chromium) is installed.")
-            subprocess.Popen([opener, raw_url], shell=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            raw_target = str(args.get("url", "")).strip()
+            target_url = self._normalize_open_url(raw_target)
+            parsed_url = urlparse(target_url)
             query = str(args.get("query", "")).strip()
-            msg = (
-                f"Opened YouTube in default browser for '{query}'."
-                if query and "youtube.com" in (parsed_url.hostname or "")
-                else f"Opened URL '{raw_url}' in default browser."
+            autoplay = bool(args.get("autoplay"))
+            if autoplay and query and "youtube.com" in (parsed_url.hostname or "") and "/results" in parsed_url.path:
+                target_url = self._resolve_youtube_autoplay_url(query, target_url)
+                parsed_url = urlparse(target_url)
+            opener = (
+                shutil.which("xdg-open")
+                or shutil.which("google-chrome")
+                or shutil.which("firefox")
+                or shutil.which("chromium")
             )
+            if not opener:
+                raise RuntimeError("No browser opener (xdg-open, google-chrome, firefox, or chromium) is installed.")
+            subprocess.Popen(
+                [opener, target_url],
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                env=self._gui_env(),
+            )
+            if query and "youtube.com" in (parsed_url.hostname or ""):
+                msg = (
+                    f"Opened YouTube video for '{query}' with autoplay."
+                    if "/watch" in parsed_url.path
+                    else f"Opened YouTube in default browser for '{query}'."
+                )
+            else:
+                msg = f"Opened URL '{target_url}' in default browser."
             return {
                 "ok": True,
                 "verified": True,
-                "url": raw_url,
+                "url": target_url,
                 "opener": Path(opener).name,
                 "message": msg,
             }

@@ -826,6 +826,9 @@ export function validateToolArguments(toolName: string, rawArgs: unknown): Valid
       if (input.service !== undefined && isSafeText(input.service, 1, 40)) {
         out.service = input.service.trim();
       }
+      if (typeof input.autoplay === "boolean") {
+        out.autoplay = input.autoplay;
+      }
       return { ok: true, args: out };
     }
 

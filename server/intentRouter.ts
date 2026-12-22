@@ -427,6 +427,9 @@ function matchMixedTask(
   if (openAndDoMatch?.[1] && openAndDoMatch?.[2]) {
     const openPart = openAndDoMatch[1].trim();
     const restPart = openAndDoMatch[2].trim();
+    if (/^youtube$/i.test(openPart) && /^(?:play|search|find|look\s+up)\b/i.test(restPart)) {
+      return null;
+    }
     const openCmd = parseDesktopVoiceCommand(`open ${openPart}`);
     const restCmd = parseDesktopVoiceCommand(restPart);
     if (openCmd && restCmd) {
@@ -617,16 +620,23 @@ export function classifyIntent(
     return mixed;
   }
 
-  // 2b. Explicit YouTube / URL playback & search commands before web_research or conversation
-  if (/\byoutube\b/i.test(lower)) {
-    const ytCmd = parseDesktopVoiceCommand(rawInput);
-    if (ytCmd) {
+  // 2b. Explicit YouTube, website opener, URL, bare play, and site-search commands before web_research or conversation
+  if (
+    /\b(?:youtube|google|github|amazon|wikipedia|gmail|whatsapp|chatgpt|spotify\s+web|reddit|stackoverflow|linkedin|instagram|facebook|netflix|notion|figma|claude|gemini|perplexity|huggingface|npmjs|pypi)\b/i.test(
+      lower,
+    ) ||
+    /^(?:please\s+)?(?:play|stream|put\s+on|go\s+to|visit|navigate\s+to)\s+/i.test(lower) ||
+    /https?:\/\//i.test(lower) ||
+    /\.(?:com|org|net|io|dev|ai|app|edu|gov|in|co|me|tv|xyz|info|uk|de|fr|jp|cc|gg|so|tech|cloud|site|online|store|news|wiki)\b/i.test(lower)
+  ) {
+    const webCmd = parseDesktopVoiceCommand(rawInput);
+    if (webCmd && (webCmd.tool === "open_url" || webCmd.tool === "open_application")) {
       return makeClassification({
         intent: "desktop_action",
         confidence: 0.94,
-        reason: `Matched YouTube desktop action: ${ytCmd.intentSummary}.`,
+        reason: `Matched desktop action: ${webCmd.intentSummary}.`,
         language,
-        desktopCommand: ytCmd,
+        desktopCommand: webCmd,
       });
     }
   }

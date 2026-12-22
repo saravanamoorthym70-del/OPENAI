@@ -727,3 +727,84 @@ test("Release 11: list_windows and focus_window parse EN, Tamil, and Tanglish in
   assert.equal(taFocus.requiresConfirmation, false);
 });
 
+test("Universal website opener, site search, bare YouTube autoplay, and desktop app aliases", () => {
+  // Websites by name
+  const gh = parseDesktopVoiceCommand("open github");
+  assert.equal(gh?.tool, "open_url");
+  assert.equal(gh?.args.url, "https://github.com/");
+
+  const gmail = parseDesktopVoiceCommand("open gmail");
+  assert.equal(gmail?.tool, "open_url");
+  assert.equal(gmail?.args.url, "https://mail.google.com/");
+
+  const wa = parseDesktopVoiceCommand("open whatsapp");
+  assert.equal(wa?.tool, "open_url");
+  assert.equal(wa?.args.url, "https://web.whatsapp.com/");
+
+  const gpt = parseDesktopVoiceCommand("open chatgpt");
+  assert.equal(gpt?.tool, "open_url");
+  assert.equal(gpt?.args.url, "https://chatgpt.com/");
+
+  const spotifyWeb = parseDesktopVoiceCommand("open spotify web");
+  assert.equal(spotifyWeb?.tool, "open_url");
+  assert.equal(spotifyWeb?.args.url, "https://open.spotify.com/");
+
+  // Bare domain & explicit URL
+  const domain = parseDesktopVoiceCommand("open github.com");
+  assert.equal(domain?.tool, "open_url");
+  assert.equal(domain?.args.url, "https://github.com/");
+
+  const goUrl = parseDesktopVoiceCommand("go to https://news.ycombinator.com");
+  assert.equal(goUrl?.tool, "open_url");
+  assert.equal(goUrl?.args.url, "https://news.ycombinator.com/");
+
+  // Reject unsafe schemes
+  assert.equal(parseDesktopVoiceCommand("go to javascript:alert(1)"), null);
+  assert.equal(parseDesktopVoiceCommand("open file:///etc/passwd"), null);
+
+  // Multi-engine search
+  const sGoogle = parseDesktopVoiceCommand("search react hooks on google");
+  assert.equal(sGoogle?.tool, "open_url");
+  assert.equal(sGoogle?.args.url, "https://www.google.com/search?q=react%20hooks");
+
+  const sGh = parseDesktopVoiceCommand("search rust async on github");
+  assert.equal(sGh?.tool, "open_url");
+  assert.equal(sGh?.args.url, "https://github.com/search?q=rust%20async");
+
+  const sAmz = parseDesktopVoiceCommand("search headphones on amazon");
+  assert.equal(sAmz?.tool, "open_url");
+  assert.equal(sAmz?.args.url, "https://www.amazon.in/s?k=headphones");
+
+  const sWiki = parseDesktopVoiceCommand("search linux on wikipedia");
+  assert.equal(sWiki?.tool, "open_url");
+  assert.equal(sWiki?.args.url, "https://en.wikipedia.org/wiki/Special:Search?search=linux");
+
+  // Bare YouTube autoplay
+  const ytAuto = parseDesktopVoiceCommand("play tamil song aeroplane from scene");
+  assert.equal(ytAuto?.tool, "open_url");
+  assert.equal(ytAuto?.args.service, "youtube");
+  assert.equal(ytAuto?.args.autoplay, true);
+  assert.equal(ytAuto?.args.query, "tamil song aeroplane from scene");
+
+  // Desktop apps
+  for (const [phrase, expectedApp] of [
+    ["open vs code", "code"],
+    ["launch code", "code"],
+    ["open calculator", "gnome-calculator"],
+    ["open files", "nautilus"],
+    ["open nautilus", "nautilus"],
+    ["open settings", "gnome-control-center"],
+    ["open chrome", "google-chrome"],
+    ["open spotify", "spotify"],
+    ["open discord", "discord"],
+    ["open libreoffice", "libreoffice"],
+    ["open antigravity", "antigravity"],
+    ["open text editor", "gnome-text-editor"],
+  ] as const) {
+    const parsed = parseDesktopVoiceCommand(phrase);
+    assert.equal(parsed?.tool, "open_application", `Expected open_application for "${phrase}"`);
+    assert.equal(parsed?.args.app, expectedApp, phrase);
+  }
+});
+
+

@@ -1135,7 +1135,102 @@ class TestUltronLinuxAgent(unittest.TestCase):
             )
             self.assertEqual(c_bad, 400, f"Expected 400 for unsafe URL: {bad_url!r}")
 
+    def test_open_url_site_alias_bare_domain_and_youtube_autoplay(self) -> None:
+        with mock.patch("ultron_linux_agent.shutil.which", side_effect=lambda n: "/usr/bin/xdg-open" if n == "xdg-open" else None):
+            with mock.patch("ultron_linux_agent.subprocess.Popen") as popen_mock:
+                c_gh, d_gh = self._request(
+                    "/v1/execute",
+                    method="POST",
+                    body={"tool": "open_url", "args": {"url": "github"}},
+                    token=self.token,
+                )
+                c_dom, d_dom = self._request(
+                    "/v1/execute",
+                    method="POST",
+                    body={"tool": "open_url", "args": {"url": "github.com"}},
+                    token=self.token,
+                )
+        self.assertEqual(c_gh, 200)
+        self.assertEqual(d_gh["url"], "https://github.com")
+        self.assertEqual(c_dom, 200)
+        self.assertEqual(d_dom["url"], "https://github.com")
+        for call in popen_mock.call_args_list:
+            self.assertEqual(call[1].get("shell"), False)
+            self.assertEqual(call[1].get("start_new_session"), True)
+
+        # YouTube autoplay resolves direct video ID when urlopen returns search HTML
+        fake_html = b'{"videoId":"dQw4w9WgXcQ","title":{"runs":[{"text":"Test"}]}}'
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def read(self, _n=-1):
+                return fake_html
+
+        with mock.patch("ultron_linux_agent.urlopen", return_value=_FakeResp()):
+            with mock.patch("ultron_linux_agent.shutil.which", side_effect=lambda n: "/usr/bin/xdg-open" if n == "xdg-open" else None):
+                with mock.patch("ultron_linux_agent.subprocess.Popen") as popen_mock:
+                    c_yt, d_yt = self._request(
+                        "/v1/execute",
+                        method="POST",
+                        body={
+                            "tool": "open_url",
+                            "args": {
+                                "url": "https://www.youtube.com/results?search_query=aeroplane%20from%20scene",
+                                "query": "aeroplane from scene",
+                                "service": "youtube",
+                                "autoplay": True,
+                            },
+                        },
+                        token=self.token,
+                    )
+        self.assertEqual(c_yt, 200)
+        self.assertEqual(d_yt["url"], "https://www.youtube.com/watch?v=dQw4w9WgXcQ&autoplay=1")
+        popen_mock.assert_called_once()
+        self.assertEqual(popen_mock.call_args[0][0], ["/usr/bin/xdg-open", "https://www.youtube.com/watch?v=dQw4w9WgXcQ&autoplay=1"])
+
+    def test_open_application_desktop_lookup_binary_fallback_and_real_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            desktop_dir = Path(tmpdir)
+            (desktop_dir / "org.gnome.Calculator.desktop").write_text(
+                "[Desktop Entry]\nName=Calculator\nExec=gnome-calculator\n",
+                encoding="utf-8",
+            )
+            with mock.patch("ultron_linux_agent.DESKTOP_SEARCH_DIRS", (desktop_dir,)):
+                with mock.patch("ultron_linux_agent.shutil.which", side_effect=lambda n: "/usr/bin/gtk-launch" if n == "gtk-launch" else None):
+                    with mock.patch("ultron_linux_agent.subprocess.Popen") as popen_mock:
+                        code, data = self._request(
+                            "/v1/execute",
+                            method="POST",
+                            body={"tool": "open_application", "args": {"app": "calculator"}},
+                            token=self.token,
+                        )
+                self.assertEqual(code, 200)
+                self.assertTrue(data["ok"])
+                self.assertEqual(data["desktop_id"], "org.gnome.Calculator")
+                popen_mock.assert_called_once()
+                self.assertEqual(popen_mock.call_args[0][0], ["gtk-launch", "org.gnome.Calculator"])
+                self.assertEqual(popen_mock.call_args[1].get("start_new_session"), True)
+
+                # Nonexistent app MUST return error even when gtk-launch exists on PATH
+                with mock.patch("ultron_linux_agent.shutil.which", side_effect=lambda n: "/usr/bin/gtk-launch" if n == "gtk-launch" else None):
+                    with mock.patch("ultron_linux_agent.subprocess.Popen") as popen_mock2:
+                        c_miss, d_miss = self._request(
+                            "/v1/execute",
+                            method="POST",
+                            body={"tool": "open_application", "args": {"app": "definitely-not-installed-app-xyz"}},
+                            token=self.token,
+                        )
+                self.assertGreaterEqual(c_miss, 400)
+                self.assertFalse(d_miss["ok"])
+                popen_mock2.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
+
 

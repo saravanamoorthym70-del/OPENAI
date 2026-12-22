@@ -11,6 +11,8 @@ import {
   normalizeOverlayAnnotations,
 } from "../frontend/src/lib/overlayAnnotations.ts";
 
+process.env.ULTRON_DISABLE_PERSISTED_PAIRING = "1";
+
 describe("Phase 3 — EN/Tamil/Tanglish voice approval parser", () => {
   it("parses English approvals accurately", () => {
     for (const phrase of [

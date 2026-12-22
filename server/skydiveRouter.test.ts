@@ -7,6 +7,8 @@ import { createCompanionRuntime } from "./companionRouter.ts";
 import { createSkydiveRouter } from "./skydiveRouter.ts";
 import { AuditLogger } from "./security.ts";
 
+process.env.ULTRON_DISABLE_PERSISTED_PAIRING = "1";
+
 async function createTestServer(opts?: {
   visionAgentUrl?: string;
   visionAgentToken?: string;
@@ -20,6 +22,7 @@ async function createTestServer(opts?: {
       generation += 1;
       return generation;
     },
+    recordUltronAction: () => {},
   });
   const skydive = createSkydiveRouter({
     companion,
@@ -354,3 +357,94 @@ test("Skydive include_screen=true degrades gracefully when local agent is unreac
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test("Skydive routes open github, open vs code, open calculator, and YouTube autoplay directly to /v1/execute", async () => {
+  const executedCalls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+  const mockAgent = http.createServer((req, res) => {
+    if (req.url === "/v1/health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, platform: "linux", desktop_session: "wayland" }));
+      return;
+    }
+    if (req.url === "/v1/capabilities") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, allowlisted_operations: ["open_url", "open_application"] }));
+      return;
+    }
+    if (req.url === "/v1/execute" && req.method === "POST") {
+      let body = "";
+      req.on("data", (c) => { body += c; });
+      req.on("end", () => {
+        const parsed = JSON.parse(body) as { tool: string; args: Record<string, unknown> };
+        executedCalls.push(parsed);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          ok: true,
+          verified: true,
+          message: `Executed ${parsed.tool}`,
+        }));
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => mockAgent.listen(0, "127.0.0.1", () => resolve()));
+  const agentPort = (mockAgent.address() as AddressInfo).port;
+  const { server, base } = await createTestServer();
+
+  try {
+    const pairRes = await fetch(`${base}/v1/companion/agent/connect`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url: `http://127.0.0.1:${agentPort}`,
+        token: "test-skydive-pairing-token-1234",
+      }),
+    });
+    assert.equal(pairRes.status, 200);
+
+    for (const [transcript, expectedTool] of [
+      ["open github", "open_url"],
+      ["open vs code", "open_application"],
+      ["open calculator", "open_application"],
+      ["play tamil song aeroplane from scene", "open_url"],
+    ] as const) {
+      const res = await fetch(`${base}/api/skydive/command`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          transcript,
+          active_window: "GNOME Shell",
+          include_screen: false,
+          conversation_id: "sky-open-test",
+        }),
+      });
+      assert.equal(res.status, 200);
+      const json = (await res.json()) as {
+        ok: boolean;
+        needs_confirmation: boolean;
+        actions_taken: Array<{ tool: string; status: string }>;
+      };
+      assert.equal(json.ok, true, `Expected ok=true for "${transcript}"`);
+      assert.equal(json.needs_confirmation, false);
+      assert.equal(json.actions_taken[0]?.tool, expectedTool);
+      assert.equal(json.actions_taken[0]?.status, "executed");
+    }
+
+    const actionCalls = executedCalls.filter((c) => c.tool !== "list_windows");
+    assert.equal(actionCalls.length, 4);
+    assert.equal(actionCalls[0].args.url, "https://github.com/");
+    assert.equal(actionCalls[1].args.app, "code");
+    assert.equal(actionCalls[2].args.app, "gnome-calculator");
+    assert.equal(actionCalls[3].args.service, "youtube");
+    assert.equal(actionCalls[3].args.autoplay, true);
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    mockAgent.closeAllConnections?.();
+    await new Promise<void>((resolve) => mockAgent.close(() => resolve()));
+  }
+});
+
