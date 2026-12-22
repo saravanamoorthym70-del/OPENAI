@@ -2,6 +2,7 @@ import { getAuthToken } from './workspaceApi';
 import type { ModelInfo, SavingsData, ServerInfo } from '../types';
 import { serializeToolCallArguments } from './tool-call';
 import { timeZoneHeaders } from './timezone';
+import { normalizeOverlayAnnotations, type OverlayAnnotation } from './overlayAnnotations';
 
 // ---------------------------------------------------------------------------
 // Supabase config
@@ -409,7 +410,15 @@ export async function transcribeGroqAudio(audioBlob: Blob, filename = 'recording
 }
 
 /** Send one explicitly opted-in screen frame to the local Ultron API. */
-export async function analyzeUltronScreen(image: string, question = 'Describe the current screen briefly.', signal?: AbortSignal): Promise<{ text: string; target: { x: number; y: number; label: string } | null }> {
+export async function analyzeUltronScreen(
+  image: string,
+  question = 'Describe the current screen briefly.',
+  signal?: AbortSignal,
+): Promise<{
+  text: string;
+  target: { x: number; y: number; label: string } | null;
+  annotations: OverlayAnnotation[];
+}> {
   const res = await apiFetch('/v1/ultron/screen/analyze', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -423,9 +432,11 @@ export async function analyzeUltronScreen(image: string, question = 'Describe th
   }
   const result = await res.json();
   const target = result.target && typeof result.target === 'object' ? result.target : null;
+  const normalized = normalizeOverlayAnnotations(result.annotations);
   return {
     text: String(result.text || ''),
     target: target ? { x: Number(target.x) || 0, y: Number(target.y) || 0, label: String(target.label || 'Look here') } : null,
+    annotations: normalized.annotations,
   };
 }
 

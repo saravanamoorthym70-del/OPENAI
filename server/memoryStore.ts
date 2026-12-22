@@ -13,9 +13,23 @@ export type MemoryCategory =
   | "task_history"
   | "language";
 
+export const DEFAULT_PROJECT_ID = "global";
+
+export function normalizeProjectId(raw?: unknown): string {
+  if (typeof raw !== "string") return DEFAULT_PROJECT_ID;
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64);
+  return cleaned || DEFAULT_PROJECT_ID;
+}
+
 export interface MemoryItem {
   id: string;
   userId: string;
+  projectId: string;
   category: MemoryCategory;
   content: string;
   metadata: Record<string, unknown>;
@@ -32,6 +46,7 @@ export interface ConversationTurn {
 export interface ConversationRecord {
   id: string;
   userId: string;
+  projectId: string;
   title: string;
   language: string;
   turns: ConversationTurn[];
@@ -118,6 +133,21 @@ export class PersistentMemoryStore {
       const raw = fs.readFileSync(this.persistPath, "utf8");
       const parsed = JSON.parse(raw) as Partial<PersistedShape>;
       if (parsed && typeof parsed.users === "object" && parsed.users !== null) {
+        // Backfill projectId on legacy entries so older stores stay compatible without bleeding.
+        for (const bucket of Object.values(parsed.users)) {
+          if (Array.isArray(bucket.memories)) {
+            bucket.memories = bucket.memories.map((m) => ({
+              ...m,
+              projectId: normalizeProjectId(m.projectId ?? m.metadata?.projectId),
+            }));
+          }
+          if (Array.isArray(bucket.conversations)) {
+            bucket.conversations = bucket.conversations.map((c) => ({
+              ...c,
+              projectId: normalizeProjectId(c.projectId),
+            }));
+          }
+        }
         this.data = { version: 1, users: parsed.users };
       }
     } catch {
@@ -150,6 +180,7 @@ export class PersistentMemoryStore {
     userId: string;
     content: string;
     category?: unknown;
+    projectId?: string;
     metadata?: Record<string, unknown>;
     sensitive?: boolean;
   }): { ok: boolean; item?: MemoryItem; error?: string; total?: number } {
@@ -174,15 +205,20 @@ export class PersistentMemoryStore {
     }
     const bucket = this.bucketFor(params.userId);
     const cleaned = redactSecrets(rawContent);
+    const projectId = normalizeProjectId(params.projectId ?? params.metadata?.projectId);
+    const safeMetadata =
+      params.metadata && typeof params.metadata === "object"
+        ? JSON.parse(redactSecrets(JSON.stringify(params.metadata)))
+        : {};
+    safeMetadata.projectId = projectId;
+
     const item: MemoryItem = {
       id: `mem_${crypto.randomBytes(6).toString("hex")}`,
       userId: params.userId,
+      projectId,
       category: normalizeCategory(params.category ?? params.metadata?.category),
       content: cleaned,
-      metadata:
-        params.metadata && typeof params.metadata === "object"
-          ? JSON.parse(redactSecrets(JSON.stringify(params.metadata)))
-          : {},
+      metadata: safeMetadata,
       created_at: Math.floor(Date.now() / 1000),
     };
     bucket.memories.unshift(item);
@@ -191,17 +227,57 @@ export class PersistentMemoryStore {
     return { ok: true, item: { ...item }, total: bucket.memories.length };
   }
 
-  list(userId: string, options?: { category?: MemoryCategory; limit?: number }): MemoryItem[] {
+  list(
+    userId: string,
+    options?: { category?: MemoryCategory; limit?: number; projectId?: string },
+  ): MemoryItem[] {
     const bucket = this.bucketFor(userId);
     const limit = Math.max(1, Math.min(200, options?.limit ?? 100));
-    const filtered = options?.category
-      ? bucket.memories.filter((m) => m.category === options.category)
-      : bucket.memories;
+    const scopeProject =
+      options?.projectId !== undefined ? normalizeProjectId(options.projectId) : undefined;
+
+    const filtered = bucket.memories.filter((m) => {
+      if (options?.category && m.category !== options.category) return false;
+      if (scopeProject !== undefined && normalizeProjectId(m.projectId) !== scopeProject) {
+        return false;
+      }
+      return true;
+    });
     return filtered.slice(0, limit).map((m) => ({ ...m }));
   }
 
-  search(userId: string, query: string, topK = 5, category?: MemoryCategory): Array<{
+  listProjects(userId: string): Array<{ projectId: string; count: number }> {
+    const bucket = this.bucketFor(userId);
+    const counts = new Map<string, number>();
+    for (const m of bucket.memories) {
+      const pid = normalizeProjectId(m.projectId);
+      counts.set(pid, (counts.get(pid) ?? 0) + 1);
+    }
+    for (const c of bucket.conversations) {
+      const pid = normalizeProjectId(c.projectId);
+      if (!counts.has(pid)) counts.set(pid, 0);
+    }
+    if (!counts.has(DEFAULT_PROJECT_ID)) counts.set(DEFAULT_PROJECT_ID, 0);
+    return Array.from(counts.entries())
+      .map(([projectId, count]) => ({ projectId, count }))
+      .sort((a, b) =>
+        a.projectId === DEFAULT_PROJECT_ID
+          ? -1
+          : b.projectId === DEFAULT_PROJECT_ID
+            ? 1
+            : b.count - a.count || a.projectId.localeCompare(b.projectId),
+      );
+  }
+
+  search(
+    userId: string,
+    query: string,
+    topK = 5,
+    category?: MemoryCategory,
+    projectId?: string,
+  ): Array<{
     id: string;
+    projectId: string;
     category: MemoryCategory;
     content: string;
     score: number;
@@ -211,9 +287,15 @@ export class PersistentMemoryStore {
     const bucket = this.bucketFor(userId);
     const q = String(query || "").trim().toLowerCase();
     const terms = q.split(/\s+/).filter((t) => t.length > 1);
-    const pool = category
-      ? bucket.memories.filter((m) => m.category === category)
-      : bucket.memories;
+    const scopeProject = projectId !== undefined ? normalizeProjectId(projectId) : undefined;
+
+    const pool = bucket.memories.filter((m) => {
+      if (category && m.category !== category) return false;
+      if (scopeProject !== undefined && normalizeProjectId(m.projectId) !== scopeProject) {
+        return false;
+      }
+      return true;
+    });
 
     const scored = pool
       .map((entry) => {
@@ -230,6 +312,7 @@ export class PersistentMemoryStore {
 
     return scored.map(({ entry, score }) => ({
       id: entry.id,
+      projectId: normalizeProjectId(entry.projectId),
       category: entry.category,
       content: entry.content,
       score: Number(score.toFixed(2)),
@@ -238,15 +321,44 @@ export class PersistentMemoryStore {
     }));
   }
 
-  deleteById(userId: string, id: string): boolean {
+  deleteById(userId: string, id: string, projectId?: string): boolean {
     const bucket = this.bucketFor(userId);
+    const scopeProject = projectId !== undefined ? normalizeProjectId(projectId) : undefined;
     const before = bucket.memories.length;
-    bucket.memories = bucket.memories.filter((m) => m.id !== id);
+    bucket.memories = bucket.memories.filter((m) => {
+      if (m.id !== id) return true;
+      if (scopeProject !== undefined && normalizeProjectId(m.projectId) !== scopeProject) {
+        return true;
+      }
+      return false;
+    });
     if (bucket.memories.length !== before) {
       this.save();
       return true;
     }
     return false;
+  }
+
+  clearProject(
+    userId: string,
+    projectId: string,
+  ): { projectId: string; deletedMemories: number; deletedConversations: number } {
+    const targetProject = normalizeProjectId(projectId);
+    const bucket = this.bucketFor(userId);
+    const beforeMem = bucket.memories.length;
+    const beforeConv = bucket.conversations.length;
+    bucket.memories = bucket.memories.filter(
+      (m) => normalizeProjectId(m.projectId) !== targetProject,
+    );
+    bucket.conversations = bucket.conversations.filter(
+      (c) => normalizeProjectId(c.projectId) !== targetProject,
+    );
+    const deletedMemories = beforeMem - bucket.memories.length;
+    const deletedConversations = beforeConv - bucket.conversations.length;
+    if (deletedMemories > 0 || deletedConversations > 0) {
+      this.save();
+    }
+    return { projectId: targetProject, deletedMemories, deletedConversations };
   }
 
   clearAll(userId: string): { deletedMemories: number; deletedConversations: number } {
@@ -286,6 +398,7 @@ export class PersistentMemoryStore {
 
   recordConversationTurn(params: {
     userId: string;
+    projectId?: string;
     conversationId?: string;
     userText: string;
     assistantText: string;
@@ -297,6 +410,7 @@ export class PersistentMemoryStore {
     if (containsSensitiveSecret(params.userText)) return null;
 
     const now = Date.now();
+    const projectId = normalizeProjectId(params.projectId);
     const cleanUser = redactSecrets(params.userText).slice(0, 2000);
     const cleanAssistant = redactSecrets(params.assistantText).slice(0, 4000);
 
@@ -307,6 +421,7 @@ export class PersistentMemoryStore {
       conv = {
         id: `conv_${crypto.randomBytes(6).toString("hex")}`,
         userId: params.userId,
+        projectId,
         title: cleanUser.slice(0, 60) || "Conversation",
         language: params.language,
         turns: [],
@@ -324,11 +439,14 @@ export class PersistentMemoryStore {
     return conv;
   }
 
-  listConversations(userId: string): ConversationRecord[] {
-    return this.bucketFor(userId).conversations.map((c) => ({
-      ...c,
-      turns: c.turns.slice(-6),
-    }));
+  listConversations(userId: string, projectId?: string): ConversationRecord[] {
+    const scopeProject = projectId !== undefined ? normalizeProjectId(projectId) : undefined;
+    return this.bucketFor(userId).conversations
+      .filter((c) => scopeProject === undefined || normalizeProjectId(c.projectId) === scopeProject)
+      .map((c) => ({
+        ...c,
+        turns: c.turns.slice(-6),
+      }));
   }
 
   deleteConversation(userId: string, id: string): boolean {
@@ -342,17 +460,27 @@ export class PersistentMemoryStore {
     return false;
   }
 
-  getStats(userId: string): {
+  getStats(userId: string, projectId?: string): {
     entries: number;
     conversations: number;
     backend: string;
+    projectId: string | null;
+    projects: Array<{ projectId: string; count: number }>;
     byCategory: Record<string, number>;
     frequentApps: Array<{ app: string; count: number }>;
     preferences: Record<string, string | boolean | number>;
   } {
     const bucket = this.bucketFor(userId);
+    const scopeProject = projectId !== undefined ? normalizeProjectId(projectId) : undefined;
+    const memories = scopeProject
+      ? bucket.memories.filter((m) => normalizeProjectId(m.projectId) === scopeProject)
+      : bucket.memories;
+    const conversations = scopeProject
+      ? bucket.conversations.filter((c) => normalizeProjectId(c.projectId) === scopeProject)
+      : bucket.conversations;
+
     const byCategory: Record<string, number> = {};
-    for (const m of bucket.memories) {
+    for (const m of memories) {
       byCategory[m.category] = (byCategory[m.category] ?? 0) + 1;
     }
     const frequentApps = Object.entries(bucket.frequentApps)
@@ -360,29 +488,41 @@ export class PersistentMemoryStore {
       .slice(0, 10)
       .map(([app, count]) => ({ app, count }));
     return {
-      entries: bucket.memories.length,
-      conversations: bucket.conversations.length,
+      entries: memories.length,
+      conversations: conversations.length,
       backend: this.backendLabel,
+      projectId: scopeProject ?? null,
+      projects: this.listProjects(userId),
       byCategory,
       frequentApps,
       preferences: { ...bucket.preferences },
     };
   }
 
-  exportAll(userId: string): {
+  exportAll(userId: string, projectId?: string): {
     exportedAt: string;
     userId: string;
+    projectId: string | null;
     memories: MemoryItem[];
     conversations: ConversationRecord[];
     preferences: Record<string, string | boolean | number>;
     frequentApps: Record<string, number>;
   } {
     const bucket = this.bucketFor(userId);
+    const scopeProject = projectId !== undefined ? normalizeProjectId(projectId) : undefined;
+    const memories = scopeProject
+      ? bucket.memories.filter((m) => normalizeProjectId(m.projectId) === scopeProject)
+      : bucket.memories;
+    const conversations = scopeProject
+      ? bucket.conversations.filter((c) => normalizeProjectId(c.projectId) === scopeProject)
+      : bucket.conversations;
+
     return {
       exportedAt: new Date().toISOString(),
       userId,
-      memories: bucket.memories.map((m) => ({ ...m })),
-      conversations: bucket.conversations.map((c) => ({ ...c, turns: [...c.turns] })),
+      projectId: scopeProject ?? null,
+      memories: memories.map((m) => ({ ...m })),
+      conversations: conversations.map((c) => ({ ...c, turns: [...c.turns] })),
       preferences: { ...bucket.preferences },
       frequentApps: { ...bucket.frequentApps },
     };

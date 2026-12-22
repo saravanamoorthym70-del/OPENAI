@@ -110,12 +110,16 @@ class OmniRouteEngine(_OpenAICompatibleEngine):
 
     @staticmethod
     def _cloud(kwargs: dict) -> dict:
-        """Skip hidden reasoning by default: Nemotron otherwise spends the token
-        budget "thinking" and can return empty content (all combo models accept
-        it). Override with ``OMNIROUTE_REASONING`` (e.g. ``low``); empty = omit."""
+        """Pass reasoning_effort only when explicitly configured via
+        ``ULTRON_REASONING_EFFORT`` (or legacy ``OMNIROUTE_REASONING``).
+        Default empty = omit so providers that reject or mishandle it work."""
         import os
 
-        effort = os.environ.get("OMNIROUTE_REASONING", "none").strip()
+        effort = (
+            os.environ.get("ULTRON_REASONING_EFFORT")
+            or os.environ.get("OMNIROUTE_REASONING")
+            or ""
+        ).strip()
         return {"reasoning_effort": effort, **kwargs} if effort else kwargs
 
     @staticmethod

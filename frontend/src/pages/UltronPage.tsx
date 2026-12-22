@@ -10,7 +10,9 @@ import { parseCommandIntent } from '../lib/ultronControl';
 import { ContinuousCommandQueue, RestartBackoff, SentenceBuffer, startSpeechSynthesisKeepAlive, type CommandSource } from '../lib/commandPipeline';
 import { canFallbackToDefaultMicrophone, microphoneConstraints, microphoneErrorMessage } from '../lib/microphone';
 import { computeSafeSpeechRate, isFastSynthVoice } from '../lib/tts';
-import { OrbParams, demoFrame, resolveOrbState, splitStatusFrames, type Effort, type ExecutionStage, type OrbEvent, type OrbState } from '../lib/orbStates';
+import { OrbParams, demoFrame, resolveOrbState, splitStatusFrames, type Effort, type ExecutionStage, type OrbEvent, type OrbState, type ResearchSourceRef } from '../lib/orbStates';
+import { ScreenOverlay } from '../components/ScreenOverlay';
+import { DEFAULT_OVERLAY_DURATION_MS, type OverlayAnnotation } from '../lib/overlayAnnotations';
 
 /**
  * Ultron voice mode — a holographic HUD around a reactive core.
@@ -22,7 +24,7 @@ import { OrbParams, demoFrame, resolveOrbState, splitStatusFrames, type Effort, 
 
 type Phase = 'idle' | 'listening' | 'thinking' | 'speaking';
 type Look = 'orb' | 'humanoid';
-type Line = { role: 'user' | 'ultron' | 'system' | 'status'; text: string; meta?: string; stage?: ExecutionStage };
+type Line = { role: 'user' | 'ultron' | 'system' | 'status'; text: string; meta?: string; stage?: ExecutionStage; sources?: ResearchSourceRef[] };
 
 const ACCENTS = {
   ultron: { label: 'Ultron red', c: '#ff2a1f' },
@@ -99,6 +101,8 @@ const HISTORY_LIMIT = 12;
 const FOLLOW_UP_MS = 30000; // wake word needed again after 30 s of quiet
 // Saying just one of these while Ultron talks stops it, with no reply.
 const STOP_WORDS = /^\s*(ok(ay)?\s+)?((ultron)\s+)?(stop|wait|hold on|enough|shut up|quiet|ruko|bas|chup|niruthu|pothum|podhum|vendam|venam|stop pannu|wait pannu|நிறுத்து|போதும்|வேண்டாம்)\b[\s.!,]*(ultron|please)?[\s.!]*$/i;
+// Short EN / Tamil / Tanglish confirmation & cancellation utterances should immediately interrupt and never be filtered as echo.
+const APPROVAL_BARGE_IN_WORDS = /^\s*(ok(ay)?\s+)?((ultron)\s+)?(yes|yeah|confirm|approve|proceed|cancel|no|nope|abort|deny|reject|aamam|aama|ama|seri|sari|venda|vendam|venam|illai|illa|rattu|ratthu|ஆம்|ஆமாம்|ஆமா|சரி|வேண்டாம்|வேண்டா|வேணாம்|இல்லை|ரத்து)\b/i;
 const THRESHOLDS = [0.035, 0.026, 0.018, 0.012, 0.008];
 
 function loadSettings(): Settings {
@@ -172,7 +176,8 @@ function cleanForSpeech(text: string, creator = ''): string {
     // Creator name is applied here, on this PC only; the cloud model never sees it.
     .replace(/\b(created |made |built )?by (your|my|the user's) creator\b/gi, by)
     .replace(/\bbuilt on Ultron\b/gi, by)
-    .replace(/[*_#`>~]/g, '')
+    .replace(/[*#`>~]/g, '')
+    .replace(/(^|\s)_+|_+(\s|$)/g, '$1$2')
     .replace(/\[(.*?)\]\(.*?\)/g, '$1')
     .replace(/\s+/g, ' ')
     .trim();
@@ -257,8 +262,18 @@ export function UltronPage() {
   }, []);
 
   const [phase, setPhase] = useState<Phase>('idle');
+  const [activeAgent, setActiveAgent] = useState<string | null>(null);
   const [log, setLog] = useState<Line[]>([]);
   const [draft, setDraft] = useState('');
+  type MemoryEntry = { id: string; projectId: string; category: string; content: string; created_at: number };
+  type MemoryProject = { projectId: string; count: number };
+  const [memProject, setMemProject] = useState<string>('global');
+  const [memProjects, setMemProjects] = useState<MemoryProject[]>([{ projectId: 'global', count: 0 }]);
+  const [memEntries, setMemEntries] = useState<MemoryEntry[]>([]);
+  const [memDraft, setMemDraft] = useState('');
+  const [memStatus, setMemStatus] = useState('');
+  const [memLoading, setMemLoading] = useState(false);
+  const [memConfirmClear, setMemConfirmClear] = useState(false);
   type Finding = { severity: string; title: string; target: string; detail: string };
   type Bounty = { active: string | null; in_scope?: string[]; counts?: Record<string, number>; findings?: Finding[] };
   const [bounty, setBounty] = useState<Bounty>({ active: null });
@@ -267,6 +282,127 @@ export function UltronPage() {
   const serverTtsAvailableRef = useRef<boolean | null>(null);
   const [micDevices, setMicDevices] = useState<MediaDeviceInfo[]>([]);
   const [micStatus, setMicStatus] = useState('Permission not requested');
+
+  const loadMemories = useCallback(async (targetProject: string) => {
+    const scope = targetProject.trim().toLowerCase() || 'global';
+    setMemLoading(true);
+    try {
+      const r = await fetch(`/v1/memory/list?projectId=${encodeURIComponent(scope)}&limit=50`, { headers: authHeaders() });
+      if (!r.ok) {
+        setMemStatus(`Unable to load memory (HTTP ${r.status}).`);
+        return;
+      }
+      const d = (await r.json()) as { entries?: MemoryEntry[]; projects?: MemoryProject[] };
+      setMemEntries(Array.isArray(d.entries) ? d.entries : []);
+      setMemProjects(Array.isArray(d.projects) && d.projects.length > 0 ? d.projects : [{ projectId: 'global', count: 0 }]);
+      setMemStatus('');
+    } catch {
+      setMemStatus('Unable to reach memory API.');
+    } finally {
+      setMemLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!showSettings) {
+      setMemConfirmClear(false);
+      return;
+    }
+    void loadMemories(memProject);
+  }, [showSettings, memProject, loadMemories]);
+
+  const saveMemory = useCallback(async () => {
+    const content = memDraft.trim();
+    if (!content) return;
+    const scope = memProject.trim().toLowerCase() || 'global';
+    setMemStatus('');
+    try {
+      const r = await fetch('/v1/memory/store', {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ content, projectId: scope, category: 'projects' }),
+      });
+      const d = (await r.json().catch(() => ({}))) as { detail?: string };
+      if (!r.ok) {
+        setMemStatus(d.detail || `Save failed (HTTP ${r.status}).`);
+        return;
+      }
+      setMemDraft('');
+      setMemStatus(`Saved to "${scope}".`);
+      void loadMemories(scope);
+    } catch {
+      setMemStatus('Save failed: network error.');
+    }
+  }, [loadMemories, memDraft, memProject]);
+
+  const deleteMemory = useCallback(async (id: string) => {
+    const scope = memProject.trim().toLowerCase() || 'global';
+    try {
+      const r = await fetch(`/v1/memory/${encodeURIComponent(id)}?projectId=${encodeURIComponent(scope)}`, {
+        method: 'DELETE',
+        headers: authHeaders(),
+      });
+      if (!r.ok) {
+        setMemStatus(`Delete failed (HTTP ${r.status}).`);
+        return;
+      }
+      setMemEntries((prev) => prev.filter((item) => item.id !== id));
+      setMemStatus('Memory entry deleted.');
+      void loadMemories(scope);
+    } catch {
+      setMemStatus('Delete failed: network error.');
+    }
+  }, [loadMemories, memProject]);
+
+  const exportMemories = useCallback(async () => {
+    const scope = memProject.trim().toLowerCase() || 'global';
+    try {
+      const r = await fetch(`/v1/memory/export?projectId=${encodeURIComponent(scope)}`, { headers: authHeaders() });
+      if (!r.ok) {
+        setMemStatus(`Export failed (HTTP ${r.status}).`);
+        return;
+      }
+      const data = await r.json();
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `ultron-memory-${scope}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      setMemStatus(`Exported "${scope}" JSON.`);
+    } catch {
+      setMemStatus('Export failed: network error.');
+    }
+  }, [memProject]);
+
+  const clearProjectMemory = useCallback(async () => {
+    const scope = memProject.trim().toLowerCase() || 'global';
+    if (!memConfirmClear) {
+      setMemConfirmClear(true);
+      setMemStatus(`Click confirm to clear all memories in "${scope}".`);
+      return;
+    }
+    setMemConfirmClear(false);
+    try {
+      const r = await fetch(`/v1/memory/project/${encodeURIComponent(scope)}`, {
+        method: 'DELETE',
+        headers: authHeaders(),
+      });
+      const d = (await r.json().catch(() => ({}))) as { deletedMemories?: number };
+      if (!r.ok) {
+        setMemStatus(`Clear failed (HTTP ${r.status}).`);
+        return;
+      }
+      setMemEntries([]);
+      setMemStatus(`Cleared ${d.deletedMemories ?? 0} item(s) from "${scope}".`);
+      void loadMemories(scope);
+    } catch {
+      setMemStatus('Clear failed: network error.');
+    }
+  }, [loadMemories, memConfirmClear, memProject]);
 
   useEffect(() => {
     let stopped = false;
@@ -316,6 +452,12 @@ export function UltronPage() {
   const [annotationMode, setAnnotationMode] = useState(false);
   const [annotation, setAnnotation] = useState<{ x: number; y: number; label: string } | null>(null);
   const [screenTarget, setScreenTarget] = useState<{ x: number; y: number; label: string } | null>(null);
+  const [overlayAnnotations, setOverlayAnnotations] = useState<OverlayAnnotation[]>([]);
+  const [overlayClearToken, setOverlayClearToken] = useState(0);
+  const clearOverlays = useCallback(() => {
+    setOverlayAnnotations([]);
+    setOverlayClearToken((n) => n + 1);
+  }, []);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const screenVideoRef = useRef<HTMLVideoElement>(null);
@@ -391,7 +533,8 @@ export function UltronPage() {
     setAnnotationMode(false);
     setAnnotation(null);
     setScreenTarget(null);
-  }, []);
+    clearOverlays();
+  }, [clearOverlays]);
 
   const placeAnnotation = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
     if (!annotationMode) return;
@@ -466,6 +609,29 @@ export function UltronPage() {
             : result.text;
           setGuidance(result.text);
           setScreenTarget(result.target ? { x: result.target.x / 10, y: result.target.y / 10, label: result.target.label } : null);
+          if (result.annotations.length > 0) {
+            setOverlayAnnotations(result.annotations);
+          } else if (result.target) {
+            const cx = Math.max(0, Math.min(1, result.target.x / 1000));
+            const cy = Math.max(0, Math.min(1, result.target.y / 1000));
+            const size = 0.08;
+            setOverlayAnnotations([
+              {
+                id: `target-${Date.now()}`,
+                x: Math.max(0, Math.min(1 - size, cx - size / 2)),
+                y: Math.max(0, Math.min(1 - size, cy - size / 2)),
+                w: size,
+                h: size,
+                label: result.target.label,
+                kind: 'circle',
+                color: '#34e1a1',
+                durationMs: DEFAULT_OVERLAY_DURATION_MS,
+                createdAt: Date.now(),
+              },
+            ]);
+          } else {
+            setOverlayAnnotations([]);
+          }
           setScreenAnalysisError('');
         }
       } catch (err) {
@@ -474,6 +640,7 @@ export function UltronPage() {
           setScreenAnalysisEnabled(false);
           visualContextRef.current = '';
           setScreenTarget(null);
+          clearOverlays();
         }
       } finally {
         screenAnalysisBusyRef.current = false;
@@ -489,7 +656,7 @@ export function UltronPage() {
       screenAnalysisBusyRef.current = false;
       setScreenAnalysisBusy(false);
     };
-  }, [screenStream, screenAnalysisEnabled, screenSurface, settings.latencyMode]);
+  }, [screenStream, screenAnalysisEnabled, screenSurface, settings.latencyMode, clearOverlays]);
 
   // Ultron's look (orb or humanoid) is saved on the server, so a voice command, this panel and the
   // Settings page agree. It is kept apart from the orb settings: switching must not restart the mic loop.
@@ -598,9 +765,9 @@ export function UltronPage() {
   const isEcho = useCallback((heard: string): boolean => {
     const recent = phaseRef.current === 'speaking' || phaseRef.current === 'thinking' || Date.now() - spokeAtRef.current < 1500;
     if (!recent) return false;
-    // After Ultron stops, a short answer like "send"/"cancel" is the user,
-    // even though the draft read-back contains those words.
-    if (phaseRef.current === 'listening' && /^\s*(send|yes|yeah|ok|cancel|no|nope|haan|nahi|stop)\b/i.test(heard)) return false;
+    // After Ultron stops (or while asking for confirmation), short EN/Tamil/Tanglish
+    // approval or cancel utterances belong to the user even if they echo read-back words.
+    if (APPROVAL_BARGE_IN_WORDS.test(heard)) return false;
     const reply: string[] = spokenRef.current.toLowerCase().match(/[a-z0-9']+/g) ?? [];
     const all: string[] = heard.toLowerCase().match(/[a-z0-9']+/g) ?? [];
     // Ignore little words ("the", "to", "it") that match any reply.
@@ -681,13 +848,12 @@ export function UltronPage() {
       netErrRef.current = 0;
       backoffRef.current.reset();
       setHeardLive(live);
-      // Barge-in: stop Ultron only while speaking (or explicit stop word while thinking),
-      // so a trailing echo or short fragment never cancels a brand-new desktop command.
+      // Voice barge-in: abort active stream + stop TTS immediately when the user speaks
+      // while Ultron is speaking or thinking (streaming a reply), then listen to the new command.
       const p = phaseRef.current;
-      if (settingsRef.current.bargeIn) {
-        if (STOP_WORDS.test(live) && (p === 'speaking' || p === 'thinking')) {
-          bargeRef.current();
-        } else if (p === 'speaking' && live.trim().split(/\s+/).length >= 2) {
+      if (settingsRef.current.bargeIn && (p === 'speaking' || p === 'thinking')) {
+        const wordCount = live.trim().split(/\s+/).filter(Boolean).length;
+        if (STOP_WORDS.test(live) || APPROVAL_BARGE_IN_WORDS.test(live) || wordCount >= 2) {
           bargeRef.current();
         }
       }
@@ -863,6 +1029,7 @@ export function UltronPage() {
     runIdRef.current++;
     orbRef.current.tools = 0;
     orbRef.current.effort = 'easy';
+    setActiveAgent(null);
     spokeAtRef.current = Date.now(); // keep filtering echo of the cut-off reply
     abortRef.current?.abort();
     abortRef.current = null;
@@ -939,12 +1106,8 @@ export function UltronPage() {
         });
       };
 
-      const body = { model: 'ultron-free', messages, temperature: 0.6, max_tokens: s.replyStyle === 'short' ? 300 : 900 };
-      // Retry the configured OmniRoute model only. A Qwen retry here produced
-      // a misleading "model not found" error on this Linux install.
-      const routes: Array<[string, object, HeadersInit]> = s.aiMode === 'cloud'
-        ? [['/omni/v1/chat/completions', { ...body, reasoning_effort: 'none' }, {}]]
-        : [];
+      // All AI routing goes through the Express backend (/v1/ultron/reply/stream).
+      // Do not fall back to /omni/v1/chat/completions directly (returns SPA HTML outside Vite proxy).
 
       let full = '';
       const sentenceBuffer = new SentenceBuffer();
@@ -963,17 +1126,21 @@ export function UltronPage() {
       // streamed so speech starts on the first sentence. If it fails before
       // answering, we fall back to plain streaming chat below.
       let desktopFailed = false;
+      let streamError: string | null = null;
       {
         let brainFailed = false;
         try {
           const r = await fetch('/v1/ultron/reply/stream', {
             method: 'POST',
             headers: authHeaders({ 'Content-Type': 'application/json' }),
-            // events: status frames (effort, tool use, verified execution stages) for the orb & transcript
-            body: JSON.stringify({ conversation_id: 'voice', messages, events: true, fast_mode: s.latencyMode === 'fast', provider_mode: s.aiMode }),
+            // events: status frames (effort, tool use, verified execution stages, active sub-agent) for the orb & transcript
+            body: JSON.stringify({ conversation_id: 'voice', project_id: memProject.trim().toLowerCase() || 'global', messages, events: true, fast_mode: s.latencyMode === 'fast', provider_mode: s.aiMode }),
             signal: abort.signal,
           });
-          if (!r.ok || !r.body) throw new Error(`brain ${r.status}`);
+          if (!r.ok || !r.body) {
+            const errBody = await r.text().catch(() => '');
+            throw new Error(`HTTP ${r.status}${errBody ? `: ${errBody.slice(0, 160)}` : ''}`);
+          }
           const reader = r.body.getReader();
           const dec = new TextDecoder();
           let partial = '';
@@ -982,7 +1149,17 @@ export function UltronPage() {
             const o = orbRef.current;
             if (ev.type === 'effort') o.effort = ev.level;
             else if (ev.type === 'tool') o.tools = Math.max(0, o.tools + (ev.phase === 'start' ? 1 : -1));
-            else if (ev.type === 'status') {
+            else if (ev.type === 'agent') {
+              setActiveAgent(ev.stage === 'completed' || ev.stage === 'cancelled' || ev.stage === 'failed' ? null : ev.agent);
+            } else if (ev.type === 'step') {
+              setActiveAgent(ev.stage === 'completed' || ev.stage === 'cancelled' || ev.stage === 'failed' ? null : ev.agent);
+              const stepLine: Line = {
+                role: 'status',
+                meta: ev.agent,
+                text: ev.detail ? `${ev.label} — ${ev.detail}` : ev.label,
+              };
+              setLog((l) => (l.length > 0 ? [...l.slice(0, -1), stepLine, l[l.length - 1]] : [stepLine]));
+            } else if (ev.type === 'status') {
               const statusLine: Line = {
                 role: 'status',
                 stage: ev.stage,
@@ -993,6 +1170,17 @@ export function UltronPage() {
               if (ev.stage === 'failed' || ev.stage === 'local_agent_disconnected' || ev.stage === 'permission_required') {
                 desktopFailed = true;
                 if (ev.stage !== 'permission_required') orbBeat('errorAt');
+              }
+            } else if (ev.type === 'sources') {
+              const safeSources = (ev.sources || []).filter((src) => /^https?:\/\//i.test(src.url)).slice(0, 8);
+              if (safeSources.length > 0) {
+                setLog((l) => {
+                  if (l.length === 0) return l;
+                  const last = l[l.length - 1];
+                  return last.role === 'ultron'
+                    ? [...l.slice(0, -1), { ...last, sources: safeSources }]
+                    : l;
+                });
               }
             } else if (ev.type === 'error') {
               brainFailed = true;
@@ -1008,32 +1196,24 @@ export function UltronPage() {
             events.forEach(onEvent);
             if (chunk) feed(chunk);
           }
-          if (brainFailed && !full) throw new Error('Cloud brain stream failed');
-        } catch {
+          if (brainFailed && !full) throw new Error('Backend reply stream reported an error.');
+        } catch (err) {
           if (runId !== runIdRef.current) return;
+          streamError = err instanceof Error ? err.message : String(err || 'Unknown stream error');
+          console.error('[ultron-ui] /v1/ultron/reply/stream error:', streamError);
         } finally {
           orbRef.current.tools = 0;
-        }
-      }
-      for (const [url, req, headers] of full ? [] : routes) {
-        try {
-          for await (const { delta } of streamTokens(url, req, abort.signal, headers)) feed(delta);
-          break;
-        } catch (e) {
-          if (runId !== runIdRef.current) return;
-          if (full) break; // never splice a reply from two models
-          // Insert the notice above the (still empty) reply line that deltas fill.
-          const note: Line = { role: 'system', text: 'The cloud brain is unavailable. Retrying the configured cloud model.' };
-          setLog((l) => [...l.slice(0, -1), note, l[l.length - 1]]);
+          if (runId === runIdRef.current) setActiveAgent(null);
         }
       }
       if (!full && runId === runIdRef.current) {
         orbBeat('errorAt');
-        const message = s.aiMode === 'local'
+        const baseMessage = s.aiMode === 'local'
           ? `Offline model unavailable. Start Ollama and install ${providerStatus?.local.configured_model || 'the configured model'}.`
           : s.aiMode === 'auto'
-            ? 'Cloud and local models did not answer. Check OmniRoute, Ollama, and the local model.'
-            : 'No cloud model answered. Check OmniRoute and its configured provider connection.';
+            ? 'Cloud and local models did not answer. Check Gemini, OmniRoute, or Ollama.'
+            : 'No cloud model answered. Check the configured backend AI provider.';
+        const message = streamError ? `${baseMessage} (${streamError})` : baseMessage;
         setLog((l) => [...l.slice(0, -1), { role: 'system', text: message }]);
       }
       if (full) {
@@ -1057,7 +1237,7 @@ export function UltronPage() {
         resume();
       }
     },
-    [go, orbBeat, playBrowser, playKokoro, resume, say, screenAnalysisEnabled, providerStatus],
+    [go, orbBeat, playBrowser, playKokoro, resume, say, screenAnalysisEnabled, providerStatus, memProject],
   );
   const respondRef = useRef(respond);
   respondRef.current = respond;
@@ -1338,23 +1518,30 @@ export function UltronPage() {
         else if (actions) setActions(null);
         else {
           const now = Date.now();
-          if (now - escapeAtRef.current < 650) {
+          if (now - escapeAtRef.current < 1000) {
+            escapeAtRef.current = 0;
+            interrupt();
+            commandQueueRef.current?.clear();
             void interruptUltronReply('voice', true).catch(() => undefined);
-            shutdown();
-            navigate('/');
+            stopMic();
+            stopScreenShare();
+            clearOverlays();
+            go('idle');
+            say({ role: 'system', text: 'Emergency stop (Esc×2): cancelled active streams and agent commands.' });
           } else {
             escapeAtRef.current = now;
             if (phaseRef.current === 'thinking' || phaseRef.current === 'speaking') {
               interrupt();
               commandQueueRef.current?.clear();
+              clearOverlays();
               void interruptUltronReply('voice', true).catch(() => undefined);
               resume();
-              say({ role: 'system', text: 'Stopped. Press Escape again to exit voice mode.' });
+              say({ role: 'system', text: 'Stopped. Press Escape again within 1s for emergency stop.' });
             } else if (streamRef.current) {
               stopMic();
-              say({ role: 'system', text: 'Listening paused. Press Escape again to exit voice mode.' });
+              say({ role: 'system', text: 'Listening paused. Press Escape again within 1s for emergency stop.' });
             } else {
-              say({ role: 'system', text: 'Press Escape again to exit voice mode.' });
+              say({ role: 'system', text: 'Press Escape again within 1s for emergency stop.' });
             }
           }
         }
@@ -1362,7 +1549,7 @@ export function UltronPage() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [actions, interrupt, navigate, onCore, resume, say, showSettings, shutdown, stopMic]);
+  }, [actions, clearOverlays, go, interrupt, onCore, resume, say, showSettings, stopMic, stopScreenShare]);
 
   // Optional manual pointer takeover (disabled by default so normal mouse movement
   // never interrupts continuous hands-free voice flow).
@@ -1397,9 +1584,9 @@ export function UltronPage() {
         if (stopped) return;
         const previous = interruptGenerationRef.current;
         interruptGenerationRef.current = generation;
-        if (previous !== null && previous !== generation) {
+        if (previous !== null && generation > previous) {
           interrupt();
-          void interruptUltronReply('voice', true).catch(() => undefined);
+          clearOverlays();
           stopMic();
           stopScreenShare();
           go('idle');
@@ -1412,7 +1599,7 @@ export function UltronPage() {
     void poll();
     const timer = window.setInterval(() => void poll(), 350);
     return () => { stopped = true; window.clearInterval(timer); };
-  }, [go, interrupt, say, stopMic, stopScreenShare]);
+  }, [clearOverlays, go, interrupt, say, stopMic, stopScreenShare]);
 
   useEffect(() => () => shutdown(), [shutdown]);
 
@@ -1459,6 +1646,26 @@ export function UltronPage() {
       raf = requestAnimationFrame(frame);
       const p = phaseRef.current;
       const micLevel = rms(micAnalyserRef.current);
+
+      // VAD energy-onset barge-in fallback for non-browser STT (Whisper / Groq) modes.
+      if (
+        settingsRef.current.bargeIn &&
+        settingsRef.current.ears !== 'browser' &&
+        streamRef.current &&
+        (p === 'speaking' || p === 'thinking')
+      ) {
+        const v = vadRef.current;
+        const bargeThr = Math.max((THRESHOLDS[settingsRef.current.sensitivity - 1] ?? 0.018) * 2.2, v.floor * 4.5);
+        if (micLevel > bargeThr) {
+          if (!v.aboveSince) v.aboveSince = t;
+          if (t - v.aboveSince > ONSET_MS + 120) {
+            v.aboveSince = 0;
+            bargeRef.current();
+          }
+        } else {
+          v.aboveSince = 0;
+        }
+      }
 
       if (p === 'listening' && recorderRef.current) {
         const v = vadRef.current;
@@ -1567,6 +1774,11 @@ export function UltronPage() {
       )}
       <style>{CSS}</style>
       <div className="jv-grid" aria-hidden />
+      <ScreenOverlay
+        annotations={overlayAnnotations}
+        clearToken={overlayClearToken}
+        defaultDurationMs={DEFAULT_OVERLAY_DURATION_MS}
+      />
       {/* Local creator credit on the launch splash */}
       <div className="jv-splash" aria-hidden>
         <div className="jv-brand">U·L·T·R·O·N</div>
@@ -1650,11 +1862,11 @@ export function UltronPage() {
             </div>
           </div>
           <label className="jv-screen-consent">
-            <input type="checkbox" checked={screenAnalysisEnabled} onChange={(e) => { setScreenAnalysisError(''); if (!e.target.checked) { visualContextRef.current = ''; setScreenTarget(null); } setScreenAnalysisEnabled(e.target.checked); }} />
-            <span>Analyze live frames with Groq Vision (about every 2.5 seconds)</span>
+            <input type="checkbox" checked={screenAnalysisEnabled} onChange={(e) => { setScreenAnalysisError(''); if (!e.target.checked) { visualContextRef.current = ''; setScreenTarget(null); clearOverlays(); } setScreenAnalysisEnabled(e.target.checked); }} />
+            <span>Analyze live frames with Vision (about every 2.5 seconds)</span>
             <small>{screenAnalysisBusy ? 'Analyzing…' : screenAnalysisEnabled ? 'Live analysis on' : 'Off'}</small>
           </label>
-          <p className="jv-screen-analysis-result">Guidance appears in this window. Desktop-wide overlay is disabled while its cursor pass-through cannot be guaranteed on Wayland.</p>
+          <p className="jv-screen-analysis-result">Click-through highlight overlay renders in this window (auto-fades in 6 s; cleared by Esc×2 or interrupt). Native Wayland desktop-wide pass-through still requires compositor support.</p>
           {screenSurface && screenSurface !== 'monitor' && <p className="jv-screen-analysis-error">Coordinate-based desktop actions need full-monitor sharing. This shared {screenSurface} can still be described and marked here.</p>}
           {screenAnalysisError && <p className="jv-screen-analysis-error" role="status">{screenAnalysisError}</p>}
           {guidance && <p className="jv-screen-analysis-result"><b>Latest screen reading:</b> {guidance}</p>}
@@ -1693,6 +1905,21 @@ export function UltronPage() {
                         : 'System'}
                 </b>
                 {l.text || <span className="jv-dots" aria-label="thinking">···</span>}
+                {l.sources && l.sources.length > 0 && (
+                  <span className="block mt-1.5 text-[11px] opacity-85 space-x-2">
+                    {l.sources.map((src, sIdx) => (
+                      <a
+                        key={`${src.url}-${sIdx}`}
+                        href={src.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="underline decoration-dotted hover:opacity-100 inline-block"
+                      >
+                        [{sIdx + 1}] {src.title}
+                      </a>
+                    ))}
+                  </span>
+                )}
               </p>
             ))}
           </div>
@@ -1716,6 +1943,7 @@ export function UltronPage() {
           <div className="jv-status" role="status">
             <span className="jv-dot" />
             {statusText}
+            {activeAgent ? ` · ${activeAgent}` : ''}
             {queuedCount > 0 ? ` · ${queuedCount} queued` : ''}
           </div>
           <p className="jv-live" aria-live="polite">{heardLive && `“${heardLive}”`}</p>
@@ -2027,6 +2255,63 @@ export function UltronPage() {
               Moving the mouse stops Ultron and releases the microphone
             </label>
 
+            <fieldset className="jv-mem">
+              <legend>Memory &amp; privacy</legend>
+              <label>
+                Project scope
+                <input
+                  value={memProject}
+                  list="ultron-memory-projects"
+                  onChange={(e) => { setMemConfirmClear(false); setMemProject(e.target.value); }}
+                  placeholder="global"
+                />
+                <datalist id="ultron-memory-projects">
+                  {memProjects.map((p) => (
+                    <option key={p.projectId} value={p.projectId}>{p.projectId} ({p.count})</option>
+                  ))}
+                </datalist>
+              </label>
+              <div className="jv-mem-add">
+                <input
+                  value={memDraft}
+                  onChange={(e) => setMemDraft(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void saveMemory(); } }}
+                  placeholder="Add project-scoped note"
+                  aria-label="New memory note"
+                />
+                <button type="button" onClick={() => void saveMemory()} disabled={!memDraft.trim()}>Save</button>
+              </div>
+              <div className="jv-mem-actions">
+                <button type="button" onClick={() => void loadMemories(memProject)}>Refresh</button>
+                <button type="button" onClick={() => void exportMemories()}>Export JSON</button>
+                <button
+                  type="button"
+                  className={memConfirmClear ? 'danger' : ''}
+                  onClick={() => void clearProjectMemory()}
+                >
+                  {memConfirmClear ? 'Confirm clear' : 'Clear project'}
+                </button>
+              </div>
+              {memStatus && <p className="jv-settings-note" role="status">{memStatus}</p>}
+              <div className="jv-mem-list">
+                {memLoading ? (
+                  <p className="jv-settings-note">Loading memories…</p>
+                ) : memEntries.length === 0 ? (
+                  <p className="jv-settings-note">No stored memories in “{memProject.trim().toLowerCase() || 'global'}”.</p>
+                ) : (
+                  memEntries.map((m) => (
+                    <div key={m.id} className="jv-mem-item">
+                      <div>
+                        <span className="jv-mem-cat">{m.category}</span>
+                        <p>{m.content}</p>
+                      </div>
+                      <button type="button" aria-label={`Delete memory ${m.id}`} onClick={() => void deleteMemory(m.id)}>Delete</button>
+                    </div>
+                  ))
+                )}
+              </div>
+            </fieldset>
+
             <button className="jv-reset" onClick={() => update(DEFAULTS)}>
               Reset to defaults
             </button>
@@ -2202,6 +2487,17 @@ const CSS = `
 .jv-swatches button.on{border-color:#fff}
 .jv-reset{height:44px;border:1px solid var(--line);border-radius:10px;background:transparent;color:var(--muted);cursor:pointer}
 .jv-reset:hover{color:var(--text);border-color:var(--acc)}
+.jv-mem{border:1px solid var(--line)!important;border-radius:12px;padding:12px!important;gap:10px!important}
+.jv-mem legend{padding:0 6px;font:600 11px/1 "Cascadia Mono",Consolas,monospace;letter-spacing:.2em;text-transform:uppercase;color:var(--acc)}
+.jv-mem-add,.jv-mem-actions{display:flex;gap:8px;flex-wrap:wrap}
+.jv-mem-add input{flex:1;min-width:0;height:36px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:#0a1a22;color:var(--text);font-size:13px}
+.jv-mem button{height:34px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:transparent;color:var(--text);font-size:12px;cursor:pointer}
+.jv-mem button:disabled{opacity:.45;cursor:not-allowed}
+.jv-mem button.danger{border-color:#ff4d5e;color:#ff8a95}
+.jv-mem-list{display:flex;flex-direction:column;gap:8px;max-height:190px;overflow-y:auto}
+.jv-mem-item{display:flex;justify-content:space-between;align-items:flex-start;gap:8px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:rgba(10,26,34,.55)}
+.jv-mem-item p{margin:2px 0 0;font-size:12px;line-height:1.35;color:var(--text);overflow-wrap:anywhere}
+.jv-mem-cat{font:600 10px/1 "Cascadia Mono",Consolas,monospace;letter-spacing:.12em;text-transform:uppercase;color:var(--acc)}
 .sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
 @keyframes jv-rot{to{transform:rotate(360deg)}}
 @keyframes jv-blink{50%{opacity:.35}}

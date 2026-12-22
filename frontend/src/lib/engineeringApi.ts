@@ -222,8 +222,21 @@ async function engFetch<T>(path: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
+function normalizeTaskState(raw: EngineeringTaskState): EngineeringTaskState {
+  const maybeCamel = raw as EngineeringTaskState & { pendingApprovals?: unknown };
+  const pending_approvals = Array.isArray(raw?.pending_approvals)
+    ? raw.pending_approvals
+    : Array.isArray(maybeCamel?.pendingApprovals)
+      ? (maybeCamel.pendingApprovals as ApprovalRequest[])
+      : [];
+  return {
+    ...raw,
+    pending_approvals,
+  };
+}
+
 export const engineeringApi = {
-  getState: () => engFetch<EngineeringTaskState>('/state'),
+  getState: () => engFetch<EngineeringTaskState>('/state').then(normalizeTaskState),
   getReport: () => engFetch<Record<string, unknown>>('/report'),
   getHistory: () => engFetch<{ history: EngineeringHistoryItem[] }>('/history'),
   startTask: (payload: {
@@ -236,19 +249,22 @@ export const engineeringApi = {
     engFetch<EngineeringTaskState>('/tasks/start', {
       method: 'POST',
       body: JSON.stringify(payload),
-    }),
-  pauseTask: () => engFetch<EngineeringTaskState>('/tasks/pause', { method: 'POST' }),
-  resumeTask: () => engFetch<EngineeringTaskState>('/tasks/resume', { method: 'POST' }),
-  stopImmediately: () => engFetch<EngineeringTaskState>('/tasks/stop', { method: 'POST' }),
+    }).then(normalizeTaskState),
+  pauseTask: () =>
+    engFetch<EngineeringTaskState>('/tasks/pause', { method: 'POST' }).then(normalizeTaskState),
+  resumeTask: () =>
+    engFetch<EngineeringTaskState>('/tasks/resume', { method: 'POST' }).then(normalizeTaskState),
+  stopImmediately: () =>
+    engFetch<EngineeringTaskState>('/tasks/stop', { method: 'POST' }).then(normalizeTaskState),
   decideApproval: (approvalId: string, approve: boolean, note = '') =>
     engFetch<EngineeringTaskState>(`/approvals/${encodeURIComponent(approvalId)}/decide`, {
       method: 'POST',
       body: JSON.stringify({ approve, note }),
-    }),
+    }).then(normalizeTaskState),
   rollback: () =>
     engFetch<{ restored_files: string[]; state: EngineeringTaskState }>('/rollback', {
       method: 'POST',
-    }),
+    }).then((res) => ({ ...res, state: normalizeTaskState(res.state) })),
   listMemory: (query = '') =>
     engFetch<{ entries: EngineeringMemoryEntry[] }>(
       query ? `/memory?q=${encodeURIComponent(query)}` : '/memory',
@@ -269,4 +285,44 @@ export const engineeringApi = {
     }),
   clearMemory: () =>
     engFetch<{ removed_count: number }>('/memory', { method: 'DELETE' }),
+  getAiProvidersStatus: async (): Promise<AiProvidersStatus> => {
+    const token = getAuthToken();
+    const headers: Record<string, string> = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch('/v1/providers/status', { headers });
+    if (!res.ok) throw new Error(`Provider status failed (${res.status})`);
+    return (await res.json()) as AiProvidersStatus;
+  },
 };
+
+export interface AiProvidersStatus {
+  activeProvider: string;
+  activeModel: string;
+  gemini: {
+    configured: boolean;
+    model: string;
+  };
+  nvidia: {
+    configured: boolean;
+    primaryConfigured: boolean;
+    secondaryConfigured: boolean;
+    activeKeySlot: 'primary' | 'secondary' | 'none';
+    primaryEnvName: string | null;
+    secondaryEnvName: string | null;
+    endpoint: string;
+    defaultModel: string;
+    circuitBreaker: {
+      primaryCooling: boolean;
+      secondaryCooling: boolean;
+      primaryCoolingUntilMs: number | null;
+      secondaryCoolingUntilMs: number | null;
+      failoverCount: number;
+      totalCalls: number;
+    };
+  };
+  ollama: {
+    reachable: boolean;
+    baseUrl: string;
+    model: string;
+  };
+}

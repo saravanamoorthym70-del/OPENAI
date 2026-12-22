@@ -377,6 +377,46 @@ export const ALLOWLISTED_TOOLS: Record<string, ToolDefinition> = {
     reversible: true,
     timeoutMs: 4000,
   },
+  read_file: {
+    name: "read_file",
+    label: "Read File",
+    description: "Read a UTF-8 text file confined inside the user home directory.",
+    riskLevel: "low",
+    category: "document",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 5000,
+  },
+  create_file: {
+    name: "create_file",
+    label: "Create File",
+    description: "Create a text file inside the user home directory (overwrite requires approval).",
+    riskLevel: "medium",
+    category: "document",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 5000,
+  },
+  move_file: {
+    name: "move_file",
+    label: "Move File",
+    description: "Move a file or directory inside the user home directory (overwrite requires approval).",
+    riskLevel: "medium",
+    category: "document",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 6000,
+  },
+  rename_file: {
+    name: "rename_file",
+    label: "Rename File",
+    description: "Rename a file inside its current directory within the user home directory (overwrite requires approval).",
+    riskLevel: "medium",
+    category: "document",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 6000,
+  },
   delete_file: {
     name: "delete_file",
     label: "Delete File",
@@ -808,6 +848,57 @@ export function validateToolArguments(toolName: string, rawArgs: unknown): Valid
       return { ok: true, args: { direction, amount: Math.round(input.amount) } };
     }
 
+    case "read_file": {
+      if (!isSafePath(input.path, true)) {
+        return { ok: false, args: {}, error: "read_file.path must be a non-system user path without '..'." };
+      }
+      return { ok: true, args: { path: input.path.trim() } };
+    }
+
+    case "create_file": {
+      if (!isSafePath(input.path, true)) {
+        return { ok: false, args: {}, error: "create_file.path must be a non-system user path without '..'." };
+      }
+      const content = input.content === undefined ? "" : input.content;
+      if (typeof content !== "string" || content.length > 65536 || content.includes("\0")) {
+        return { ok: false, args: {}, error: "create_file.content must be a string up to 64 KiB without null bytes." };
+      }
+      const overwrite = Boolean(input.overwrite);
+      return { ok: true, args: { path: input.path.trim(), content, overwrite } };
+    }
+
+    case "move_file": {
+      if (!isSafePath(input.source, true) || !isSafePath(input.destination, true)) {
+        return { ok: false, args: {}, error: "move_file requires valid non-system source and destination paths without '..'." };
+      }
+      return {
+        ok: true,
+        args: {
+          source: input.source.trim(),
+          destination: input.destination.trim(),
+          overwrite: Boolean(input.overwrite),
+        },
+      };
+    }
+
+    case "rename_file": {
+      if (!isSafePath(input.path, true)) {
+        return { ok: false, args: {}, error: "rename_file.path must be a non-system user path without '..'." };
+      }
+      const newName = typeof input.newName === "string" ? input.newName.trim() : "";
+      if (!newName || newName.length > 200 || /[/\\\0]/.test(newName) || newName === "." || newName === "..") {
+        return { ok: false, args: {}, error: "rename_file.newName must be a single valid filename without path separators." };
+      }
+      return {
+        ok: true,
+        args: {
+          path: input.path.trim(),
+          newName,
+          overwrite: Boolean(input.overwrite),
+        },
+      };
+    }
+
     case "delete_file": {
       if (!isSafePath(input.path, true)) {
         return { ok: false, args: {}, error: "delete_file.path must be a non-system user path without '..'." };
@@ -995,6 +1086,7 @@ export function redactSecrets(input: string): string {
   if (!input) return input;
   return input
     .replace(/AIza[0-9A-Za-z_-]{20,}/g, "[REDACTED_GOOGLE_KEY]")
+    .replace(/\bnvapi-[0-9A-Za-z_-]{20,}\b/gi, "[REDACTED_NVIDIA_KEY]")
     .replace(/\bsk-[0-9A-Za-z_-]{16,}\b/g, "[REDACTED_API_KEY]")
     .replace(/\bghp_[0-9A-Za-z]{20,}\b/g, "[REDACTED_GITHUB_TOKEN]")
     .replace(/\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g, "[REDACTED_SLACK_TOKEN]")
@@ -1046,4 +1138,134 @@ export function wrapUntrustedContext(source: string, content: string): string {
     sanitized,
     "</untrusted_data>",
   ].join("\n");
+}
+
+export type PolicyRiskTier = "auto" | "approval";
+export type PolicyActionCategory =
+  | "read"
+  | "navigate"
+  | "focus"
+  | "action"
+  | "send"
+  | "delete"
+  | "overwrite"
+  | "system";
+
+export interface PolicyClassification {
+  tier: PolicyRiskTier;
+  category: PolicyActionCategory;
+  requiresApproval: boolean;
+  reason: string;
+}
+
+const READ_TOOLS = new Set([
+  "get_desktop_status",
+  "capture_screen",
+  "inspect_accessibility_tree",
+  "inspect_accessibility",
+  "find_visible_element",
+  "list_windows",
+  "get_brightness",
+  "read_clipboard",
+  "read_ocr",
+  "find_recent_documents",
+  "read_file",
+]);
+
+const NAVIGATE_TOOLS = new Set([
+  "open_application",
+  "launch_app",
+  "open_document",
+  "scroll_screen",
+  "mouse_scroll",
+  "move_mouse",
+  "mouse_move",
+  "cancel_current_action",
+]);
+
+const FOCUS_TOOLS = new Set(["focus_window"]);
+
+const SEND_TOOLS = new Set(["send_message", "send_email"]);
+const DELETE_TOOLS = new Set(["delete_file"]);
+const SYSTEM_HIGH_RISK_TOOLS = new Set([
+  "lock_screen",
+  "install_package",
+  "modify_system_file",
+  "shell_execute",
+  "dangerous_command",
+]);
+
+/**
+ * Fast Tier-1 policy classifier executed before any desktop action:
+ * - read / navigate / focus -> auto (no approval gate)
+ * - send / delete / overwrite / system -> mandatory approval pause
+ * - unknown tools -> fail closed (approval required)
+ */
+export function classifyActionRiskTier(
+  tool: string,
+  args: Record<string, unknown> = {},
+): PolicyClassification {
+  if (DELETE_TOOLS.has(tool)) {
+    return {
+      tier: "approval",
+      category: "delete",
+      requiresApproval: true,
+      reason: `Delete operation "${tool}" requires explicit user confirmation.`,
+    };
+  }
+  if (SEND_TOOLS.has(tool)) {
+    return {
+      tier: "approval",
+      category: "send",
+      requiresApproval: true,
+      reason: `Outbound communication "${tool}" requires explicit user confirmation.`,
+    };
+  }
+  if (SYSTEM_HIGH_RISK_TOOLS.has(tool)) {
+    return {
+      tier: "approval",
+      category: "system",
+      requiresApproval: true,
+      reason: `System-level action "${tool}" requires explicit user confirmation.`,
+    };
+  }
+  if ((tool === "create_file" || tool === "move_file" || tool === "rename_file") && args.overwrite === true) {
+    return {
+      tier: "approval",
+      category: "overwrite",
+      requiresApproval: true,
+      reason: `Overwriting an existing file via "${tool}" requires explicit user confirmation.`,
+    };
+  }
+  if (READ_TOOLS.has(tool)) {
+    return { tier: "auto", category: "read", requiresApproval: false, reason: "Read-only desktop inspection." };
+  }
+  if (FOCUS_TOOLS.has(tool)) {
+    return { tier: "auto", category: "focus", requiresApproval: false, reason: "Window focus change." };
+  }
+  if (NAVIGATE_TOOLS.has(tool)) {
+    return { tier: "auto", category: "navigate", requiresApproval: false, reason: "Navigation / reversible UI action." };
+  }
+  if (ALLOWLISTED_TOOLS[tool]) {
+    if (ALLOWLISTED_TOOLS[tool].riskLevel === "high") {
+      return {
+        tier: "approval",
+        category: "system",
+        requiresApproval: true,
+        reason: `High-risk allowlisted tool "${tool}" requires explicit user confirmation.`,
+      };
+    }
+    return {
+      tier: "auto",
+      category: "action",
+      requiresApproval: false,
+      reason: `Allowlisted ${ALLOWLISTED_TOOLS[tool].riskLevel}-risk action.`,
+    };
+  }
+  return {
+    tier: "approval",
+    category: "system",
+    requiresApproval: true,
+    reason: `Unknown tool "${tool}" fails closed and requires approval.`,
+  };
 }

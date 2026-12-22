@@ -4,8 +4,12 @@ import { pathToFileURL } from 'url';
 import express, { type Request, type Response } from 'express';
 import { createCompanionRuntime } from './server/companionRouter.ts';
 import {
+  DEFAULT_RESEARCH_TIMEOUT_MS,
   analyzeCodeOrError,
   analyzeScreenFrame,
+  checkOllamaStatus,
+  checkOmniRouteStatus,
+  getActiveGeminiTextModel,
   isGeminiConfigured,
   runGroundedWebResearch,
   type CompanionLanguage,
@@ -17,7 +21,9 @@ import {
   createRateLimiter,
   type AuthedRequest,
 } from './server/security.ts';
-import { PersistentMemoryStore, type MemoryCategory } from './server/memoryStore.ts';
+import { PersistentMemoryStore, normalizeProjectId, type MemoryCategory } from './server/memoryStore.ts';
+import { MultiAgentOrchestrator, planMultiAgentTask, type OrchestratorEvent } from './server/orchestrator.ts';
+import { SystemMonitor, TaskScheduler, type ScheduledTaskKind, type ScheduledTaskStatus } from './server/systemMonitor.ts';
 import {
   applyPatchWithBackup,
   getRepoStatus,
@@ -29,6 +35,31 @@ import {
   runAllowlistedCheck,
 } from './server/developerMode.ts';
 import { createEngineeringRuntime } from './server/engineeringRouter.ts';
+import {
+  isNvidiaConfigured,
+  getNvidiaStatus,
+  createNvidiaChatCompletion,
+  streamNvidiaChat,
+  DEFAULT_NVIDIA_MODEL,
+} from './server/nvidia.ts';
+import {
+  getSecretsFileStatus,
+  loadUserSecretsFile,
+} from './server/secretsLoader.ts';
+import {
+  controlsPercentToOverlayAnnotations,
+  DEFAULT_OVERLAY_DURATION_MS,
+} from './frontend/src/lib/overlayAnnotations.ts';
+
+// Load optional user-owned (0600) ~/.config/ultron/secrets.env without overwriting process.env
+const bootSecretsLoad = loadUserSecretsFile();
+if (bootSecretsLoad.error) {
+  console.warn(`[ULTRON Secrets] ${bootSecretsLoad.error}`);
+} else if (bootSecretsLoad.loadedVarNames.length > 0) {
+  console.info(
+    `[ULTRON Secrets] Loaded ${bootSecretsLoad.loadedVarNames.length} variable(s) from private secrets file (${bootSecretsLoad.modeOctal || '0600'}).`,
+  );
+}
 
 const WORKSPACE_ROOT = path.resolve(import.meta.dirname);
 
@@ -268,9 +299,19 @@ function generateAssistantReply(userText: string, model: string): string {
     return 'Ultron is online. Ask a question, toggle Deep Research, or configure a remote server URL in Settings.';
   }
   if (/^(hi|hello|hey|greetings)\b/.test(lower)) {
-    return `Hello! Ultron is running with model \`${model}\`. You can use Chat, Companion, Autonomous Engineering, Deep Research, Managed Agents, Data Sources, and Voice Mode.`;
+    const nv = getNvidiaStatus();
+    const activeProvider = isGeminiConfigured()
+      ? 'Gemini 4'
+      : isNvidiaConfigured()
+        ? `NVIDIA NIM (${nv.defaultModel}, slot: ${nv.activeKeySlot})`
+        : model;
+    return `Hello! Ultron is running with AI provider: \`${activeProvider}\`. You can use Chat, Companion, Autonomous Engineering, Deep Research, Managed Agents, Data Sources, and Voice Mode.`;
   }
-  return `**[Ultron · \`${model}\`]**\n\nReceived your prompt: "${trimmed.slice(0, 240)}"\n\nGemini is currently unconfigured on this server (set \`GEMINI_API_KEY\` server-side for live conversational intelligence), or connect your local backend in **Settings → API URL**.`;
+  if (isNvidiaConfigured()) {
+    const nv = getNvidiaStatus();
+    return `**[Ultron · NVIDIA NIM · \`${nv.defaultModel}\`]**\n\nReceived: "${trimmed.slice(0, 240)}"\n\nNVIDIA NIM dual-key integration is active (active slot: \`${nv.activeKeySlot}\`).`;
+  }
+  return `**[Ultron · \`${model}\`]**\n\nReceived your prompt: "${trimmed.slice(0, 240)}"\n\nAI providers are currently unconfigured on this server (configure \`GEMINI_API_KEY\` or NVIDIA NIM keys server-side for live conversational intelligence), or connect your local backend in **Settings → API URL**.`;
 }
 
 async function streamWords(
@@ -305,7 +346,14 @@ async function startServer() {
   app.use(express.urlencoded({ extended: true }));
 
   const auditLogger = new AuditLogger();
-  const authManager = new SessionAuthManager();
+  const authManager = new SessionAuthManager({ host: HOST });
+  if (authManager.isAuthRequired) {
+    console.info(
+      `[ULTRON Security] Authentication enabled (${authManager.authReason}). Set ULTRON_REQUIRE_AUTH=0 only behind a trusted reverse proxy.`,
+    );
+  } else {
+    console.info(`[ULTRON Security] Authentication optional (${authManager.authReason}).`);
+  }
   const memoryStore = new PersistentMemoryStore();
 
   const authLimiter = createRateLimiter({ windowMs: 60_000, max: 20, name: 'auth' });
@@ -328,11 +376,20 @@ async function startServer() {
 
   // Public Health
   app.get('/health', (_req, res) => {
+    const nvStatus = getNvidiaStatus();
     res.json({
       status: 'ok',
       runtime: 'node-bridge',
       version: '1.0.1',
-      ai_provider: isGeminiConfigured() ? 'gemini' : 'unconfigured',
+      ai_provider: isGeminiConfigured() ? 'gemini' : nvStatus.configured ? 'nvidia' : 'unconfigured',
+      gemini_configured: isGeminiConfigured(),
+      nvidia: {
+        configured: nvStatus.configured,
+        activeKeySlot: nvStatus.activeKeySlot,
+        primaryConfigured: nvStatus.primaryConfigured,
+        secondaryConfigured: nvStatus.secondaryConfigured,
+        defaultModel: nvStatus.defaultModel,
+      },
       auth_required: authManager.isAuthRequired,
       memory_backend: memoryStore.backendLabel,
     });
@@ -504,6 +561,104 @@ async function startServer() {
     });
   });
 
+  // Phase 9: System health monitor with per-service circuit breakers & minimal scheduler
+  let companionRef: ReturnType<typeof createCompanionRuntime> | null = null;
+  const taskScheduler = new TaskScheduler({
+    onExecute: async (task) => {
+      if (task.kind === 'health_check') {
+        const snap = await systemMonitor.checkAll();
+        auditLogger.record({
+          userId: task.userId,
+          category: 'security',
+          action: 'scheduled_health_check',
+          status: snap.status === 'offline' ? 'error' : 'ok',
+          detail: `status=${snap.status} mode=${snap.mode} recommended=${snap.recommendedProvider}`,
+        });
+        return `Health check: ${snap.status} (${snap.mode}, provider=${snap.recommendedProvider})`;
+      }
+      auditLogger.record({
+        userId: task.userId,
+        category: 'memory',
+        action: `scheduled_${task.kind}`,
+        status: 'ok',
+        detail: `${task.title}${task.message ? `: ${task.message}` : ''}`,
+      });
+      return `${task.kind}: ${task.title}`;
+    },
+  });
+
+  const systemMonitor = new SystemMonitor({
+    intervalMs: Number(process.env.ULTRON_HEALTH_INTERVAL_MS) || 30_000,
+    probeTimeoutMs: 2_500,
+    getSchedulerStats: () => taskScheduler.stats(),
+    probes: {
+      omniroute: async () => {
+        const omniUrl = process.env.OMNIROUTE_URL?.trim();
+        if (!omniUrl) {
+          return { configured: false, healthy: false, detail: 'OMNIROUTE_URL not set' };
+        }
+        const status = await checkOmniRouteStatus(omniUrl);
+        return {
+          configured: true,
+          healthy: status.reachable,
+          detail: status.reachable ? `OmniRoute reachable (${status.model})` : (status.error || 'unreachable'),
+          error: status.error,
+          meta: { baseUrl: status.baseUrl, model: status.model },
+        };
+      },
+      gemini: async () => {
+        const configured = isGeminiConfigured();
+        const model = getActiveGeminiTextModel();
+        return {
+          configured,
+          healthy: configured,
+          detail: configured ? `Gemini configured (${model})` : 'GEMINI_API_KEY not configured',
+          meta: { model },
+        };
+      },
+      nvidia: async () => {
+        const nv = getNvidiaStatus();
+        return {
+          configured: nv.configured,
+          healthy: nv.configured,
+          detail: nv.configured ? `NVIDIA NIM configured (${nv.defaultModel})` : 'NVIDIA API key not configured',
+          meta: { model: nv.defaultModel, activeKeySlot: nv.activeKeySlot },
+        };
+      },
+      ollama: async () => {
+        const ollamaUrl = process.env.OLLAMA_BASE_URL?.trim() || 'http://127.0.0.1:11434';
+        const status = await checkOllamaStatus(ollamaUrl);
+        return {
+          configured: true,
+          healthy: status.reachable && status.models.length > 0,
+          detail: status.reachable
+            ? (status.models.length > 0
+              ? `Ollama ready (${status.models.length} model(s), keep_alive=30m)`
+              : 'Ollama reachable but no models installed')
+            : (status.error || 'Ollama unreachable'),
+          error: status.error,
+          meta: { baseUrl: status.baseUrl, models: status.models, keepAlive: '30m' },
+        };
+      },
+      local_agent: async () => {
+        const agentStatus = companionRef?.getLocalAgentStatus();
+        const connected = Boolean(agentStatus?.connected);
+        return {
+          configured: true,
+          healthy: connected,
+          detail: connected
+            ? `Paired (${agentStatus?.url || '127.0.0.1:47821'})`
+            : 'Local Linux desktop agent not paired (expected 127.0.0.1:47821)',
+          meta: {
+            url: agentStatus?.url ?? null,
+            platform: agentStatus?.platform ?? null,
+            desktopSession: agentStatus?.desktopSession ?? null,
+          },
+        };
+      },
+    },
+  });
+
   // Shared Companion + Local Linux Desktop Agent execution bridge
   const companion = createCompanionRuntime({
     getInterruptGeneration: () => interruptGeneration,
@@ -512,14 +667,158 @@ async function startServer() {
       return interruptGeneration;
     },
     recordUltronAction,
+    circuitBreaker: {
+      isOpen: (service) => systemMonitor.isOpen(service),
+      recordOutcome: (service, ok, error, latencyMs) => systemMonitor.recordOutcome(service, ok, error, latencyMs),
+    },
+  });
+  companionRef = companion;
+  systemMonitor.start();
+  taskScheduler.start();
+
+  // Phase 9: System health & circuit-breaker summary
+  app.get('/v1/system/health', async (req, res) => {
+    const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const snapshot = refresh ? await systemMonitor.checkAll({ force: true }) : await systemMonitor.checkAll();
+    res.json(snapshot);
+  });
+
+  // Phase 9: Minimal background/scheduled task runner CRUD
+  app.get('/v1/scheduler/tasks', (req, res) => {
+    const userId = getUserId(req);
+    const status = typeof req.query.status === 'string'
+      ? (req.query.status as ScheduledTaskStatus)
+      : undefined;
+    const projectId = getProjectId(req);
+    res.json({
+      tasks: taskScheduler.list(userId, { status, projectId }),
+      stats: taskScheduler.stats(),
+    });
+  });
+
+  app.post('/v1/scheduler/tasks', (req, res) => {
+    const userId = getUserId(req);
+    const projectId = getProjectId(req) ?? 'global';
+    const created = taskScheduler.create({
+      userId,
+      projectId,
+      kind: (req.body?.kind as ScheduledTaskKind | undefined) ?? 'reminder',
+      title: String(req.body?.title || ''),
+      message: typeof req.body?.message === 'string' ? req.body.message : '',
+      runAt: typeof req.body?.runAt === 'number' ? req.body.runAt : undefined,
+      delayMs: typeof req.body?.delayMs === 'number' ? req.body.delayMs : undefined,
+      intervalMs: typeof req.body?.intervalMs === 'number' ? req.body.intervalMs : null,
+    });
+    if (!created.ok || !created.task) {
+      return res.status(400).json({ ok: false, error: created.error || 'Failed to schedule task.' });
+    }
+    auditLogger.record({
+      userId,
+      category: 'memory',
+      action: 'scheduler_create',
+      status: 'ok',
+      detail: `Scheduled ${created.task.kind} "${created.task.title}" (${created.task.id})`,
+      ip: req.ip,
+    });
+    res.status(201).json({ ok: true, task: created.task });
+  });
+
+  app.delete('/v1/scheduler/tasks/:id', (req, res) => {
+    const userId = getUserId(req);
+    const ok = taskScheduler.cancel(userId, req.params.id);
+    if (!ok) {
+      return res.status(404).json({ ok: false, error: 'Task not found or already finished.' });
+    }
+    auditLogger.record({
+      userId,
+      category: 'memory',
+      action: 'scheduler_cancel',
+      status: 'ok',
+      detail: `Cancelled scheduled task ${req.params.id}`,
+      ip: req.ip,
+    });
+    res.json({ ok: true, cancelled: req.params.id });
+  });
+
+  // Multi-Provider Status (Zero credentials revealed)
+  app.get('/v1/providers/status', async (_req, res) => {
+    const nvStatus = getNvidiaStatus();
+    const activeAi = await companion.getActiveAiProvider();
+    res.json({
+      activeProvider: activeAi.provider,
+      activeModel: activeAi.model,
+      gemini: {
+        configured: isGeminiConfigured(),
+        model: getActiveGeminiTextModel(),
+      },
+      nvidia: nvStatus,
+      secretsFile: (() => {
+        const sf = getSecretsFileStatus();
+        return {
+          exists: sf.exists,
+          loaded: sf.loaded,
+          ownerOk: sf.ownerOk,
+          permissionsOk: sf.permissionsOk,
+          modeOctal: sf.modeOctal,
+          loadedVarCount: sf.loadedVarNames.length,
+          loadedVarNames: sf.loadedVarNames,
+          error: sf.error,
+        };
+      })(),
+      ollama: {
+        reachable: activeAi.ollamaReachable,
+        baseUrl: activeAi.ollamaBaseUrl,
+        model: process.env.OLLAMA_MODEL || 'qwen3.5:2b',
+      },
+    });
   });
 
   // Models & Info
   app.get('/v1/models', (_req, res) => {
-    res.json({ object: 'list', data: models });
+    const list = [...models];
+    if (isNvidiaConfigured()) {
+      list.unshift(
+        { id: DEFAULT_NVIDIA_MODEL, object: 'model', created: nowSec(), owned_by: 'nvidia' },
+        { id: 'google/gemma-3-12b-it', object: 'model', created: nowSec(), owned_by: 'nvidia' },
+        { id: 'qwen/qwen4-35b-a3b', object: 'model', created: nowSec(), owned_by: 'nvidia' },
+      );
+    }
+    if (isGeminiConfigured()) {
+      list.unshift(
+        { id: getActiveGeminiTextModel(), object: 'model', created: nowSec(), owned_by: 'google' },
+        { id: 'gemini-helium', object: 'model', created: nowSec(), owned_by: 'google' },
+        { id: 'gemini-4-hydrogen', object: 'model', created: nowSec(), owned_by: 'google' },
+      );
+    }
+    res.json({ object: 'list', data: list });
   });
 
   app.get('/v1/recommended-model', (_req, res) => {
+    const prefer = process.env.ULTRON_PREFER_PROVIDER?.trim().toLowerCase();
+    if (prefer === 'nvidia' && isNvidiaConfigured()) {
+      res.json({
+        model: DEFAULT_NVIDIA_MODEL,
+        provider: 'nvidia',
+        reason: 'NVIDIA NIM selected via ULTRON_PREFER_PROVIDER=nvidia (dual-key failover enabled)',
+      });
+      return;
+    }
+    if (isGeminiConfigured() && prefer !== 'ollama' && prefer !== 'nvidia') {
+      res.json({
+        model: getActiveGeminiTextModel(),
+        provider: 'gemini',
+        reason: 'Gemini preserved as primary multimodal and web-grounded assistant (NVIDIA fallback ready)',
+      });
+      return;
+    }
+    if (isNvidiaConfigured() && prefer !== 'ollama') {
+      res.json({
+        model: DEFAULT_NVIDIA_MODEL,
+        provider: 'nvidia',
+        reason: 'NVIDIA NIM active fallback with dual-key failover',
+      });
+      return;
+    }
     res.json({
       model: models[0]?.id ?? 'qwen3:8b',
       reason: 'Balanced default for Ultron web preview',
@@ -543,9 +842,9 @@ async function startServer() {
 
   app.get('/v1/info', (_req, res) => {
     res.json({
-      model: models[0]?.id ?? 'qwen3:8b',
+      model: isNvidiaConfigured() ? DEFAULT_NVIDIA_MODEL : (models[0]?.id ?? 'qwen3:8b'),
       agent: 'ultron',
-      engine: 'node-bridge',
+      engine: isNvidiaConfigured() ? 'nvidia-nim' : 'node-bridge',
     });
   });
 
@@ -586,10 +885,130 @@ async function startServer() {
 
   // Chat Completions (SSE streaming + non-streaming)
   app.post('/v1/chat/completions', async (req: Request, res: Response) => {
-    const model = String(req.body?.model || models[0]?.id || 'qwen3:8b');
+    const defaultModel = isNvidiaConfigured() ? DEFAULT_NVIDIA_MODEL : (models[0]?.id || 'qwen3:8b');
+    const model = String(req.body?.model || defaultModel);
     const messages: Array<{ role: string; content: string }> = Array.isArray(req.body?.messages)
       ? req.body.messages
       : [];
+    const isStream = req.body?.stream !== false;
+    const isNvidiaTarget =
+      isNvidiaConfigured() &&
+      (model.startsWith('meta/') ||
+        model.startsWith('nvidia/') ||
+        model.startsWith('google/gemma') ||
+        model === DEFAULT_NVIDIA_MODEL ||
+        req.body?.provider === 'nvidia');
+
+    if (isNvidiaTarget) {
+      const promptTokens = Math.max(12, Math.ceil(messages.reduce((s, m) => s + String(m.content || '').length, 0) / 4));
+      const chatMessages = messages.map((m) => ({
+        role: (m.role === 'assistant' ? 'assistant' : m.role === 'system' ? 'system' : 'user') as 'system' | 'user' | 'assistant',
+        content: String(m.content || ''),
+      }));
+
+      if (!isStream) {
+        try {
+          const result = await createNvidiaChatCompletion({
+            messages: chatMessages,
+            model,
+            temperature: typeof req.body?.temperature === 'number' ? req.body.temperature : 0.7,
+            maxTokens: typeof req.body?.max_tokens === 'number' ? req.body.max_tokens : 1024,
+          });
+
+          const completionTokens = result.usage?.completion_tokens ?? Math.max(10, Math.ceil(result.text.length / 4));
+          const usage = {
+            prompt_tokens: result.usage?.prompt_tokens ?? promptTokens,
+            completion_tokens: completionTokens,
+            total_tokens: (result.usage?.prompt_tokens ?? promptTokens) + completionTokens,
+          };
+
+          stats.total_calls += 1;
+          stats.total_prompt_tokens += usage.prompt_tokens;
+          stats.total_completion_tokens += usage.completion_tokens;
+
+          return res.json({
+            id: uid('chatcmpl_nv'),
+            object: 'chat.completion',
+            created: nowSec(),
+            model: result.model,
+            provider: 'nvidia',
+            key_slot: result.keySlot,
+            choices: [{ index: 0, message: { role: 'assistant', content: result.text }, finish_reason: 'stop' }],
+            usage,
+          });
+        } catch (err: unknown) {
+          console.warn('[NVIDIA NIM non-stream failover to bridge reply]:', err instanceof Error ? err.message : String(err));
+          // Continue to fallback reply below
+        }
+      } else {
+        // Streaming mode for NVIDIA
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('Connection', 'keep-alive');
+        res.flushHeaders?.();
+
+        try {
+          res.write(`event: inference_start\ndata: ${JSON.stringify({ model, engine: 'nvidia-nim', turn: 1 })}\n\n`);
+
+          let completionText = '';
+          let lastSlot: string = 'primary';
+          for await (const chunk of streamNvidiaChat({
+            messages: chatMessages,
+            model,
+            temperature: typeof req.body?.temperature === 'number' ? req.body.temperature : 0.7,
+            maxTokens: typeof req.body?.max_tokens === 'number' ? req.body.max_tokens : 1024,
+          })) {
+            completionText += chunk.delta;
+            lastSlot = chunk.keySlot;
+            res.write(`data: ${JSON.stringify({
+              id: 'chatcmpl-stream',
+              object: 'chat.completion.chunk',
+              model: chunk.model,
+              engine: 'nvidia-nim',
+              key_slot: chunk.keySlot,
+              choices: [{ index: 0, delta: { content: chunk.delta }, finish_reason: null }],
+            })}\n\n`);
+          }
+
+          const completionTokens = Math.max(1, Math.ceil(completionText.length / 4));
+          const usage = {
+            prompt_tokens: promptTokens,
+            completion_tokens: completionTokens,
+            total_tokens: promptTokens + completionTokens,
+          };
+
+          stats.total_calls += 1;
+          stats.total_prompt_tokens += promptTokens;
+          stats.total_completion_tokens += completionTokens;
+
+          res.write(`data: ${JSON.stringify({
+            id: 'chatcmpl-stream',
+            object: 'chat.completion.chunk',
+            model,
+            engine: 'nvidia-nim',
+            key_slot: lastSlot,
+            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+            usage,
+          })}\n\n`);
+          res.write('data: [DONE]\n\n');
+          return res.end();
+        } catch (err: unknown) {
+          console.warn('[NVIDIA NIM stream error, streaming fallback notice]:', err instanceof Error ? err.message : String(err));
+          // If streaming already started, deliver error or fallback message gracefully
+          const fallbackText = `\n\n*(NVIDIA NIM stream interrupted: ${err instanceof Error ? err.message : 'transient error'}. Falling back to local assistant.)*`;
+          res.write(`data: ${JSON.stringify({
+            id: 'chatcmpl-stream',
+            object: 'chat.completion.chunk',
+            model,
+            engine: 'nvidia-nim',
+            choices: [{ index: 0, delta: { content: fallbackText }, finish_reason: 'stop' }],
+          })}\n\n`);
+          res.write('data: [DONE]\n\n');
+          return res.end();
+        }
+      }
+    }
+
     const lastUser = [...messages].reverse().find((m) => m.role === 'user')?.content || '';
     const reply = generateAssistantReply(lastUser, model);
 
@@ -1112,10 +1531,26 @@ async function startServer() {
     res.json({ chunks_indexed: 1, status: 'indexed' });
   });
 
-  // Persistent, user-isolated Memory & Privacy API
+  const getProjectId = (req: Request): string | undefined => {
+    const raw =
+      (typeof req.query.projectId === 'string' && req.query.projectId) ||
+      (typeof req.query.project_id === 'string' && req.query.project_id) ||
+      (typeof req.body?.projectId === 'string' && req.body.projectId) ||
+      (typeof req.body?.project_id === 'string' && req.body.project_id) ||
+      (typeof req.header('x-ultron-project-id') === 'string' && req.header('x-ultron-project-id'));
+    return raw ? normalizeProjectId(raw) : undefined;
+  };
+
+  // Persistent, user- and project-isolated Memory & Privacy API
   app.get('/v1/memory/stats', (req, res) => {
     const userId = getUserId(req);
-    res.json(memoryStore.getStats(userId));
+    const projectId = getProjectId(req);
+    res.json(memoryStore.getStats(userId, projectId));
+  });
+
+  app.get('/v1/memory/projects', (req, res) => {
+    const userId = getUserId(req);
+    res.json({ projects: memoryStore.listProjects(userId), userId });
   });
 
   app.get('/v1/memory/config', (req, res) => {
@@ -1123,7 +1558,7 @@ async function startServer() {
     res.json({
       backend: memoryStore.backendLabel,
       available: true,
-      detail: 'Owner-only 0600 file-backed store partitioned per authenticated user ID.',
+      detail: 'Owner-only 0600 file-backed store partitioned per user ID and projectId.',
       context_from_memory: true,
       context_top_k: 5,
       context_min_score: 0.25,
@@ -1134,26 +1569,35 @@ async function startServer() {
 
   app.get('/v1/memory/list', (req, res) => {
     const userId = getUserId(req);
+    const projectId = getProjectId(req);
     const category = typeof req.query.category === 'string' && req.query.category !== 'all'
       ? (req.query.category as MemoryCategory)
       : undefined;
     const limit = Number(req.query.limit) || 100;
-    res.json({ entries: memoryStore.list(userId, { category, limit }), userId });
+    res.json({
+      entries: memoryStore.list(userId, { category, limit, projectId }),
+      projects: memoryStore.listProjects(userId),
+      projectId: projectId ?? null,
+      userId,
+    });
   });
 
   app.post('/v1/memory/search', (req, res) => {
     const userId = getUserId(req);
+    const projectId = getProjectId(req);
     const query = String(req.body?.query || '');
     const topK = Number(req.body?.top_k) || 5;
     const category = typeof req.body?.category === 'string' ? (req.body.category as MemoryCategory) : undefined;
-    const results = memoryStore.search(userId, query, topK, category);
-    res.json({ results });
+    const results = memoryStore.search(userId, query, topK, category, projectId);
+    res.json({ results, projectId: projectId ?? null });
   });
 
   app.post('/v1/memory/store', (req, res) => {
     const userId = getUserId(req);
+    const projectId = getProjectId(req) ?? 'global';
     const stored = memoryStore.store({
       userId,
+      projectId,
       content: String(req.body?.content || ''),
       category: req.body?.category,
       metadata: (req.body?.metadata && typeof req.body.metadata === 'object') ? req.body.metadata : {},
@@ -1165,7 +1609,7 @@ async function startServer() {
         action: 'memory_store',
         category: 'memory',
         status: 'blocked',
-        detail: stored.error || 'Rejected memory entry',
+        detail: `[project=${projectId}] ${stored.error || 'Rejected memory entry'}`,
         ip: req.ip,
       });
       return res.status(400).json({ detail: stored.error });
@@ -1175,7 +1619,7 @@ async function startServer() {
       action: 'memory_store',
       category: 'memory',
       status: 'ok',
-      detail: `Stored ${stored.item?.category} memory (${stored.item?.id}).`,
+      detail: `Stored ${stored.item?.category} memory (${stored.item?.id}) in project="${stored.item?.projectId}".`,
       ip: req.ip,
     });
     res.json({ stored: true, item: stored.item, entries: stored.total });
@@ -1183,15 +1627,16 @@ async function startServer() {
 
   app.get('/v1/memory/export', (req, res) => {
     const userId = getUserId(req);
+    const projectId = getProjectId(req);
     auditLogger.record({
       userId,
       action: 'memory_export',
       category: 'memory',
       status: 'ok',
-      detail: 'Exported user memory & conversation archive.',
+      detail: `Exported memory archive (project=${projectId ?? 'all'}).`,
       ip: req.ip,
     });
-    res.json(memoryStore.exportAll(userId));
+    res.json(memoryStore.exportAll(userId, projectId));
   });
 
   app.patch('/v1/memory/preferences', (req, res) => {
@@ -1207,6 +1652,21 @@ async function startServer() {
       ip: req.ip,
     });
     res.json({ preferences });
+  });
+
+  app.delete('/v1/memory/project/:projectId', (req, res) => {
+    const userId = getUserId(req);
+    const projectId = normalizeProjectId(req.params.projectId);
+    const deleted = memoryStore.clearProject(userId, projectId);
+    auditLogger.record({
+      userId,
+      action: 'memory_clear_project',
+      category: 'memory',
+      status: 'ok',
+      detail: `Cleared project="${projectId}": deleted ${deleted.deletedMemories} memories and ${deleted.deletedConversations} conversations.`,
+      ip: req.ip,
+    });
+    res.json({ ok: true, ...deleted });
   });
 
   app.delete('/v1/memory/all', (req, res) => {
@@ -1225,14 +1685,15 @@ async function startServer() {
 
   app.delete('/v1/memory/:id', (req, res) => {
     const userId = getUserId(req);
-    const ok = memoryStore.deleteById(userId, req.params.id);
+    const projectId = getProjectId(req);
+    const ok = memoryStore.deleteById(userId, req.params.id, projectId);
     if (!ok) return res.status(404).json({ detail: 'Memory entry not found.' });
     auditLogger.record({
       userId,
       action: 'memory_delete',
       category: 'memory',
       status: 'ok',
-      detail: `Deleted memory ${req.params.id}.`,
+      detail: `Deleted memory ${req.params.id} (project=${projectId ?? 'any'}).`,
       ip: req.ip,
     });
     res.json({ deleted: req.params.id });
@@ -1393,18 +1854,37 @@ async function startServer() {
 
   // Speech & Ultron HUD endpoints
   app.get('/v1/speech/health', (_req, res) => {
+    const geminiReady = isGeminiConfigured();
+    const groqConfigured = Boolean(process.env.GROQ_API_KEY?.trim());
+    const localWhisperReady = false;
     res.json({
-      available: true,
-      backend: 'browser',
-      reason: 'Browser continuous speech recognition active (configure local Whisper for offline STT)',
+      available: localWhisperReady,
+      backend: localWhisperReady ? 'whisper' : 'unavailable',
+      local_whisper_ready: localWhisperReady,
+      groq_configured: groqConfigured,
+      gemini_companion_ready: geminiReady,
+      gemini_model: geminiReady ? 'gemini-3.5-transcribe' : null,
+      fallback: 'browser',
+      reason: geminiReady
+        ? 'Local Whisper is not running; server STT is available via Gemini (/v1/companion/transcribe) or browser SpeechRecognition fallback.'
+        : 'Local Whisper is not running and GEMINI_API_KEY is unset; browser SpeechRecognition fallback is required.',
     });
   });
 
   app.get('/v1/speech/tts/health', (_req, res) => {
+    const geminiReady = isGeminiConfigured();
+    const kokoroReady = false;
     res.json({
-      available: true,
-      backend: 'browser',
-      reason: 'Browser neural speech synthesis active (configure Kokoro/Piper for server TTS)',
+      available: kokoroReady,
+      backend: kokoroReady ? 'kokoro' : 'unavailable',
+      server_tts_ready: kokoroReady,
+      kokoro_ready: kokoroReady,
+      gemini_companion_ready: geminiReady,
+      gemini_model: geminiReady ? 'gemini-3.8-flash-lite-tts' : null,
+      fallback: 'browser',
+      reason: geminiReady
+        ? 'Local Kokoro/Piper TTS is not running; server TTS is available via Gemini (/v1/companion/tts) or browser speechSynthesis fallback.'
+        : 'Local Kokoro/Piper TTS is not running and GEMINI_API_KEY is unset; browser speechSynthesis fallback is required.',
     });
   });
 
@@ -1451,15 +1931,35 @@ async function startServer() {
     res.json({ active: null, in_scope: [], counts: {}, findings: [] });
   });
 
-  app.get('/v1/ultron/provider-status', (_req, res) => {
+  app.get('/v1/ultron/provider-status', async (_req, res) => {
+    const omniUrl = process.env.OMNIROUTE_URL?.trim() || 'http://127.0.0.1:20128';
+    const ollamaUrl = process.env.OLLAMA_BASE_URL?.trim() || 'http://127.0.0.1:11434';
+    const configuredLocalModel = process.env.OLLAMA_MODEL?.trim() || 'qwen3.5:2b';
+    const [omni, ollama] = await Promise.all([
+      checkOmniRouteStatus(omniUrl),
+      checkOllamaStatus(ollamaUrl),
+    ]);
+    const cloudAvailable = isGeminiConfigured() || isNvidiaConfigured() || omni.reachable;
+    const cloudName = isGeminiConfigured()
+      ? 'Gemini'
+      : isNvidiaConfigured()
+        ? 'NVIDIA NIM'
+        : omni.reachable
+          ? 'OmniRoute'
+          : 'Unconfigured';
+    const cloudModel = isGeminiConfigured()
+      ? getActiveGeminiTextModel()
+      : isNvidiaConfigured()
+        ? DEFAULT_NVIDIA_MODEL
+        : omni.model;
     res.json({
-      cloud: { name: 'Web Bridge', model: models[0]?.id ?? 'qwen3:8b', available: true },
+      cloud: { name: cloudName, model: cloudModel, available: cloudAvailable },
       local: {
-        name: 'Ollama (Stub)',
-        available: true,
-        models: models.map((m) => m.id),
-        configured_model: models[0]?.id ?? 'qwen3:8b',
-        model_ready: true,
+        name: 'Ollama',
+        available: ollama.reachable,
+        models: ollama.models,
+        configured_model: configuredLocalModel,
+        model_ready: ollama.reachable && ollama.models.length > 0,
       },
     });
   });
@@ -1530,7 +2030,13 @@ async function startServer() {
     let toolUsed: { name: string; args: Record<string, unknown>; result: string } | null = null;
 
     const normalizedHistory = messages
-      .filter((m) => m && typeof m.content === 'string' && m.content.trim().length > 0)
+      .filter(
+        (m) =>
+          m &&
+          m.role !== 'system' &&
+          typeof m.content === 'string' &&
+          m.content.trim().length > 0,
+      )
       .slice(-10)
       .map((m) => ({
         role: (m.role === 'assistant' ? 'assistant' : 'user') as 'user' | 'assistant',
@@ -1568,33 +2074,65 @@ async function startServer() {
       return `I understood your question, but no live AI model is currently connected (GEMINI_API_KEY is not set on the server and Ollama is unreachable at ${baseUrl}). Configure GEMINI_API_KEY or start local Ollama to enable full conversational replies.`;
     };
 
+    // Path 0: Hands-free voice confirmation / cancellation for pending riskTier="approval" actions
+    const voiceApproval = await companion.resolvePendingApprovalByVoice(lastUser, emitStage);
+    if (voiceApproval.matched) {
+      reply = voiceApproval.reply || (voiceApproval.decision === 'approve' ? 'Confirmed.' : 'Cancelled.');
+      if (voiceApproval.tool) {
+        toolUsed = {
+          name: voiceApproval.tool,
+          args: voiceApproval.args || {},
+          result: `${voiceApproval.status || voiceApproval.decision}: ${reply}`,
+        };
+      }
+    }
     // Path 1: CLARIFICATION_REQUIRED (bare/referential commands — never run blindly)
-    if (intent.intent === 'ambiguous') {
+    else if (intent.intent === 'ambiguous') {
       reply = intent.clarificationPrompt || 'Could you clarify which app, target, or action you mean?';
     }
-    // Path 2: WEB_RESEARCH (grounded Google Search via Gemini; honest unavailable if unconfigured)
+    // Path 2: WEB_RESEARCH (grounded Google Search via Gemini; 8s timeout, honest unavailable if unconfigured/rate-limited)
     else if (intent.intent === 'web_research') {
       writeEvent({ type: 'effort', level: 'hard' });
       writeEvent({ type: 'tool', name: 'web_research', phase: 'start' });
-      try {
-        const resResearch = await runGroundedWebResearch({
-          query: intent.researchQuery || lastUser,
-          language: intent.language,
+      const researchQuery = intent.researchQuery || lastUser;
+      const resResearch = await companion.runWebResearch({
+        query: researchQuery,
+        language: intent.language,
+        timeoutMs: DEFAULT_RESEARCH_TIMEOUT_MS,
+        signal: reqAbort.signal,
+      });
+      writeEvent({ type: 'tool', name: 'web_research', phase: 'end' });
+      auditLogger.record({
+        userId,
+        action: 'web_research',
+        category: 'research',
+        status: resResearch.source === 'gemini' ? 'ok' : 'error',
+        detail: `${resResearch.source}${resResearch.errorCode ? `(${resResearch.errorCode})` : ''}: "${researchQuery.slice(0, 80)}" (${resResearch.sources.length} source(s), ${resResearch.elapsedMs ?? 0}ms)`,
+        ip: req.ip,
+      });
+      writeEvent({
+        type: 'sources',
+        provider: resResearch.source,
+        sources: resResearch.sources.slice(0, 8),
+        ...(resResearch.warning ? { warning: resResearch.warning } : {}),
+      });
+      if (resResearch.source !== 'gemini') {
+        writeEvent({
+          type: 'status',
+          stage: 'failed',
+          label: 'Web research unavailable',
+          detail: resResearch.warning || resResearch.answer,
         });
-        writeEvent({ type: 'tool', name: 'web_research', phase: 'end' });
-        const citations = resResearch.sources.length > 0
-          ? `\n\nSources:\n${resResearch.sources.slice(0, 5).map((s, i) => `${i + 1}. ${s.title} — ${s.url}`).join('\n')}`
-          : '';
-        reply = `${resResearch.answer}${citations}`;
-        toolUsed = {
-          name: 'web_research',
-          args: { query: intent.researchQuery || lastUser },
-          result: `${resResearch.source} (${resResearch.sources.length} source(s))`,
-        };
-      } catch (err) {
-        writeEvent({ type: 'tool', name: 'web_research', phase: 'end' });
-        reply = `Live web research failed: ${err instanceof Error ? err.message : 'provider error'}`;
       }
+      const citations = resResearch.sources.length > 0
+        ? `\n\nSources:\n${resResearch.sources.slice(0, 5).map((s, i) => `${i + 1}. ${s.title} — ${s.url}`).join('\n')}`
+        : '';
+      reply = `${resResearch.answer}${citations}`;
+      toolUsed = {
+        name: 'web_research',
+        args: { query: researchQuery },
+        result: `${resResearch.source}${resResearch.errorCode ? `:${resResearch.errorCode}` : ''} (${resResearch.sources.length} source(s))`,
+      };
     }
     // Path 3: DEVELOPER_TASK (safe workspace inspection / git status / allowlisted checks)
     else if (intent.intent === 'developer_task') {
@@ -1650,12 +2188,36 @@ async function startServer() {
 
       const needsAiFollowUp = planSteps.some((s) => s.kind === 'ai' || s.kind === 'screen');
       if (intent.researchQuery) {
-        const resResearch = await runGroundedWebResearch({
+        const resResearch = await companion.runWebResearch({
           query: intent.researchQuery,
           language: intent.language,
+          timeoutMs: DEFAULT_RESEARCH_TIMEOUT_MS,
+          signal: reqAbort.signal,
         });
-        reply = `${resResearch.answer}${resResearch.sources.length ? `\n\nSources: ${resResearch.sources.slice(0, 4).map((s) => s.url).join(', ')}` : ''}`;
-        toolUsed = { name: 'web_research', args: { query: intent.researchQuery }, result: `${resResearch.source}` };
+        auditLogger.record({
+          userId,
+          action: 'web_research',
+          category: 'research',
+          status: resResearch.source === 'gemini' ? 'ok' : 'error',
+          detail: `mixed:${resResearch.source}: "${intent.researchQuery.slice(0, 80)}" (${resResearch.sources.length} source(s))`,
+          ip: req.ip,
+        });
+        writeEvent({
+          type: 'sources',
+          provider: resResearch.source,
+          sources: resResearch.sources.slice(0, 8),
+          ...(resResearch.warning ? { warning: resResearch.warning } : {}),
+        });
+        if (resResearch.source !== 'gemini') {
+          writeEvent({
+            type: 'status',
+            stage: 'failed',
+            label: 'Web research unavailable',
+            detail: resResearch.warning || resResearch.answer,
+          });
+        }
+        reply = `${resResearch.answer}${resResearch.sources.length ? `\n\nSources: ${resResearch.sources.slice(0, 4).map((s) => `${s.title} — ${s.url}`).join(', ')}` : ''}`;
+        toolUsed = { name: 'web_research', args: { query: intent.researchQuery }, result: `${resResearch.source} (${resResearch.sources.length} source(s))` };
       } else if (intent.desktopCommand) {
         const desktopReport = await companion.executeVoiceDesktopCommand(lastUser, emitStage);
         reply = desktopReport.reply;
@@ -1791,6 +2353,7 @@ async function startServer() {
       } else {
         // Real conversational AI reply via Gemini or Ollama (preserving multi-turn history)
         writeEvent({ type: 'effort', level: lastUser.length > 100 ? 'hard' : 'normal' });
+        const startedAt = Date.now();
         try {
           const outcome = await companion.streamConversation({
             messages: normalizedHistory.length > 0 ? normalizedHistory : [{ role: 'user', content: lastUser }],
@@ -1803,7 +2366,16 @@ async function startServer() {
               if (!res.writableEnded) res.write(delta);
             },
           });
+          const elapsedMs = Date.now() - startedAt;
+          if (streamedLive) {
+            console.info(
+              `[ultron-reply] provider=${outcome.provider} model=${outcome.model} elapsed=${elapsedMs}ms interrupted=${Boolean(outcome.interrupted)}`,
+            );
+          }
           if (!streamedLive && !outcome.interrupted) {
+            console.warn(
+              `[ultron-reply] No live tokens streamed (provider=${outcome.provider}, model=${outcome.model}, elapsed=${elapsedMs}ms); returning fallback reply.`,
+            );
             if (/^(hi|hello|hey|good morning|good afternoon|good evening|vanakkam|வணக்கம்)\b/i.test(lastUser)) {
               const p = await companion.getActiveAiProvider();
               reply =
@@ -1819,9 +2391,10 @@ async function startServer() {
               const agentState = companion.isLocalAgentConnected() ? 'connected' : 'disconnected';
               reply = `Everything is quiet and standing by. Voice pipeline is ready, local Linux agent is ${agentState}, and AI provider is ${p.provider}. What would you like to work on?`;
             } else {
-              const hits = memoryStore.search(userId, lastUser, 2);
+              const activeProjectId = getProjectId(req) ?? 'global';
+              const hits = memoryStore.search(userId, lastUser, 2, undefined, activeProjectId);
               if (hits.length > 0 && hits[0].score >= 0.5) {
-                reply = `From your private memory: ${hits[0].content}`;
+                reply = `From your private memory (${activeProjectId}): ${hits[0].content}`;
               } else {
                 const p = await companion.getActiveAiProvider();
                 reply = providerStatusNotice(intent.language, p.ollamaBaseUrl);
@@ -1829,8 +2402,15 @@ async function startServer() {
             }
           }
         } catch (err) {
-          const msg = err instanceof Error ? err.message : 'AI provider error';
-          reply = `I could not reach the configured AI provider (${msg}). Check GEMINI_API_KEY or your local Ollama service.`;
+          const rawMsg = err instanceof Error ? err.message : 'AI provider error';
+          console.warn(`[ultron-reply] AI provider error after ${Date.now() - startedAt}ms: ${rawMsg}`);
+          if (/429|rate limit|quota|resource_exhausted/i.test(rawMsg)) {
+            reply =
+              'All available AI providers have hit their current rate/quota limit. Try again shortly, configure NVIDIA_API_KEY_1 / NVIDIA_API_KEY_2 for automatic failover, or start local Ollama.';
+          } else {
+            const shortMsg = rawMsg.replace(/https?:\/\/\S+/g, '').replace(/\s+/g, ' ').trim().slice(0, 180);
+            reply = `I could not reach the configured AI provider (${shortMsg}). Check GEMINI_API_KEY, NVIDIA_API_KEY_1 / NVIDIA_API_KEY_2, or your local Ollama service.`;
+          }
         }
       }
     }
@@ -1842,6 +2422,7 @@ async function startServer() {
     if (lastUser && reply) {
       memoryStore.recordConversationTurn({
         userId,
+        projectId: getProjectId(req) ?? 'global',
         userText: lastUser,
         assistantText: reply,
         language: intent.language,
@@ -1889,16 +2470,20 @@ async function startServer() {
 
   app.post('/v1/ultron/screen/analyze', async (req, res) => {
     const userId = getUserId(req);
-    auditLogger.log({
+    auditLogger.record({
       userId,
-      category: 'screen',
+      category: 'desktop',
       action: 'screen_analyze',
-      outcome: isGeminiConfigured() ? 'started' : 'unconfigured',
+      status: isGeminiConfigured() ? 'ok' : 'pending',
+      detail: isGeminiConfigured() ? 'Screen analysis started' : 'GEMINI_API_KEY unconfigured',
+      ip: req.ip,
     });
     if (!isGeminiConfigured()) {
       return res.json({
         text: 'Screen analysis requires GEMINI_API_KEY configured on the server or a connected local vision backend.',
         target: null,
+        annotations: [],
+        durationMs: DEFAULT_OVERLAY_DURATION_MS,
       });
     }
     try {
@@ -1908,16 +2493,23 @@ async function startServer() {
         language: 'en-IN',
       });
       const firstControl = result.controls[0];
+      const annotations = controlsPercentToOverlayAnnotations(result.controls, {
+        durationMs: DEFAULT_OVERLAY_DURATION_MS,
+      });
       return res.json({
         text: result.summary,
         target: firstControl?.x !== undefined && firstControl?.y !== undefined
           ? { x: firstControl.x, y: firstControl.y, label: firstControl.label }
           : null,
+        annotations,
+        durationMs: DEFAULT_OVERLAY_DURATION_MS,
       });
     } catch (err) {
       return res.status(502).json({
         text: err instanceof Error ? err.message : 'Screen analysis failed.',
         target: null,
+        annotations: [],
+        durationMs: DEFAULT_OVERLAY_DURATION_MS,
       });
     }
   });
@@ -1933,6 +2525,7 @@ async function startServer() {
   const engineeringRuntime = createEngineeringRuntime({
     workspaceRoot: WORKSPACE_ROOT,
     getUserId,
+    auditLogger,
   });
   app.use('/v1/engineering', engineeringRuntime.router);
 
@@ -1941,6 +2534,154 @@ async function startServer() {
   };
   process.once('SIGTERM', cleanupEngineering);
   process.once('SIGINT', cleanupEngineering);
+
+  // Lightweight deterministic multi-agent coordinator (Desktop, Vision, Research, Engineering, Security, Memory)
+  const orchestrator = new MultiAgentOrchestrator({
+    auditLogger,
+    handlers: {
+      desktop: async (step, ctx) => {
+        if (ctx.signal.aborted) return { ok: false, status: 'cancelled', summary: 'Cancelled.' };
+        const report = await companion.executeVoiceDesktopCommand(step.label);
+        return {
+          ok: report.executed,
+          status:
+            report.finalStage === 'permission_required'
+              ? 'blocked'
+              : report.executed
+                ? 'completed'
+                : 'failed',
+          summary: report.reply,
+          data: report,
+        };
+      },
+      vision: async (step, ctx) => {
+        if (ctx.signal.aborted) return { ok: false, status: 'cancelled', summary: 'Cancelled.' };
+        const screen = companion.getScreenStatus();
+        if (!screen.hasFreshFrame && !screen.hasOcr && !screen.hasAccessibility) {
+          return {
+            ok: false,
+            status: 'failed',
+            summary: 'No authorized screen frame or OCR context available yet.',
+          };
+        }
+        return {
+          ok: true,
+          status: 'completed',
+          summary: `Screen context ready for: ${String(step.input?.prompt || step.label).slice(0, 80)}`,
+          data: screen,
+        };
+      },
+      research: async (step, ctx) => {
+        const resResearch = await companion.runWebResearch({
+          query: String(step.input?.query || step.label),
+          language: 'en-IN',
+          timeoutMs: DEFAULT_RESEARCH_TIMEOUT_MS,
+          signal: ctx.signal,
+        });
+        return {
+          ok: resResearch.source === 'gemini',
+          status: ctx.signal.aborted
+            ? 'cancelled'
+            : resResearch.source === 'gemini'
+              ? 'completed'
+              : 'failed',
+          summary: resResearch.answer.slice(0, 240),
+          data: resResearch,
+        };
+      },
+      engineering: async (step, ctx) => {
+        if (ctx.signal.aborted) return { ok: false, status: 'cancelled', summary: 'Cancelled.' };
+        const repo = await getRepoStatus(WORKSPACE_ROOT);
+        return {
+          ok: true,
+          status: 'completed',
+          summary: repo.isGitRepo
+            ? `Git branch ${repo.branch} (${repo.changes.length} change(s)).`
+            : `Workspace ready (${repo.topLevelEntries.length} top-level entries).`,
+          data: repo,
+        };
+      },
+      security: async (_step, ctx) => {
+        if (ctx.signal.aborted) return { ok: false, status: 'cancelled', summary: 'Cancelled.' };
+        const entries = auditLogger.list({ userId: ctx.userId, limit: 10 });
+        return {
+          ok: true,
+          status: 'completed',
+          summary: `Security audit snapshot: ${entries.length} recent audit event(s) checked.`,
+          data: { recentAuditCount: entries.length },
+        };
+      },
+      memory: async (step, ctx) => {
+        if (ctx.signal.aborted) return { ok: false, status: 'cancelled', summary: 'Cancelled.' };
+        const mode = String(step.input?.mode || 'search');
+        const text = String(step.input?.text || step.label);
+        if (mode === 'store') {
+          const saved = memoryStore.store({
+            userId: ctx.userId,
+            projectId: ctx.projectId,
+            category: 'projects',
+            content: text,
+          });
+          return {
+            ok: saved.ok,
+            status: saved.ok ? 'completed' : 'failed',
+            summary: saved.ok ? `Saved memory to project "${ctx.projectId}".` : (saved.error || 'Memory rejected.'),
+            data: saved,
+          };
+        }
+        const hits = memoryStore.search(ctx.userId, text, 5, undefined, ctx.projectId);
+        return {
+          ok: true,
+          status: 'completed',
+          summary: `Found ${hits.length} memory item(s) in project "${ctx.projectId}".`,
+          data: hits,
+        };
+      },
+    },
+  });
+
+  app.post('/v1/orchestrator/run', async (req, res) => {
+    const userId = getUserId(req);
+    const projectId = getProjectId(req) ?? 'global';
+    const requestText = String(req.body?.request || req.body?.goal || '').trim();
+    if (!requestText) {
+      return res.status(400).json({ ok: false, error: 'request is required.' });
+    }
+    const stream = Boolean(req.body?.stream);
+    const ac = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) ac.abort();
+    });
+
+    const plan = planMultiAgentTask(requestText, { projectId });
+    const emitEvent = (ev: OrchestratorEvent) => {
+      if (stream && !res.writableEnded) {
+        res.write(`\x1e${JSON.stringify(ev)}\n`);
+      }
+    };
+
+    if (stream) {
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.flushHeaders?.();
+    }
+
+    const result = await orchestrator.execute({
+      plan,
+      userId,
+      signal: ac.signal,
+      onEvent: emitEvent,
+    });
+
+    if (stream) {
+      if (!res.writableEnded) {
+        res.write(`${result.summary}\n`);
+        res.end();
+      }
+      return;
+    }
+    return res.json(result);
+  });
 
   // Direct download for the verified Ubuntu migration release archives (zero user-controlled path input)
   const migrationArchivePath = path.resolve(
@@ -1988,6 +2729,162 @@ async function startServer() {
         }
       },
     );
+  });
+
+  const nvidiaVerifiedArchivePath = path.resolve(
+    WORKSPACE_ROOT,
+    'ubuntu_nvidia_migration_verified',
+    'ultron-nvidia-provider-migration-verified.tar.gz',
+  );
+  app.get('/downloads/ultron-nvidia-provider-migration-verified.tar.gz', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('application/gzip');
+    res.download(
+      nvidiaVerifiedArchivePath,
+      'ultron-nvidia-provider-migration-verified.tar.gz',
+      (err) => {
+        if (err && !res.headersSent) {
+          res.status(404).json({ detail: 'Verified NVIDIA migration archive not found' });
+        }
+      },
+    );
+  });
+
+  const nvidiaVerifiedShaPath = path.resolve(
+    WORKSPACE_ROOT,
+    'ubuntu_nvidia_migration_verified',
+    'ultron-nvidia-provider-migration-verified.tar.gz.sha256',
+  );
+  app.get('/downloads/ultron-nvidia-provider-migration-verified.tar.gz.sha256', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('text/plain');
+    res.download(
+      nvidiaVerifiedShaPath,
+      'ultron-nvidia-provider-migration-verified.tar.gz.sha256',
+      (err) => {
+        if (err && !res.headersSent) {
+          res.status(404).json({ detail: 'Checksum file not found' });
+        }
+      },
+    );
+  });
+
+  const nvidiaAuditReportPath = path.resolve(
+    WORKSPACE_ROOT,
+    'NVIDIA_MIGRATION_FINAL_AUDIT.md',
+  );
+  app.get('/downloads/NVIDIA_MIGRATION_FINAL_AUDIT.md', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('text/markdown');
+    res.download(nvidiaAuditReportPath, 'NVIDIA_MIGRATION_FINAL_AUDIT.md', (err) => {
+      if (err && !res.headersSent) {
+        res.status(404).json({ detail: 'Audit report not found' });
+      }
+    });
+  });
+
+  const nvidiaV2ArchivePath = path.resolve(
+    WORKSPACE_ROOT,
+    'ubuntu_nvidia_migration_v2',
+    'ultron-nvidia-provider-migration-v2.tar.gz',
+  );
+  app.get('/downloads/ultron-nvidia-provider-migration-v2.tar.gz', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('application/gzip');
+    res.download(
+      nvidiaV2ArchivePath,
+      'ultron-nvidia-provider-migration-v2.tar.gz',
+      (err) => {
+        if (err && !res.headersSent) {
+          res.status(404).json({ detail: 'NVIDIA migration v2 archive not found' });
+        }
+      },
+    );
+  });
+
+  const nvidiaV2ShaPath = path.resolve(
+    WORKSPACE_ROOT,
+    'ubuntu_nvidia_migration_v2',
+    'ultron-nvidia-provider-migration-v2.tar.gz.sha256',
+  );
+  app.get('/downloads/ultron-nvidia-provider-migration-v2.tar.gz.sha256', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('text/plain');
+    res.download(
+      nvidiaV2ShaPath,
+      'ultron-nvidia-provider-migration-v2.tar.gz.sha256',
+      (err) => {
+        if (err && !res.headersSent) {
+          res.status(404).json({ detail: 'v2 checksum file not found' });
+        }
+      },
+    );
+  });
+
+  const nvidiaV2AuditPath = path.resolve(
+    WORKSPACE_ROOT,
+    'NVIDIA_MIGRATION_V2_AUDIT.md',
+  );
+  app.get('/downloads/NVIDIA_MIGRATION_V2_AUDIT.md', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('text/markdown');
+    res.download(nvidiaV2AuditPath, 'NVIDIA_MIGRATION_V2_AUDIT.md', (err) => {
+      if (err && !res.headersSent) {
+        res.status(404).json({ detail: 'v2 audit report not found' });
+      }
+    });
+  });
+
+  const nvidiaV3ArchivePath = path.resolve(
+    WORKSPACE_ROOT,
+    'ubuntu_nvidia_migration_v3',
+    'ultron-nvidia-provider-migration-v3.tar.gz',
+  );
+  app.get('/downloads/ultron-nvidia-provider-migration-v3.tar.gz', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('application/gzip');
+    res.download(
+      nvidiaV3ArchivePath,
+      'ultron-nvidia-provider-migration-v3.tar.gz',
+      (err) => {
+        if (err && !res.headersSent) {
+          res.status(404).json({ detail: 'NVIDIA migration v3 archive not found' });
+        }
+      },
+    );
+  });
+
+  const nvidiaV3ShaPath = path.resolve(
+    WORKSPACE_ROOT,
+    'ubuntu_nvidia_migration_v3',
+    'ultron-nvidia-provider-migration-v3.tar.gz.sha256',
+  );
+  app.get('/downloads/ultron-nvidia-provider-migration-v3.tar.gz.sha256', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('text/plain');
+    res.download(
+      nvidiaV3ShaPath,
+      'ultron-nvidia-provider-migration-v3.tar.gz.sha256',
+      (err) => {
+        if (err && !res.headersSent) {
+          res.status(404).json({ detail: 'v3 checksum file not found' });
+        }
+      },
+    );
+  });
+
+  const nvidiaV3AuditPath = path.resolve(
+    WORKSPACE_ROOT,
+    'NVIDIA_MIGRATION_V3_AUDIT.md',
+  );
+  app.get('/downloads/NVIDIA_MIGRATION_V3_AUDIT.md', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('text/markdown');
+    res.download(nvidiaV3AuditPath, 'NVIDIA_MIGRATION_V3_AUDIT.md', (err) => {
+      if (err && !res.headersSent) {
+        res.status(404).json({ detail: 'v3 audit report not found' });
+      }
+    });
   });
 
   // Fallback for any other unmatched API routes so they return JSON instead of SPA HTML

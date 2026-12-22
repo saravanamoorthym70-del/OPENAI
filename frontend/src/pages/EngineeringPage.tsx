@@ -18,10 +18,19 @@ import {
   Plus,
   Search,
   RefreshCw,
+  Cpu,
+  Sparkles,
+  Server,
+  Key,
+  Zap,
+  CheckCircle2,
+  AlertCircle,
+  Download,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import {
   engineeringApi,
+  type AiProvidersStatus,
   type EngineeringHistoryItem,
   type EngineeringMemoryEntry,
   type EngineeringTaskState,
@@ -78,6 +87,7 @@ export function EngineeringPage() {
   const [state, setState] = useState<EngineeringTaskState | null>(null);
   const [history, setHistory] = useState<EngineeringHistoryItem[]>([]);
   const [memoryEntries, setMemoryEntries] = useState<EngineeringMemoryEntry[]>([]);
+  const [providerStatus, setProviderStatus] = useState<AiProvidersStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<TabKey>('plan');
@@ -97,14 +107,16 @@ export function EngineeringPage() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [st, hist, mem] = await Promise.all([
+      const [st, hist, mem, prov] = await Promise.all([
         engineeringApi.getState(),
         engineeringApi.getHistory(),
         engineeringApi.listMemory(memoryQuery),
+        engineeringApi.getAiProvidersStatus().catch(() => null),
       ]);
       setState(st);
       setHistory(hist.history || []);
       setMemoryEntries(mem.entries || []);
+      if (prov) setProviderStatus(prov);
     } catch (err) {
       if (loading) {
         toast.error(err instanceof Error ? err.message : 'Unable to reach Engineering orchestrator.');
@@ -131,7 +143,7 @@ export function EngineeringPage() {
   }, [isActive, refreshAll]);
 
   const pendingApproval = useMemo(
-    () => state?.pending_approvals.find((a) => a.status === 'pending') ?? null,
+    () => (state?.pending_approvals ?? []).find((a) => a.status === 'pending') ?? null,
     [state],
   );
 
@@ -583,6 +595,290 @@ export function EngineeringPage() {
               </div>
             </div>
           ))}
+        </section>
+
+        {/* AI Provider Architecture & Dual-Key NIM Routing */}
+        <section
+          className="rounded-lg p-4 space-y-3"
+          style={{
+            background: 'var(--color-surface)',
+            border: '1px solid var(--color-border)',
+          }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Cpu size={16} style={{ color: 'var(--color-accent)' }} />
+              <h2 className="text-xs font-semibold uppercase tracking-wide" style={{ color: 'var(--color-text)' }}>
+                AI Provider Architecture & Dual-Key NIM Routing
+              </h2>
+            </div>
+            <div className="flex items-center gap-2 text-xs">
+              <span className="font-medium" style={{ color: 'var(--color-text-secondary)' }}>
+                Active Provider:
+              </span>
+              <span
+                className="px-2 py-0.5 rounded font-mono font-semibold uppercase text-[11px]"
+                style={{
+                  background:
+                    providerStatus?.activeProvider === 'nvidia'
+                      ? 'rgba(118, 185, 0, 0.15)'
+                      : providerStatus?.activeProvider === 'gemini'
+                        ? 'rgba(66, 133, 244, 0.15)'
+                        : 'var(--color-bg-secondary)',
+                  color:
+                    providerStatus?.activeProvider === 'nvidia'
+                      ? '#76b900'
+                      : providerStatus?.activeProvider === 'gemini'
+                        ? '#4285f4'
+                        : 'var(--color-text-secondary)',
+                  border: `1px solid ${
+                    providerStatus?.activeProvider === 'nvidia'
+                      ? '#76b900'
+                      : providerStatus?.activeProvider === 'gemini'
+                        ? '#4285f4'
+                        : 'var(--color-border)'
+                  }`,
+                }}
+              >
+                {providerStatus?.activeProvider || 'Local Fallback'}
+              </span>
+              {providerStatus?.activeModel && (
+                <span className="text-xs font-mono" style={{ color: 'var(--color-text-secondary)' }}>
+                  ({providerStatus.activeModel})
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            {/* NVIDIA NIM Panel */}
+            <div
+              className="p-3 rounded-md space-y-2 text-xs"
+              style={{
+                background: 'var(--color-bg-secondary)',
+                border: '1px solid var(--color-border)',
+              }}
+            >
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-1.5 font-semibold" style={{ color: 'var(--color-text)' }}>
+                  <Zap size={14} style={{ color: '#76b900' }} />
+                  NVIDIA NIM
+                </div>
+                <span
+                  className="px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold"
+                  style={{
+                    background: providerStatus?.nvidia.configured ? 'rgba(118, 185, 0, 0.2)' : 'var(--color-border)',
+                    color: providerStatus?.nvidia.configured ? '#76b900' : 'var(--color-text-secondary)',
+                  }}
+                >
+                  {providerStatus?.nvidia.configured ? 'ONLINE' : 'UNCONFIGURED'}
+                </span>
+              </div>
+
+              <div className="space-y-1.5 pt-1">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span style={{ color: 'var(--color-text-secondary)' }}>Slot 1 (Primary):</span>
+                  <div className="flex items-center gap-1 font-mono">
+                    <Key size={11} style={{ color: 'var(--color-text-secondary)' }} />
+                    <span style={{ color: 'var(--color-text)' }}>
+                      {providerStatus?.nvidia.primaryEnvName || 'NVIDIABuild-Autogen-11'}
+                    </span>
+                    {providerStatus?.nvidia.activeKeySlot === 'primary' && (
+                      <span className="text-[9px] px-1 rounded bg-green-500/20 text-green-400 font-semibold">
+                        ACTIVE
+                      </span>
+                    )}
+                    {providerStatus?.nvidia.circuitBreaker.primaryCooling && (
+                      <span className="text-[9px] px-1 rounded bg-yellow-500/20 text-yellow-400 font-semibold">
+                        COOLING
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between text-[11px]">
+                  <span style={{ color: 'var(--color-text-secondary)' }}>Slot 2 (Failover):</span>
+                  <div className="flex items-center gap-1 font-mono">
+                    <Key size={11} style={{ color: 'var(--color-text-secondary)' }} />
+                    <span style={{ color: 'var(--color-text)' }}>
+                      {providerStatus?.nvidia.secondaryEnvName || 'NVIDIABuild-Autogen-42'}
+                    </span>
+                    {providerStatus?.nvidia.activeKeySlot === 'secondary' && (
+                      <span className="text-[9px] px-1 rounded bg-green-500/20 text-green-400 font-semibold">
+                        ACTIVE
+                      </span>
+                    )}
+                    {providerStatus?.nvidia.circuitBreaker.secondaryCooling && (
+                      <span className="text-[9px] px-1 rounded bg-yellow-500/20 text-yellow-400 font-semibold">
+                        COOLING
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between text-[11px]">
+                  <span style={{ color: 'var(--color-text-secondary)' }}>Failovers / Calls:</span>
+                  <span className="font-mono tabular-nums" style={{ color: 'var(--color-text)' }}>
+                    {providerStatus?.nvidia.circuitBreaker.failoverCount ?? 0} failovers · {providerStatus?.nvidia.circuitBreaker.totalCalls ?? 0} calls
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between text-[11px] truncate">
+                  <span style={{ color: 'var(--color-text-secondary)' }}>Model:</span>
+                  <span className="font-mono truncate" style={{ color: 'var(--color-text)' }}>
+                    {providerStatus?.nvidia.defaultModel || 'nvidia/nemotron-3.5-lightning-30b-a3b'}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* Google Gemini Panel */}
+            <div
+              className="p-3 rounded-md space-y-2 text-xs"
+              style={{
+                background: 'var(--color-bg-secondary)',
+                border: '1px solid var(--color-border)',
+              }}
+            >
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-1.5 font-semibold" style={{ color: 'var(--color-text)' }}>
+                  <Sparkles size={14} style={{ color: '#4285f4' }} />
+                  Google Gemini
+                </div>
+                <span
+                  className="px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold"
+                  style={{
+                    background: providerStatus?.gemini.configured ? 'rgba(66, 133, 244, 0.2)' : 'var(--color-border)',
+                    color: providerStatus?.gemini.configured ? '#4285f4' : 'var(--color-text-secondary)',
+                  }}
+                >
+                  {providerStatus?.gemini.configured ? 'ONLINE' : 'UNCONFIGURED'}
+                </span>
+              </div>
+
+              <div className="space-y-1.5 pt-1 text-[11px]">
+                <div className="flex items-center justify-between">
+                  <span style={{ color: 'var(--color-text-secondary)' }}>Model:</span>
+                  <span className="font-mono" style={{ color: 'var(--color-text)' }}>
+                    {providerStatus?.gemini.model || 'gemini-4-hydrogen'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span style={{ color: 'var(--color-text-secondary)' }}>Grounded Search:</span>
+                  <span style={{ color: 'var(--color-text)' }}>
+                    {providerStatus?.gemini.configured ? 'Google Search Grounding' : 'Disabled'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span style={{ color: 'var(--color-text-secondary)' }}>Screen / OCR:</span>
+                  <span style={{ color: 'var(--color-text)' }}>
+                    {providerStatus?.gemini.configured ? 'Active Vision Pipeline' : 'Local OCR Fallback'}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* Local Ollama / System Fallback Panel */}
+            <div
+              className="p-3 rounded-md space-y-2 text-xs"
+              style={{
+                background: 'var(--color-bg-secondary)',
+                border: '1px solid var(--color-border)',
+              }}
+            >
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-1.5 font-semibold" style={{ color: 'var(--color-text)' }}>
+                  <Server size={14} style={{ color: 'var(--color-text-secondary)' }} />
+                  Ollama / Local
+                </div>
+                <span
+                  className="px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold"
+                  style={{
+                    background: providerStatus?.ollama.reachable ? 'rgba(34, 197, 94, 0.2)' : 'var(--color-border)',
+                    color: providerStatus?.ollama.reachable ? 'var(--color-success)' : 'var(--color-text-secondary)',
+                  }}
+                >
+                  {providerStatus?.ollama.reachable ? 'CONNECTED' : 'OFFLINE'}
+                </span>
+              </div>
+
+              <div className="space-y-1.5 pt-1 text-[11px]">
+                <div className="flex items-center justify-between">
+                  <span style={{ color: 'var(--color-text-secondary)' }}>Endpoint:</span>
+                  <span className="font-mono truncate" style={{ color: 'var(--color-text)' }}>
+                    {providerStatus?.ollama.baseUrl || 'http://127.0.0.1:11434'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span style={{ color: 'var(--color-text-secondary)' }}>Model:</span>
+                  <span className="font-mono" style={{ color: 'var(--color-text)' }}>
+                    {providerStatus?.ollama.model || 'qwen3.5:2b'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span style={{ color: 'var(--color-text-secondary)' }}>Zero-Telemetry:</span>
+                  <span style={{ color: 'var(--color-text)' }}>100% On-Device Airgap</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 pt-3 text-xs"
+            style={{ borderTop: '1px solid var(--color-border)' }}
+          >
+            <div className="min-w-0 space-y-0.5">
+              <div className="font-medium" style={{ color: 'var(--color-text)' }}>
+                Verified Ubuntu Migration Package
+              </div>
+              <div
+                className="font-mono text-[11px] truncate"
+                style={{ color: 'var(--color-text-secondary)' }}
+              >
+                SHA-256: ec89c3960e7a7e523e92c4cc49d39dc898c8c321d72622b8613a01be94dc5528
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <a
+                href="/downloads/ultron-nvidia-provider-migration-verified.tar.gz"
+                download="ultron-nvidia-provider-migration-verified.tar.gz"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap"
+                style={{
+                  background: 'var(--color-accent)',
+                  color: 'var(--color-on-accent)',
+                }}
+              >
+                <Download size={13} />
+                Verified Archive (.tar.gz)
+              </a>
+              <a
+                href="/downloads/ultron-nvidia-provider-migration-verified.tar.gz.sha256"
+                download="ultron-nvidia-provider-migration-verified.tar.gz.sha256"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium whitespace-nowrap"
+                style={{
+                  background: 'var(--color-bg-secondary)',
+                  color: 'var(--color-text)',
+                  border: '1px solid var(--color-border)',
+                }}
+              >
+                <Download size={13} />
+                SHA-256
+              </a>
+              <a
+                href="/downloads/NVIDIA_MIGRATION_FINAL_AUDIT.md"
+                download="NVIDIA_MIGRATION_FINAL_AUDIT.md"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium whitespace-nowrap"
+                style={{
+                  background: 'var(--color-bg-secondary)',
+                  color: 'var(--color-text)',
+                  border: '1px solid var(--color-border)',
+                }}
+              >
+                <Download size={13} />
+                Audit Report (.md)
+              </a>
+            </div>
+          </div>
         </section>
 
         {/* Pending Approval Banner */}

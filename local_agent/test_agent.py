@@ -616,7 +616,7 @@ class TestUltronLinuxAgent(unittest.TestCase):
 
             entries = self._read_fake_log(log_file)
             argvs = [e["argv"] for e in entries]
-            self.assertIn(["type", "--", "ULTRON REAL DESKTOP TEST"], argvs)
+            self.assertIn(["type", "--key-delay", "12", "--", "ULTRON REAL DESKTOP TEST"], argvs)
             self.assertIn(["key", "29:1", "38:1", "38:0", "29:0"], argvs)
             self.assertIn(["key", "28:1", "28:0"], argvs)
             self.assertIn(["mousemove", "--wheel", "-x", "0", "-y", "-3"], argvs)
@@ -803,6 +803,66 @@ class TestUltronLinuxAgent(unittest.TestCase):
             self.assertEqual(mode, 0o600)
             token2 = load_or_create_pairing_token(cfg_path)
             self.assertEqual(token1, token2)
+
+    def test_wayland_and_x11_window_list_and_focus_fallbacks(self) -> None:
+        with mock.patch.dict(os.environ, {"XDG_SESSION_TYPE": "wayland", "WAYLAND_DISPLAY": "wayland-0"}, clear=False):
+            self.assertEqual(self.state._detect_session_type(), "wayland")
+
+            # 1. GNOME Shell Eval enabled on Wayland -> uses gnome-shell-dbus
+            dbus_list_out = """(true, '[{"id":"101","title":"OpenUltron - Visual Studio Code","wm_class":"Code","focused":true}]')\n"""
+            dbus_focus_out = """(true, '{"found":true,"title":"OpenUltron - Visual Studio Code","wm_class":"Code"}')\n"""
+
+            with mock.patch("ultron_linux_agent.shutil.which", side_effect=lambda name: f"/usr/bin/{name}" if name in ("gdbus", "wmctrl") else None):
+                with mock.patch.object(self.state, "run_cmd", side_effect=[(0, dbus_list_out, ""), (0, dbus_focus_out, "")]) as run_mock:
+                    listed = self.state.execute_tool("list_windows", {})
+                    focused = self.state.execute_tool("focus_window", {"title": "VS Code"})
+
+            self.assertEqual(listed["backend"], "gnome-shell-dbus")
+            self.assertIn("OpenUltron - Visual Studio Code [focused]", listed["windows"])
+            self.assertEqual(focused["backend"], "gnome-shell-dbus")
+            self.assertIn("Visual Studio Code", focused["message"])
+            self.assertEqual(run_mock.call_args_list[0][0][0][0], "gdbus")
+
+            # 2. GNOME Shell Eval restricted (false, '') -> falls back to wmctrl on XWayland
+            with mock.patch("ultron_linux_agent.shutil.which", side_effect=lambda name: f"/usr/bin/{name}" if name in ("gdbus", "wmctrl") else None):
+                with mock.patch.object(
+                    self.state,
+                    "run_cmd",
+                    side_effect=[
+                        (0, "(false, '')\n", ""),
+                        (0, "0x01200003  0 host Google Chrome\n", ""),
+                        (0, "(false, '')\n", ""),
+                        (0, "", ""),
+                    ],
+                ):
+                    wl_list = self.state.execute_tool("list_windows", {})
+                    wl_focus = self.state.execute_tool("focus_window", {"title": "Chrome"})
+            self.assertEqual(wl_list["backend"], "wmctrl")
+            self.assertEqual(wl_focus["backend"], "wmctrl")
+
+            # 3. GNOME Eval restricted and wmctrl unavailable -> raises honest restriction error
+            with mock.patch("ultron_linux_agent.shutil.which", side_effect=lambda name: "/usr/bin/gdbus" if name == "gdbus" else None):
+                with mock.patch.object(self.state, "run_cmd", return_value=(0, "(false, '')\n", "")):
+                    with self.assertRaises(RuntimeError) as ctx_list:
+                        self.state.execute_tool("list_windows", {})
+                    self.assertIn("restricted", str(ctx_list.exception).lower())
+                    with self.assertRaises(RuntimeError) as ctx_focus:
+                        self.state.execute_tool("focus_window", {"title": "Chrome"})
+                    self.assertIn("wayland", str(ctx_focus.exception).lower())
+
+        # 4. X11 session uses wmctrl directly
+        with mock.patch.dict(os.environ, {"XDG_SESSION_TYPE": "x11", "WAYLAND_DISPLAY": "", "DISPLAY": ":0"}, clear=False):
+            self.assertEqual(self.state._detect_session_type(), "x11")
+            with mock.patch("ultron_linux_agent.shutil.which", side_effect=lambda name: "/usr/bin/wmctrl" if name == "wmctrl" else None):
+                with mock.patch.object(
+                    self.state,
+                    "run_cmd",
+                    side_effect=[(0, "0x02a00001  0 host Terminal\n", ""), (0, "", "")],
+                ):
+                    x_list = self.state.execute_tool("list_windows", {})
+                    x_focus = self.state.execute_tool("focus_window", {"title": "Terminal"})
+            self.assertEqual(x_list["backend"], "wmctrl")
+            self.assertEqual(x_focus["backend"], "wmctrl")
 
 
 if __name__ == "__main__":

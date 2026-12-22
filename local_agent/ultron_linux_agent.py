@@ -79,8 +79,19 @@ ALLOWED_TOOLS = {
     "keyboard_shortcut",
     "launch_app",
     "find_recent_documents",
+    "read_file",
+    "create_file",
+    "move_file",
+    "rename_file",
     "delete_file",
 }
+
+ACTION_SPEED_PROFILES: dict[str, dict[str, Any]] = {
+    "slow": {"move_delay_s": 0.18, "click_delay_s": 0.15, "key_delay_ms": 40},
+    "balanced": {"move_delay_s": 0.06, "click_delay_s": 0.05, "key_delay_ms": 12},
+    "fast": {"move_delay_s": 0.01, "click_delay_s": 0.01, "key_delay_ms": 4},
+}
+MAX_READ_FILE_BYTES = 65_536
 
 DEFAULT_YDOTOOL_SOCKET = "/run/openultron-ydotoold/1000.sock"
 DEFAULT_PAIRING_CONFIG_PATH = Path.home() / ".config" / "ultron" / "agent-pairing.json"
@@ -201,6 +212,7 @@ class AgentState:
         self.extra_origins = extra_origins or set()
         self.backlight_dir = backlight_dir if backlight_dir is not None else Path("/sys/class/backlight")
         self.ydotool_socket = self._resolve_ydotool_socket(ydotool_socket)
+        self.action_speed = self._resolve_action_speed()
         self.lock = threading.Lock()
         self.exec_semaphore = threading.BoundedSemaphore(value=4)
         self.cancel_generation = 0
@@ -211,6 +223,13 @@ class AgentState:
         self.cached_accessibility_nodes: list[dict[str, Any]] = []
         self.cached_ocr_text: str = ""
         self.held_keys_released_count = 0
+
+    def _resolve_action_speed(self) -> str:
+        raw = os.environ.get("ULTRON_ACTION_SPEED", "balanced").strip().lower()
+        return raw if raw in ACTION_SPEED_PROFILES else "balanced"
+
+    def _action_speed_profile(self) -> dict[str, Any]:
+        return ACTION_SPEED_PROFILES.get(self._resolve_action_speed(), ACTION_SPEED_PROFILES["balanced"])
 
     def _resolve_ydotool_socket(self, explicit: str | None = None) -> str:
         uid = os.getuid() if hasattr(os, "getuid") else 1000
@@ -439,6 +458,7 @@ class AgentState:
                 "brightnessctl",
                 "loginctl",
                 "wmctrl",
+                "gdbus",
                 "xdg-open",
                 "gtk-launch",
                 "gio",
@@ -460,9 +480,15 @@ class AgentState:
         backlight_devices = self._list_sysfs_backlights()
         socket_status = self._inspect_ydotool_socket()
         ydotool_socket_ready = bool(socket_status["ready"])
+        detected_session = self._detect_session_type()
+        window_backend = (
+            "gnome-shell-dbus"
+            if detected_session == "wayland" and bins["gdbus"]
+            else ("wmctrl" if bins["wmctrl"] else "unavailable")
+        )
         return {
             "platform": platform.system().lower(),
-            "desktop_session": session_type,
+            "desktop_session": detected_session,
             "desktop_environment": desktop,
             "tools_installed": bins,
             "ydotool_socket": self.ydotool_socket,
@@ -474,13 +500,207 @@ class AgentState:
             "ocr_languages": ocr_languages,
             "tamil_ocr_ready": "tam" in ocr_languages,
             "screen_capture_ready": bins["gnome-screenshot"] or bins["grim"] or bins["spectacle"],
-            "input_control_ready": bins["ydotool"] or (bins["xdotool"] and session_type != "wayland"),
+            "input_control_ready": bins["ydotool"] or (bins["xdotool"] and detected_session != "wayland"),
+            "window_control_backend": window_backend,
             "clipboard_ready": (bins["wl-copy"] and bins["wl-paste"]) or bins["xclip"] or bins["xsel"],
             "brightness_ready": bool(backlight_devices) or bins["brightnessctl"] or bool(shutil.which("gdbus")),
             "media_ready": bins["playerctl"] or bins["wpctl"] or bins["pactl"],
             "lock_ready": bins["loginctl"],
+            "action_speed": self._resolve_action_speed(),
+            "action_speed_profile": self._action_speed_profile(),
             "allowlisted_operations": sorted(ALLOWED_TOOLS),
         }
+
+    def _detect_session_type(self) -> str:
+        session = os.environ.get("XDG_SESSION_TYPE", "").strip().lower()
+        if session in ("wayland", "x11"):
+            return session
+        if os.environ.get("WAYLAND_DISPLAY", "").strip():
+            return "wayland"
+        if os.environ.get("DISPLAY", "").strip():
+            return "x11"
+        return session or "unknown"
+
+    def _gnome_shell_eval(self, js_code: str) -> tuple[bool, str, str]:
+        """Call org.gnome.Shell.Eval via gdbus without a shell; handles GNOME Wayland restrictions."""
+        if not shutil.which("gdbus"):
+            return False, "", "gdbus is not installed."
+        rc, out, err = self.run_cmd(
+            [
+                "gdbus",
+                "call",
+                "--session",
+                "--dest",
+                "org.gnome.Shell",
+                "--object-path",
+                "/org/gnome/Shell",
+                "--method",
+                "org.gnome.Shell.Eval",
+                js_code,
+            ],
+            timeout=3.5,
+        )
+        if rc != 0:
+            return False, "", err.strip() or f"gdbus failed with exit code {rc}"
+        stripped = out.strip()
+        m = re.match(r"^\((true|false),\s*(['\"])(.*)\2\)$", stripped, re.DOTALL)
+        if not m:
+            return False, "", stripped or "Unexpected GNOME Shell D-Bus response."
+        ok_flag = m.group(1) == "true"
+        quote_char = m.group(2)
+        payload = m.group(3)
+        payload = payload.replace(f"\\{quote_char}", quote_char).replace("\\\\", "\\")
+        if not ok_flag:
+            return False, payload, "GNOME Shell Eval disabled by compositor security policy."
+        return True, payload, ""
+
+    def _window_match_terms(self, title: str) -> list[str]:
+        raw = title.strip().lower()
+        terms = [raw]
+        synonyms: dict[str, tuple[str, ...]] = {
+            "vs code": ("visual studio code", "code"),
+            "vscode": ("visual studio code", "vs code", "code"),
+            "chrome": ("google chrome", "google-chrome", "chromium"),
+            "google chrome": ("chrome", "google-chrome"),
+            "firefox": ("mozilla firefox", "firefox"),
+            "terminal": ("gnome-terminal", "terminal"),
+            "files": ("nautilus", "files"),
+        }
+        for extra in synonyms.get(raw, ()):
+            if extra not in terms:
+                terms.append(extra)
+        return terms
+
+    def _list_windows(self) -> dict[str, Any]:
+        session = self._detect_session_type()
+        gnome_error = ""
+
+        if session == "wayland" or shutil.which("gdbus"):
+            if session == "wayland" or not shutil.which("wmctrl"):
+                js = (
+                    "JSON.stringify(global.get_window_actors().map(a => { "
+                    "const w = a.meta_window; "
+                    "return { id: String(w.get_id()), title: w.get_title() || '', "
+                    "wm_class: w.get_wm_class() || '', focused: Boolean(w.has_focus()) }; }))"
+                )
+                ok, payload, err = self._gnome_shell_eval(js)
+                if ok:
+                    try:
+                        parsed = json.loads(payload)
+                        if isinstance(parsed, list):
+                            windows = [
+                                (
+                                    f"{w.get('title') or w.get('wm_class') or 'Untitled'}"
+                                    + (" [focused]" if w.get("focused") else "")
+                                )
+                                for w in parsed
+                                if isinstance(w, dict)
+                            ]
+                            return {
+                                "ok": True,
+                                "verified": True,
+                                "session": session,
+                                "backend": "gnome-shell-dbus",
+                                "windows": windows,
+                                "window_details": parsed,
+                                "message": f"Found {len(windows)} window(s) via GNOME Shell.",
+                            }
+                    except json.JSONDecodeError:
+                        gnome_error = "GNOME Shell returned malformed window metadata."
+                else:
+                    gnome_error = err
+
+        if shutil.which("wmctrl"):
+            rc, out, err = self.run_cmd(["wmctrl", "-l"], timeout=4.0)
+            if rc == 0:
+                windows = [line.strip() for line in out.splitlines() if line.strip()]
+                return {
+                    "ok": True,
+                    "verified": True,
+                    "session": session,
+                    "backend": "wmctrl",
+                    "windows": windows,
+                    "message": f"Found {len(windows)} window(s) via wmctrl.",
+                }
+            wmctrl_err = err.strip() or "wmctrl failed."
+            if gnome_error:
+                raise RuntimeError(
+                    f"GNOME Wayland restricted window introspection ({gnome_error}) and wmctrl fallback failed ({wmctrl_err})."
+                )
+            raise RuntimeError(wmctrl_err)
+
+        if session == "wayland":
+            raise RuntimeError(
+                f"Window listing on GNOME Wayland is restricted ({gnome_error or 'org.gnome.Shell.Eval unavailable'}) and wmctrl is not installed for XWayland."
+            )
+        raise RuntimeError("Listing windows requires gdbus (GNOME) or wmctrl (X11/XWayland).")
+
+    def _focus_window(self, title: str) -> dict[str, Any]:
+        if not title or len(title) > 200 or "\x00" in title:
+            raise ValueError("focus_window.title is invalid.")
+
+        session = self._detect_session_type()
+        terms = self._window_match_terms(title)
+        gnome_error = ""
+
+        if session == "wayland" or not shutil.which("wmctrl"):
+            if shutil.which("gdbus"):
+                terms_json = json.dumps(terms)
+                js = (
+                    f"(() => {{ const terms = {terms_json}; "
+                    "const actors = global.get_window_actors(); "
+                    "for (const a of actors) { "
+                    "const w = a.meta_window; "
+                    "const t = (w.get_title() || '').toLowerCase(); "
+                    "const c = (w.get_wm_class() || '').toLowerCase(); "
+                    "if (terms.some(q => t.includes(q) || c.includes(q))) { "
+                    "w.activate(global.get_current_time()); "
+                    "return JSON.stringify({ found: true, title: w.get_title() || '', wm_class: w.get_wm_class() || '' }); "
+                    "} } return JSON.stringify({ found: false }); })()"
+                )
+                ok, payload, err = self._gnome_shell_eval(js)
+                if ok:
+                    try:
+                        res = json.loads(payload)
+                        if isinstance(res, dict) and res.get("found"):
+                            matched_name = res.get("title") or res.get("wm_class") or title
+                            return {
+                                "ok": True,
+                                "verified": True,
+                                "session": session,
+                                "backend": "gnome-shell-dbus",
+                                "window": res,
+                                "message": f"Focused window '{matched_name}' via GNOME Shell.",
+                            }
+                        raise RuntimeError(f"No open GNOME window matching '{title}' was found.")
+                    except json.JSONDecodeError:
+                        gnome_error = "GNOME Shell returned malformed activation response."
+                else:
+                    gnome_error = err
+
+        if shutil.which("wmctrl"):
+            for candidate in terms:
+                rc, _, err = self.run_cmd(["wmctrl", "-a", candidate], timeout=4.0)
+                if rc == 0:
+                    return {
+                        "ok": True,
+                        "verified": True,
+                        "session": session,
+                        "backend": "wmctrl",
+                        "message": f"Focused window matching '{title}' via wmctrl.",
+                    }
+            wmctrl_err = err.strip() if "err" in locals() and err.strip() else f"Could not focus window '{title}'."
+            if gnome_error:
+                raise RuntimeError(
+                    f"GNOME Wayland restricted window focus ({gnome_error}) and wmctrl could not activate '{title}' ({wmctrl_err})."
+                )
+            raise RuntimeError(wmctrl_err)
+
+        if session == "wayland":
+            raise RuntimeError(
+                f"Cannot focus '{title}' on GNOME Wayland: {gnome_error or 'org.gnome.Shell.Eval is disabled'} and wmctrl is unavailable."
+            )
+        raise RuntimeError("Window focusing requires gdbus (GNOME) or wmctrl (X11/XWayland).")
 
     def _list_sysfs_backlights(self) -> list[dict[str, Any]]:
         """Discover Linux backlight devices under /sys/class/backlight (or injected test sysfs root)."""
@@ -1135,24 +1355,11 @@ class AgentState:
             )
 
         if tool == "list_windows":
-            if shutil.which("wmctrl"):
-                rc, out, err = self.run_cmd(["wmctrl", "-l"], timeout=4.0)
-                if rc == 0:
-                    windows = [line.strip() for line in out.splitlines() if line.strip()]
-                    return {"ok": True, "verified": True, "windows": windows, "message": f"Found {len(windows)} window(s)."}
-                raise RuntimeError(err.strip() or "wmctrl failed.")
-            raise RuntimeError("Listing windows requires wmctrl (or GNOME Shell AT-SPI accessibility).")
+            return self._list_windows()
 
         if tool == "focus_window":
             title = str(args.get("title", "")).strip()
-            if not title or len(title) > 200 or "\x00" in title:
-                raise ValueError("focus_window.title is invalid.")
-            if shutil.which("wmctrl"):
-                rc, _, err = self.run_cmd(["wmctrl", "-a", title], timeout=4.0)
-                if rc != 0:
-                    raise RuntimeError(err.strip() or f"Could not focus window '{title}'.")
-                return {"ok": True, "verified": True, "message": f"Focused window matching '{title}'."}
-            raise RuntimeError("Window focusing requires wmctrl on X11/XWayland.")
+            return self._focus_window(title)
 
         if tool == "read_clipboard":
             if shutil.which("wl-paste"):
@@ -1363,8 +1570,11 @@ class AgentState:
             try:
                 if self._prefer_ydotool() or (shutil.which("ydotool") and not shutil.which("xdotool")):
                     yd_env = self._ydotool_env()
+                    speed = self._action_speed_profile()
                     if not at_current and ix is not None and iy is not None:
                         _exec_pointer_checked(["ydotool", "mousemove", "--absolute", "-x", str(ix), "-y", str(iy)], timeout=4.0, env=yd_env)
+                        if speed["move_delay_s"] > 0:
+                            time.sleep(speed["move_delay_s"])
                     if not is_move_only:
                         if is_double:
                             _exec_pointer_checked(["ydotool", "click", "--repeat", "2", "0xC0"], timeout=3.0, env=yd_env)
@@ -1372,12 +1582,15 @@ class AgentState:
                             _exec_pointer_checked(["ydotool", "click", "0xC1"], timeout=3.0, env=yd_env)
                         else:
                             _exec_pointer_checked(["ydotool", "click", "0xC0"], timeout=3.0, env=yd_env)
+                        if speed["click_delay_s"] > 0:
+                            time.sleep(speed["click_delay_s"])
                     pos_label = "at current pointer position" if at_current else f"at ({ix}, {iy}){f' [{screen_info}]' if screen_info else ''}"
                     return {
                         "ok": True,
                         "verified": True,
                         "status": "completed",
                         "backend": "ydotool",
+                        "action_speed": self._resolve_action_speed(),
                         "ydotool_socket": self.ydotool_socket,
                         **({"x": ix, "y": iy} if ix is not None and iy is not None else {}),
                         "message": f"Executed {tool} {pos_label} via ydotool.",
@@ -1464,7 +1677,12 @@ class AgentState:
                 raise ValueError(f"{tool}.text must be 1..4000 characters.")
             try:
                 if self._prefer_ydotool() or (shutil.which("ydotool") and not shutil.which("xdotool")):
-                    rc, _, err = self.run_cmd(["ydotool", "type", "--", text], timeout=8.0, env=self._ydotool_env())
+                    key_delay = str(self._action_speed_profile()["key_delay_ms"])
+                    rc, _, err = self.run_cmd(
+                        ["ydotool", "type", "--key-delay", key_delay, "--", text],
+                        timeout=8.0,
+                        env=self._ydotool_env(),
+                    )
                     backend = "ydotool"
                 elif shutil.which("xdotool") and os.environ.get("XDG_SESSION_TYPE", "").lower() != "wayland":
                     rc, _, err = self.run_cmd(["xdotool", "type", "--clearmodifiers", "--", text], timeout=8.0)
@@ -1584,6 +1802,96 @@ class AgentState:
             if rc != 0:
                 raise RuntimeError(err.strip() or "Could not lock desktop session.")
             return {"ok": True, "verified": True, "message": "Locked desktop session via loginctl."}
+
+        if tool == "read_file":
+            target = resolve_confined_home_path(str(args.get("path", "")), self.home_dir)
+            if not target.exists() or not target.is_file():
+                raise FileNotFoundError(f"File does not exist: {target}")
+            size_bytes = target.stat().st_size
+            if size_bytes > MAX_READ_FILE_BYTES:
+                raise ValueError(f"File exceeds {MAX_READ_FILE_BYTES} byte read limit ({size_bytes} bytes).")
+            raw = target.read_bytes()
+            if b"\x00" in raw:
+                raise ValueError("Binary file reading is not supported.")
+            content = raw.decode("utf-8", errors="replace")
+            return {
+                "ok": True,
+                "verified": True,
+                "path": str(target),
+                "size_bytes": size_bytes,
+                "content": content,
+                "message": f"Read '{target.name}' ({size_bytes} bytes).",
+            }
+
+        if tool == "create_file":
+            target = resolve_confined_home_path(str(args.get("path", "")), self.home_dir)
+            content = str(args.get("content", ""))
+            if len(content.encode("utf-8")) > MAX_READ_FILE_BYTES or "\x00" in content:
+                raise ValueError(f"File content must be UTF-8 text up to {MAX_READ_FILE_BYTES} bytes without null bytes.")
+            overwrite = bool(args.get("overwrite", False))
+            if target.exists() and not overwrite:
+                raise FileExistsError(f"File already exists: {target}. Explicit overwrite approval is required.")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            encoded = content.encode("utf-8")
+            with tempfile.NamedTemporaryFile(dir=str(target.parent), delete=False) as tmp:
+                tmp.write(encoded)
+                tmp_path = Path(tmp.name)
+            try:
+                os.replace(tmp_path, target)
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
+            verified = target.is_file() and target.stat().st_size == len(encoded)
+            return {
+                "ok": verified,
+                "verified": verified,
+                "path": str(target),
+                "size_bytes": len(encoded),
+                "overwritten": overwrite,
+                "message": f"{'Overwrote' if overwrite else 'Created'} '{target.name}' ({len(encoded)} bytes).",
+            }
+
+        if tool == "move_file":
+            source = resolve_confined_home_path(str(args.get("source", "")), self.home_dir)
+            destination = resolve_confined_home_path(str(args.get("destination", "")), self.home_dir)
+            if not source.exists():
+                raise FileNotFoundError(f"Source does not exist: {source}")
+            final_dest = destination / source.name if destination.is_dir() else destination
+            final_dest = resolve_confined_home_path(str(final_dest), self.home_dir)
+            overwrite = bool(args.get("overwrite", False))
+            if final_dest.exists() and not overwrite:
+                raise FileExistsError(f"Destination already exists: {final_dest}. Explicit overwrite approval is required.")
+            final_dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(source), str(final_dest))
+            verified = (not source.exists()) and final_dest.exists()
+            return {
+                "ok": verified,
+                "verified": verified,
+                "source": str(source),
+                "destination": str(final_dest),
+                "message": f"Moved '{source.name}' to '{final_dest}'.",
+            }
+
+        if tool == "rename_file":
+            source = resolve_confined_home_path(str(args.get("path", "")), self.home_dir)
+            if not source.exists():
+                raise FileNotFoundError(f"File does not exist: {source}")
+            new_name = str(args.get("newName", "")).strip()
+            if not new_name or "/" in new_name or "\\" in new_name or "\x00" in new_name or new_name in (".", ".."):
+                raise ValueError("rename_file.newName must be a single valid filename without path separators.")
+            destination = resolve_confined_home_path(str(source.parent / new_name), self.home_dir)
+            overwrite = bool(args.get("overwrite", False))
+            if destination.exists() and not overwrite:
+                raise FileExistsError(f"Target name already exists: {destination}. Explicit overwrite approval is required.")
+            source.rename(destination)
+            verified = (not source.exists()) and destination.exists()
+            return {
+                "ok": verified,
+                "verified": verified,
+                "source": str(source),
+                "destination": str(destination),
+                "message": f"Renamed '{source.name}' to '{destination.name}'.",
+            }
 
         if tool == "delete_file":
             target = resolve_confined_home_path(str(args.get("path", "")), self.home_dir)
@@ -1813,7 +2121,8 @@ def main() -> None:
     print("=" * 68)
     print("ULTRON LOCAL LINUX DESKTOP AGENT (PHASE 2)")
     print(f"Listening on   : {url} (loopback only)")
-    print(f"Pairing token  : {token}")
+    masked_token = f"{token[:4]}... (redacted; stored in {config_path})" if not ephemeral_token else f"{token[:4]}... (ephemeral; redacted)"
+    print(f"Pairing token  : {masked_token}")
     if not ephemeral_token:
         print(f"Pairing config : {config_path} (mode 0600)")
     print(f"ydotool socket : {state.ydotool_socket} ({sock_state})")

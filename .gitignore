@@ -39,9 +39,15 @@ Thumbs.db
 # Secrets
 .env
 .env.*
+secrets.env
+*.secrets.env
+configs/ultron/secrets.env
+.ultron-nvidia-migration-backups/
 # ...but keep checked-in example/templates (never contain real secrets)
 !.env.example
 !**/.env.example
+!configs/ultron/secrets.env.example
+!**/*.env.example
 
 # Project
 *.sqlite

@@ -211,11 +211,39 @@ function atomicWriteOwnerOnly(filePath: string, data: string): void {
   }
 }
 
+export function isLoopbackHost(host?: string | null): boolean {
+  const normalized = String(host || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!normalized) return true;
+  if (normalized === "localhost" || normalized === "::1" || normalized === "0:0:0:0:0:0:0:1") {
+    return true;
+  }
+  return /^127(?:\.\d{1,3}){3}$/.test(normalized);
+}
+
+export function resolveRequireAuth(options?: {
+  host?: string | null;
+  requireAuthEnv?: string | null;
+}): { required: boolean; reason: string } {
+  const envVal = String(options?.requireAuthEnv ?? process.env.ULTRON_REQUIRE_AUTH ?? "").trim();
+  if (envVal === "1" || envVal.toLowerCase() === "true") {
+    return { required: true, reason: "ULTRON_REQUIRE_AUTH=1" };
+  }
+  if (envVal === "0" || envVal.toLowerCase() === "false") {
+    return { required: false, reason: "ULTRON_REQUIRE_AUTH=0 explicit override" };
+  }
+  const host = options?.host ?? (process.env.ULTRON_HOST || process.env.HOST || "");
+  if (host && !isLoopbackHost(host)) {
+    return { required: true, reason: `non-loopback bind (${host})` };
+  }
+  return { required: false, reason: "loopback local dev default" };
+}
+
 export class SessionAuthManager {
   private readonly users = new Map<string, StoredUserRecord>();
   private readonly sessions = new Map<string, SessionRecord>();
   private readonly persistPath: string | null;
   private readonly requireAuth: boolean;
+  private readonly authPolicyReason: string;
   private readonly sessionTtlMs: number;
   // Ephemeral signing key generated at boot (never hardcoded)
   private readonly hmacSecret: Buffer;
@@ -223,10 +251,17 @@ export class SessionAuthManager {
   constructor(options?: {
     persistPath?: string | null;
     requireAuth?: boolean;
+    host?: string;
     sessionTtlMs?: number;
   }) {
-    this.requireAuth =
-      options?.requireAuth ?? process.env.ULTRON_REQUIRE_AUTH === "1";
+    if (options?.requireAuth !== undefined) {
+      this.requireAuth = options.requireAuth;
+      this.authPolicyReason = "explicit constructor option";
+    } else {
+      const policy = resolveRequireAuth({ host: options?.host });
+      this.requireAuth = policy.required;
+      this.authPolicyReason = policy.reason;
+    }
     this.sessionTtlMs = options?.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
     this.hmacSecret = process.env.ULTRON_SESSION_SECRET
       ? Buffer.from(process.env.ULTRON_SESSION_SECRET, "utf8")
@@ -276,6 +311,10 @@ export class SessionAuthManager {
 
   get isAuthRequired(): boolean {
     return this.requireAuth;
+  }
+
+  get authReason(): string {
+    return this.authPolicyReason;
   }
 
   get hasAdminPasscodeEnv(): boolean {
