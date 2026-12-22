@@ -79,8 +79,19 @@ ALLOWED_TOOLS = {
     "keyboard_shortcut",
     "launch_app",
     "find_recent_documents",
+    "read_file",
+    "create_file",
+    "move_file",
+    "rename_file",
     "delete_file",
 }
+
+ACTION_SPEED_PROFILES: dict[str, dict[str, Any]] = {
+    "slow": {"move_delay_s": 0.18, "click_delay_s": 0.15, "key_delay_ms": 40},
+    "balanced": {"move_delay_s": 0.06, "click_delay_s": 0.05, "key_delay_ms": 12},
+    "fast": {"move_delay_s": 0.01, "click_delay_s": 0.01, "key_delay_ms": 4},
+}
+MAX_READ_FILE_BYTES = 65_536
 
 DEFAULT_YDOTOOL_SOCKET = "/run/openultron-ydotoold/1000.sock"
 DEFAULT_PAIRING_CONFIG_PATH = Path.home() / ".config" / "ultron" / "agent-pairing.json"
@@ -201,6 +212,7 @@ class AgentState:
         self.extra_origins = extra_origins or set()
         self.backlight_dir = backlight_dir if backlight_dir is not None else Path("/sys/class/backlight")
         self.ydotool_socket = self._resolve_ydotool_socket(ydotool_socket)
+        self.action_speed = self._resolve_action_speed()
         self.lock = threading.Lock()
         self.exec_semaphore = threading.BoundedSemaphore(value=4)
         self.cancel_generation = 0
@@ -211,6 +223,13 @@ class AgentState:
         self.cached_accessibility_nodes: list[dict[str, Any]] = []
         self.cached_ocr_text: str = ""
         self.held_keys_released_count = 0
+
+    def _resolve_action_speed(self) -> str:
+        raw = os.environ.get("ULTRON_ACTION_SPEED", "balanced").strip().lower()
+        return raw if raw in ACTION_SPEED_PROFILES else "balanced"
+
+    def _action_speed_profile(self) -> dict[str, Any]:
+        return ACTION_SPEED_PROFILES.get(self._resolve_action_speed(), ACTION_SPEED_PROFILES["balanced"])
 
     def _resolve_ydotool_socket(self, explicit: str | None = None) -> str:
         uid = os.getuid() if hasattr(os, "getuid") else 1000
@@ -479,6 +498,8 @@ class AgentState:
             "brightness_ready": bool(backlight_devices) or bins["brightnessctl"] or bool(shutil.which("gdbus")),
             "media_ready": bins["playerctl"] or bins["wpctl"] or bins["pactl"],
             "lock_ready": bins["loginctl"],
+            "action_speed": self._resolve_action_speed(),
+            "action_speed_profile": self._action_speed_profile(),
             "allowlisted_operations": sorted(ALLOWED_TOOLS),
         }
 
@@ -1363,8 +1384,11 @@ class AgentState:
             try:
                 if self._prefer_ydotool() or (shutil.which("ydotool") and not shutil.which("xdotool")):
                     yd_env = self._ydotool_env()
+                    speed = self._action_speed_profile()
                     if not at_current and ix is not None and iy is not None:
                         _exec_pointer_checked(["ydotool", "mousemove", "--absolute", "-x", str(ix), "-y", str(iy)], timeout=4.0, env=yd_env)
+                        if speed["move_delay_s"] > 0:
+                            time.sleep(speed["move_delay_s"])
                     if not is_move_only:
                         if is_double:
                             _exec_pointer_checked(["ydotool", "click", "--repeat", "2", "0xC0"], timeout=3.0, env=yd_env)
@@ -1372,12 +1396,15 @@ class AgentState:
                             _exec_pointer_checked(["ydotool", "click", "0xC1"], timeout=3.0, env=yd_env)
                         else:
                             _exec_pointer_checked(["ydotool", "click", "0xC0"], timeout=3.0, env=yd_env)
+                        if speed["click_delay_s"] > 0:
+                            time.sleep(speed["click_delay_s"])
                     pos_label = "at current pointer position" if at_current else f"at ({ix}, {iy}){f' [{screen_info}]' if screen_info else ''}"
                     return {
                         "ok": True,
                         "verified": True,
                         "status": "completed",
                         "backend": "ydotool",
+                        "action_speed": self._resolve_action_speed(),
                         "ydotool_socket": self.ydotool_socket,
                         **({"x": ix, "y": iy} if ix is not None and iy is not None else {}),
                         "message": f"Executed {tool} {pos_label} via ydotool.",
@@ -1464,7 +1491,12 @@ class AgentState:
                 raise ValueError(f"{tool}.text must be 1..4000 characters.")
             try:
                 if self._prefer_ydotool() or (shutil.which("ydotool") and not shutil.which("xdotool")):
-                    rc, _, err = self.run_cmd(["ydotool", "type", "--", text], timeout=8.0, env=self._ydotool_env())
+                    key_delay = str(self._action_speed_profile()["key_delay_ms"])
+                    rc, _, err = self.run_cmd(
+                        ["ydotool", "type", "--key-delay", key_delay, "--", text],
+                        timeout=8.0,
+                        env=self._ydotool_env(),
+                    )
                     backend = "ydotool"
                 elif shutil.which("xdotool") and os.environ.get("XDG_SESSION_TYPE", "").lower() != "wayland":
                     rc, _, err = self.run_cmd(["xdotool", "type", "--clearmodifiers", "--", text], timeout=8.0)
@@ -1584,6 +1616,96 @@ class AgentState:
             if rc != 0:
                 raise RuntimeError(err.strip() or "Could not lock desktop session.")
             return {"ok": True, "verified": True, "message": "Locked desktop session via loginctl."}
+
+        if tool == "read_file":
+            target = resolve_confined_home_path(str(args.get("path", "")), self.home_dir)
+            if not target.exists() or not target.is_file():
+                raise FileNotFoundError(f"File does not exist: {target}")
+            size_bytes = target.stat().st_size
+            if size_bytes > MAX_READ_FILE_BYTES:
+                raise ValueError(f"File exceeds {MAX_READ_FILE_BYTES} byte read limit ({size_bytes} bytes).")
+            raw = target.read_bytes()
+            if b"\x00" in raw:
+                raise ValueError("Binary file reading is not supported.")
+            content = raw.decode("utf-8", errors="replace")
+            return {
+                "ok": True,
+                "verified": True,
+                "path": str(target),
+                "size_bytes": size_bytes,
+                "content": content,
+                "message": f"Read '{target.name}' ({size_bytes} bytes).",
+            }
+
+        if tool == "create_file":
+            target = resolve_confined_home_path(str(args.get("path", "")), self.home_dir)
+            content = str(args.get("content", ""))
+            if len(content.encode("utf-8")) > MAX_READ_FILE_BYTES or "\x00" in content:
+                raise ValueError(f"File content must be UTF-8 text up to {MAX_READ_FILE_BYTES} bytes without null bytes.")
+            overwrite = bool(args.get("overwrite", False))
+            if target.exists() and not overwrite:
+                raise FileExistsError(f"File already exists: {target}. Explicit overwrite approval is required.")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            encoded = content.encode("utf-8")
+            with tempfile.NamedTemporaryFile(dir=str(target.parent), delete=False) as tmp:
+                tmp.write(encoded)
+                tmp_path = Path(tmp.name)
+            try:
+                os.replace(tmp_path, target)
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
+            verified = target.is_file() and target.stat().st_size == len(encoded)
+            return {
+                "ok": verified,
+                "verified": verified,
+                "path": str(target),
+                "size_bytes": len(encoded),
+                "overwritten": overwrite,
+                "message": f"{'Overwrote' if overwrite else 'Created'} '{target.name}' ({len(encoded)} bytes).",
+            }
+
+        if tool == "move_file":
+            source = resolve_confined_home_path(str(args.get("source", "")), self.home_dir)
+            destination = resolve_confined_home_path(str(args.get("destination", "")), self.home_dir)
+            if not source.exists():
+                raise FileNotFoundError(f"Source does not exist: {source}")
+            final_dest = destination / source.name if destination.is_dir() else destination
+            final_dest = resolve_confined_home_path(str(final_dest), self.home_dir)
+            overwrite = bool(args.get("overwrite", False))
+            if final_dest.exists() and not overwrite:
+                raise FileExistsError(f"Destination already exists: {final_dest}. Explicit overwrite approval is required.")
+            final_dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(source), str(final_dest))
+            verified = (not source.exists()) and final_dest.exists()
+            return {
+                "ok": verified,
+                "verified": verified,
+                "source": str(source),
+                "destination": str(final_dest),
+                "message": f"Moved '{source.name}' to '{final_dest}'.",
+            }
+
+        if tool == "rename_file":
+            source = resolve_confined_home_path(str(args.get("path", "")), self.home_dir)
+            if not source.exists():
+                raise FileNotFoundError(f"File does not exist: {source}")
+            new_name = str(args.get("newName", "")).strip()
+            if not new_name or "/" in new_name or "\\" in new_name or "\x00" in new_name or new_name in (".", ".."):
+                raise ValueError("rename_file.newName must be a single valid filename without path separators.")
+            destination = resolve_confined_home_path(str(source.parent / new_name), self.home_dir)
+            overwrite = bool(args.get("overwrite", False))
+            if destination.exists() and not overwrite:
+                raise FileExistsError(f"Target name already exists: {destination}. Explicit overwrite approval is required.")
+            source.rename(destination)
+            verified = (not source.exists()) and destination.exists()
+            return {
+                "ok": verified,
+                "verified": verified,
+                "source": str(source),
+                "destination": str(destination),
+                "message": f"Renamed '{source.name}' to '{destination.name}'.",
+            }
 
         if tool == "delete_file":
             target = resolve_confined_home_path(str(args.get("path", "")), self.home_dir)
@@ -1813,7 +1935,8 @@ def main() -> None:
     print("=" * 68)
     print("ULTRON LOCAL LINUX DESKTOP AGENT (PHASE 2)")
     print(f"Listening on   : {url} (loopback only)")
-    print(f"Pairing token  : {token}")
+    masked_token = f"{token[:4]}... (redacted; stored in {config_path})" if not ephemeral_token else f"{token[:4]}... (ephemeral; redacted)"
+    print(f"Pairing token  : {masked_token}")
     if not ephemeral_token:
         print(f"Pairing config : {config_path} (mode 0600)")
     print(f"ydotool socket : {state.ydotool_socket} ({sock_state})")

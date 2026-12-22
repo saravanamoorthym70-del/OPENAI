@@ -92,10 +92,15 @@ export type ExecutionStage =
   | 'permission_required'
   | 'local_agent_disconnected';
 
+export type ResearchSourceRef = { title: string; url: string };
+
 export type OrbEvent =
   | { type: 'effort'; level: Effort; round?: number }
   | { type: 'tool'; name: string; phase: 'start' | 'end' }
   | { type: 'status'; stage: ExecutionStage; label: string; detail?: string; tool?: string }
+  | { type: 'agent'; agent: string; stage: string; label: string; detail?: string; riskTier?: 'auto' | 'approval' }
+  | { type: 'step'; agent: string; stage: string; label: string; detail?: string; stepIndex?: number; totalSteps?: number; riskTier?: 'auto' | 'approval' }
+  | { type: 'sources'; provider: 'gemini' | 'unavailable'; sources: ResearchSourceRef[]; warning?: string }
   | { type: 'error' };
 
 export const FRAME_MARK = '\x1e';

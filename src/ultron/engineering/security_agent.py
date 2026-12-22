@@ -33,6 +33,7 @@ PROTECTED_UBUNTU_RELATIVE_PATHS: frozenset[str] = frozenset(
 
 SECRET_BASENAME_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^\.env($|\.(?!example$|sample$|template$).+)", re.IGNORECASE),
+    re.compile(r"^(?:.*\.)?secrets\.env$", re.IGNORECASE),
     re.compile(r".*\.(pem|key|p12|pfx|jks|keystore)$", re.IGNORECASE),
     re.compile(r"^(id_rsa|id_ed25519|id_ecdsa|id_dsa)(\.pub)?$", re.IGNORECASE),
     re.compile(r"^agent-pairing\.json$", re.IGNORECASE),
@@ -47,6 +48,7 @@ SECRET_DIR_SEGMENTS: frozenset[str] = frozenset(
 
 SECRET_CONTENT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Google API Key", re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b")),
+    ("NVIDIA API Key", re.compile(r"\bnvapi-[0-9A-Za-z\-_]{30,}\b")),
     ("OpenAI/Anthropic Key", re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9\-_]{20,}\b")),
     ("GitHub Token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
     ("AWS Access Key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),

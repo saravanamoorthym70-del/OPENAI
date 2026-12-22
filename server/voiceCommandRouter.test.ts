@@ -476,7 +476,7 @@ test("End-to-end voice commands execute real Wayland ydotool dispatch through pa
       const argvs = entries.map((e) => e.argv);
 
       assert.ok(argvs.some((a) => a[0] === "mousemove" && a[1] === "--absolute"));
-      assert.ok(argvs.some((a) => a.join(" ") === "type -- ULTRON REAL DESKTOP TEST"));
+      assert.ok(argvs.some((a) => a.join(" ") === "type --key-delay 12 -- ULTRON REAL DESKTOP TEST"));
       assert.ok(argvs.some((a) => a.join(" ") === "key 28:1 28:0"));
       assert.ok(argvs.some((a) => a.join(" ") === "mousemove --wheel -x 0 -y -3"));
       assert.ok(argvs.some((a) => a.join(" ") === "click 0xC0"));

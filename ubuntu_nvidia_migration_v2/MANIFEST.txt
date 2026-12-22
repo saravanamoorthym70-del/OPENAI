@@ -1,0 +1,17 @@
+install-nvidia-migration.sh
+integrate-nvidia-provider.mjs
+new_files/configs/ultron/secrets.env.example
+new_files/docs/NVIDIA_LOCAL_UBUNTU_MIGRATION_GUIDE.md
+new_files/docs/NVIDIA_PROVIDER_INTEGRATION.md
+new_files/scripts/check-ai-providers.sh
+new_files/server/nvidiaHealthCheck.ts
+new_files/server/nvidia.test.ts
+new_files/server/nvidia.ts
+new_files/server/providerRouting.test.ts
+new_files/server/secretsLoader.test.ts
+new_files/server/secretsLoader.ts
+NVIDIA_MIGRATION_V2_AUDIT.md
+patches/README_INTEGRATION_SNIPPETS.md
+README_MIGRATION_GUIDE.md
+rollback-nvidia-migration.sh
+verify-nvidia-migration.sh

@@ -44,9 +44,30 @@ export interface CompanionTaskPlan {
   warning?: string;
 }
 
-const TEXT_MODEL = "gemini-4-hydrogen";
+const TEXT_MODEL = "gemini-helium";
+const TEXT_MODEL_CHAIN = ["gemini-3.5-flash-lite", "gemini-helium", "gemini-4-hydrogen"] as const;
 const TRANSCRIBE_MODEL = "gemini-3.5-transcribe";
 const TTS_MODEL = "gemini-3.8-flash-lite-tts";
+
+// Tracks models that recently hit quota/rate limits so we skip directly to a healthy fallback
+const modelCooldownUntil = new Map<string, number>();
+
+export function getActiveGeminiTextModel(): string {
+  const now = Date.now();
+  for (const m of TEXT_MODEL_CHAIN) {
+    const until = modelCooldownUntil.get(m) ?? 0;
+    if (now >= until) return m;
+  }
+  return TEXT_MODEL_CHAIN[0];
+}
+
+function isDailyQuotaError(msg: string): boolean {
+  return /per day|daily|limit:\s*0|retry in \d+h|free tier/i.test(msg);
+}
+
+function isRateLimitOrUnavailableError(msg: string): boolean {
+  return /\b(429|500|502|503|504|RESOURCE_EXHAUSTED|UNAVAILABLE|rate limit|quota)\b/i.test(msg);
+}
 
 let cachedAi: GoogleGenAI | null = null;
 let cachedAudioAi: GoogleGenAI | null = null;
@@ -84,6 +105,10 @@ async function withRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
     } catch (err) {
       lastError = err;
       const msg = err instanceof Error ? err.message : String(err);
+      // Never waste time retrying a daily free-tier quota exhaustion; fail over immediately
+      if (isDailyQuotaError(msg)) {
+        throw err;
+      }
       const isTransient = /\b(429|500|502|503|504|RESOURCE_EXHAUSTED|UNAVAILABLE|ECONNRESET)\b/i.test(msg);
       if (!isTransient || attempt === maxRetries) {
         throw err;
@@ -150,7 +175,7 @@ export async function* streamCompanionReply(params: {
   localAgentConnected: boolean;
   screenReaderMode?: boolean;
   signal?: AbortSignal;
-}): AsyncGenerator<{ delta: string; done?: boolean }> {
+}): AsyncGenerator<{ delta: string; done?: boolean; model?: string }> {
   const { ai } = getGeminiClients();
   const parsedFrame = params.screenFrameDataUrl ? parseDataUrl(params.screenFrameDataUrl) : null;
 
@@ -187,30 +212,131 @@ export async function* streamCompanionReply(params: {
     screenReaderMode: params.screenReaderMode,
   });
 
-  const stream = await withRetry(() =>
-    (ai.interactions.create as (opts: Record<string, unknown>) => Promise<AsyncIterable<Record<string, unknown>>>)({
-      model: TEXT_MODEL,
-      input,
-      system_instruction: systemInstruction,
-      generation_config: { thinking_level: "low" },
-      stream: true,
-      store: false,
-    }),
-  );
+  const now = Date.now();
+  const candidates = [
+    ...TEXT_MODEL_CHAIN.filter((m) => (modelCooldownUntil.get(m) ?? 0) <= now),
+    ...TEXT_MODEL_CHAIN.filter((m) => (modelCooldownUntil.get(m) ?? 0) > now),
+  ];
 
-  for await (const chunk of stream) {
+  let lastErr: unknown;
+  for (let idx = 0; idx < candidates.length; idx += 1) {
+    const model = candidates[idx];
+    const hasFallback = idx < candidates.length - 1;
+    const perModelFirstTokenMs = hasFallback ? 7000 : 12000;
     if (params.signal?.aborted) {
       return;
     }
-    const eventType = chunk.event_type as string | undefined;
-    if (eventType === "content.delta") {
-      const deltaObj = chunk.delta as { type?: string; text?: string } | undefined;
-      if (deltaObj?.type === "text" && typeof deltaObj.text === "string" && deltaObj.text.length > 0) {
-        yield { delta: deltaObj.text };
+    let yieldedAny = false;
+    const thinkingLevel = model === "gemini-3.5-flash-lite" ? "minimal" : "low";
+    try {
+      const startStream = async () => {
+        const stream = await withRetry(
+          () => {
+            if (params.signal?.aborted) {
+              throw new Error("Request aborted");
+            }
+            return (ai.interactions.create as (opts: Record<string, unknown>) => Promise<AsyncIterable<Record<string, unknown>>>)({
+              model,
+              input,
+              system_instruction: systemInstruction,
+              generation_config: { thinking_level: thinkingLevel },
+              stream: true,
+              store: false,
+            });
+          },
+          hasFallback ? 0 : 1,
+        );
+        const iter = stream[Symbol.asyncIterator]();
+        const first = await iter.next();
+        return { iter, first };
+      };
+
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let abortListener: (() => void) | null = null;
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`Gemini model ${model} timed out after ${perModelFirstTokenMs}ms`));
+        }, perModelFirstTokenMs);
+      });
+      const abortPromise = params.signal
+        ? new Promise<never>((_, reject) => {
+            abortListener = () => reject(new Error("Request aborted"));
+            if (params.signal?.aborted) {
+              abortListener();
+            } else {
+              params.signal?.addEventListener("abort", abortListener, { once: true });
+            }
+          })
+        : null;
+
+      let initResult: { iter: AsyncIterator<Record<string, unknown>>; first: IteratorResult<Record<string, unknown>> };
+      try {
+        initResult = await Promise.race([
+          startStream(),
+          timeoutPromise,
+          ...(abortPromise ? [abortPromise] : []),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+        if (abortListener && params.signal) {
+          params.signal.removeEventListener("abort", abortListener);
+        }
       }
+
+      if (params.signal?.aborted) {
+        return;
+      }
+
+      const emitChunk = (chunk: Record<string, unknown>): string | null => {
+        const eventType = chunk.event_type as string | undefined;
+        if (eventType === "step.delta" || eventType === "content.delta") {
+          const deltaObj = chunk.delta as { type?: string; text?: string } | undefined;
+          if (deltaObj?.type === "text" && typeof deltaObj.text === "string" && deltaObj.text.length > 0) {
+            return deltaObj.text;
+          }
+        }
+        return null;
+      };
+
+      let step = initResult.first;
+      while (!step.done) {
+        if (params.signal?.aborted) {
+          return;
+        }
+        const text = emitChunk(step.value);
+        if (text) {
+          yieldedAny = true;
+          yield { delta: text, model };
+        }
+        step = await initResult.iter.next();
+      }
+      if (!yieldedAny) {
+        lastErr = new Error(`Model ${model} completed without returning text.`);
+        continue;
+      }
+      modelCooldownUntil.delete(model);
+      yield { delta: "", done: true, model };
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (params.signal?.aborted || yieldedAny) {
+        throw err;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      if (isDailyQuotaError(msg)) {
+        // Cool down daily-exhausted model for 30 minutes
+        modelCooldownUntil.set(model, Date.now() + 30 * 60 * 1000);
+        continue;
+      }
+      if (isRateLimitOrUnavailableError(msg) || /timed out/i.test(msg)) {
+        // Short cooldown on transient rate-limit / 503 / stall
+        modelCooldownUntil.set(model, Date.now() + 60 * 1000);
+        continue;
+      }
+      throw err;
     }
   }
-  yield { delta: "", done: true };
+  throw lastErr ?? new Error("All configured Gemini models are currently rate-limited.");
 }
 
 export async function analyzeScreenFrame(params: {
@@ -564,6 +690,7 @@ export async function* streamOllamaReply(params: {
   ocrText?: string;
   localAgentConnected: boolean;
   signal?: AbortSignal;
+  timeoutMs?: number;
 }): AsyncGenerator<{ delta: string; done?: boolean }> {
   const trimmed = params.baseUrl.replace(/\/+$/, "");
   const systemPrompt = buildCompanionSystemPrompt(params.language, {
@@ -584,16 +711,39 @@ export async function* streamOllamaReply(params: {
     }),
   ];
 
-  const res = await fetch(`${trimmed}/api/chat`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model: params.model,
-      messages: ollamaMessages,
-      stream: true,
-    }),
-    signal: params.signal,
-  });
+  const attemptController = new AbortController();
+  let timedOut = false;
+  const onParentAbort = () => attemptController.abort();
+  params.signal?.addEventListener("abort", onParentAbort, { once: true });
+  const timeoutMs = params.timeoutMs ?? 8000;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    attemptController.abort();
+  }, timeoutMs);
+
+  let res: Response;
+  try {
+    res = await fetch(`${trimmed}/api/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: params.model,
+        messages: ollamaMessages,
+        stream: true,
+        keep_alive: "30m",
+      }),
+      signal: attemptController.signal,
+    });
+  } catch (err) {
+    clearTimeout(timer);
+    params.signal?.removeEventListener("abort", onParentAbort);
+    if (timedOut) {
+      throw new Error(`Offline Ollama timed out after ${timeoutMs}ms.`);
+    }
+    throw err;
+  }
+  clearTimeout(timer);
+  params.signal?.removeEventListener("abort", onParentAbort);
 
   if (!res.ok || !res.body) {
     throw new Error(`Offline Ollama returned HTTP ${res.status}.`);
@@ -632,6 +782,146 @@ export async function* streamOllamaReply(params: {
   yield { delta: "", done: true };
 }
 
+export async function checkOmniRouteStatus(baseUrl: string): Promise<{
+  reachable: boolean;
+  baseUrl: string;
+  model: string;
+  error?: string;
+}> {
+  const trimmed = baseUrl.replace(/\/+$/, "").replace(/\/v1$/, "");
+  const model =
+    process.env.OMNIROUTE_MODEL?.trim() ||
+    process.env.OMNIROUTE_MODELS?.split(",")[0]?.trim() ||
+    "ultron-free";
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 1800);
+  try {
+    const res = await fetch(`${trimmed}/api/health`, { signal: controller.signal });
+    if (res.status < 500) {
+      return { reachable: true, baseUrl: trimmed, model };
+    }
+    return { reachable: false, baseUrl: trimmed, model, error: `HTTP ${res.status}` };
+  } catch (err) {
+    return {
+      reachable: false,
+      baseUrl: trimmed,
+      model,
+      error: err instanceof Error ? err.message : "OmniRoute unreachable",
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export async function* streamOmniRouteReply(params: {
+  baseUrl: string;
+  model: string;
+  messages: CompanionChatMessage[];
+  language: CompanionLanguage;
+  ocrText?: string;
+  localAgentConnected: boolean;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}): AsyncGenerator<{ delta: string; done?: boolean }> {
+  const trimmed = params.baseUrl.replace(/\/+$/, "").replace(/\/v1$/, "");
+  const systemPrompt = buildCompanionSystemPrompt(params.language, {
+    hasScreenContext: Boolean(params.ocrText),
+    localAgentConnected: params.localAgentConnected,
+  });
+
+  const payload: Record<string, unknown> = {
+    model: params.model,
+    messages: [
+      { role: "system", content: systemPrompt },
+      ...params.messages.slice(-10).map((m) => ({ role: m.role, content: redactSecrets(m.content) })),
+    ],
+    stream: true,
+    temperature: 0.6,
+  };
+  const reasoningEffort = process.env.ULTRON_REASONING_EFFORT?.trim();
+  if (reasoningEffort) {
+    payload.reasoning_effort = reasoningEffort;
+  }
+
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const omniKey = process.env.OMNIROUTE_API_KEY?.trim();
+  if (omniKey) headers.Authorization = `Bearer ${omniKey}`;
+
+  const attemptController = new AbortController();
+  let timedOut = false;
+  const onParentAbort = () => attemptController.abort();
+  params.signal?.addEventListener("abort", onParentAbort, { once: true });
+  const timeoutMs = params.timeoutMs ?? 8000;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    attemptController.abort();
+  }, timeoutMs);
+
+  let res: Response;
+  try {
+    res = await fetch(`${trimmed}/v1/chat/completions`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+      signal: attemptController.signal,
+    });
+  } catch (err) {
+    clearTimeout(timer);
+    params.signal?.removeEventListener("abort", onParentAbort);
+    if (timedOut) {
+      throw new Error(`OmniRoute timed out after ${timeoutMs}ms.`);
+    }
+    throw err;
+  }
+  clearTimeout(timer);
+  params.signal?.removeEventListener("abort", onParentAbort);
+
+  if (!res.ok || !res.body) {
+    const errText = await res.text().catch(() => "");
+    const excerpt = redactSecrets(errText).replace(/\s+/g, " ").trim().slice(0, 200);
+    throw new Error(`OmniRoute returned HTTP ${res.status}${excerpt ? `: ${excerpt}` : ""}`);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let yieldedAny = false;
+  try {
+    while (true) {
+      if (params.signal?.aborted) return;
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line.startsWith("data:")) continue;
+        const data = line.slice(5).trim();
+        if (!data || data === "[DONE]") continue;
+        try {
+          const parsed = JSON.parse(data) as {
+            choices?: Array<{ delta?: { content?: string }; message?: { content?: string } }>;
+          };
+          const piece = parsed.choices?.[0]?.delta?.content ?? parsed.choices?.[0]?.message?.content ?? "";
+          if (piece) {
+            yieldedAny = true;
+            yield { delta: piece };
+          }
+        } catch {
+          // Ignore partial SSE chunk
+        }
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (!yieldedAny) {
+    throw new Error(`OmniRoute model ${params.model} completed without returning text.`);
+  }
+  yield { delta: "", done: true };
+}
+
 export interface WebResearchSource {
   title: string;
   url: string;
@@ -643,7 +933,22 @@ export interface WebResearchResult {
   sources: WebResearchSource[];
   source: "gemini" | "unavailable";
   warning?: string;
+  errorCode?: "empty_query" | "unconfigured" | "timeout" | "aborted" | "rate_limited" | "provider_error";
+  elapsedMs?: number;
 }
+
+export interface GroundedInteractionResponse {
+  output_text?: string;
+  steps?: Array<{
+    type?: string;
+    content?: Array<{
+      type?: string;
+      annotations?: Array<{ type?: string; url?: string; title?: string }>;
+    }>;
+  }>;
+}
+
+export const DEFAULT_RESEARCH_TIMEOUT_MS = 8000;
 
 function isSafeHttpUrl(raw: string): boolean {
   try {
@@ -657,7 +962,12 @@ function isSafeHttpUrl(raw: string): boolean {
 export async function runGroundedWebResearch(params: {
   query: string;
   language: CompanionLanguage;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  /** Optional internal hook for deterministic timeout/fallback unit testing. */
+  interactionRunner?: (opts: Record<string, unknown>, signal: AbortSignal) => Promise<GroundedInteractionResponse>;
 }): Promise<WebResearchResult> {
+  const startedAt = Date.now();
   const cleanQuery = redactSecrets(params.query || "").trim().slice(0, 800);
   if (!cleanQuery) {
     return {
@@ -666,10 +976,12 @@ export async function runGroundedWebResearch(params: {
       sources: [],
       source: "unavailable",
       warning: "Empty query.",
+      errorCode: "empty_query",
+      elapsedMs: Date.now() - startedAt,
     };
   }
 
-  if (!isGeminiConfigured()) {
+  if (!params.interactionRunner && !isGeminiConfigured()) {
     return {
       query: cleanQuery,
       answer:
@@ -677,35 +989,122 @@ export async function runGroundedWebResearch(params: {
       sources: [],
       source: "unavailable",
       warning: "GEMINI_API_KEY is not configured on the server.",
+      errorCode: "unconfigured",
+      elapsedMs: Date.now() - startedAt,
     };
   }
 
-  const { ai } = getGeminiClients();
-  const interaction = await withRetry(() =>
-    (ai.interactions.create as (opts: Record<string, unknown>) => Promise<{
-      output_text?: string;
-      steps?: Array<{
-        type?: string;
-        content?: Array<{
-          type?: string;
-          annotations?: Array<{ type?: string; url?: string; title?: string }>;
-        }>;
-      }>;
-    }>)({
-      model: TEXT_MODEL,
-      input: cleanQuery,
-      system_instruction: [
-        buildCompanionSystemPrompt(params.language, {
-          hasScreenContext: false,
-          localAgentConnected: false,
-        }),
-        "Use Google Search grounding to answer accurately and concisely with up-to-date facts.",
-        "Do not invent URLs or citations.",
-      ].join("\n"),
-      tools: [{ type: "google_search" }],
-      store: false,
-    }),
-  );
+  const timeoutMs =
+    typeof params.timeoutMs === "number" && Number.isFinite(params.timeoutMs) && params.timeoutMs > 0
+      ? Math.round(params.timeoutMs)
+      : DEFAULT_RESEARCH_TIMEOUT_MS;
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const onParentAbort = () => controller.abort(params.signal?.reason);
+  if (params.signal) {
+    if (params.signal.aborted) {
+      return {
+        query: cleanQuery,
+        answer: "Web research was cancelled before completion.",
+        sources: [],
+        source: "unavailable",
+        warning: "Request aborted.",
+        errorCode: "aborted",
+        elapsedMs: Date.now() - startedAt,
+      };
+    }
+    params.signal.addEventListener("abort", onParentAbort, { once: true });
+  }
+
+  let timeoutHandle: NodeJS.Timeout | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timeoutHandle = setTimeout(() => {
+      timedOut = true;
+      const err = new Error(`Web research timed out after ${timeoutMs}ms.`);
+      controller.abort(err);
+      reject(err);
+    }, timeoutMs);
+  });
+
+  const requestOpts: Record<string, unknown> = {
+    model: TEXT_MODEL,
+    input: cleanQuery,
+    system_instruction: [
+      buildCompanionSystemPrompt(params.language, {
+        hasScreenContext: false,
+        localAgentConnected: false,
+      }),
+      "Use Google Search grounding to answer accurately and concisely with up-to-date facts.",
+      "Do not invent URLs or citations.",
+    ].join("\n"),
+    tools: [{ type: "google_search" }],
+    store: false,
+  };
+
+  let interaction: GroundedInteractionResponse;
+  try {
+    const runCall = params.interactionRunner
+      ? () => params.interactionRunner!(requestOpts, controller.signal)
+      : () => {
+          const { ai } = getGeminiClients();
+          return (ai.interactions.create as (opts: Record<string, unknown>) => Promise<GroundedInteractionResponse>)(
+            requestOpts,
+          );
+        };
+    interaction = await Promise.race([runCall(), timeoutPromise]);
+  } catch (err) {
+    const elapsedMs = Date.now() - startedAt;
+    const rawMsg = redactSecrets(err instanceof Error ? err.message : String(err || "Unknown research error."));
+    if (params.signal?.aborted && !timedOut) {
+      return {
+        query: cleanQuery,
+        answer: "Web research was cancelled before completion.",
+        sources: [],
+        source: "unavailable",
+        warning: "Request aborted.",
+        errorCode: "aborted",
+        elapsedMs,
+      };
+    }
+    if (timedOut || /timed?\s*out/i.test(rawMsg)) {
+      console.warn(`[ultron-research] Timed out after ${elapsedMs}ms (limit=${timeoutMs}ms): ${rawMsg}`);
+      return {
+        query: cleanQuery,
+        answer: `Live web research timed out after ${timeoutMs}ms. No fabricated sources were returned — please retry in a moment.`,
+        sources: [],
+        source: "unavailable",
+        warning: `Timed out after ${timeoutMs}ms.`,
+        errorCode: "timeout",
+        elapsedMs,
+      };
+    }
+    if (isRateLimitOrUnavailableError(rawMsg)) {
+      console.warn(`[ultron-research] Rate-limited or unavailable (${elapsedMs}ms): ${rawMsg}`);
+      return {
+        query: cleanQuery,
+        answer: "Live web research is temporarily rate-limited or unavailable. No fabricated sources were returned — please retry shortly.",
+        sources: [],
+        source: "unavailable",
+        warning: rawMsg,
+        errorCode: "rate_limited",
+        elapsedMs,
+      };
+    }
+    console.warn(`[ultron-research] Provider error (${elapsedMs}ms): ${rawMsg}`);
+    return {
+      query: cleanQuery,
+      answer: `Live web research failed: ${rawMsg}. No fabricated sources were returned.`,
+      sources: [],
+      source: "unavailable",
+      warning: rawMsg,
+      errorCode: "provider_error",
+      elapsedMs,
+    };
+  } finally {
+    if (timeoutHandle) clearTimeout(timeoutHandle);
+    params.signal?.removeEventListener("abort", onParentAbort);
+  }
 
   const seen = new Set<string>();
   const sources: WebResearchSource[] = [];
@@ -732,6 +1131,7 @@ export async function runGroundedWebResearch(params: {
     answer: (interaction.output_text || "No grounded answer was returned.").trim(),
     sources: sources.slice(0, 12),
     source: "gemini",
+    elapsedMs: Date.now() - startedAt,
   };
 }
 

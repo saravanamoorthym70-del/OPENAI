@@ -123,12 +123,16 @@ function isWebResearchQuery(text: string, lower: string): boolean {
     return true;
   }
 
-  // English web research & live information queries
+  // English web research, docs lookup, external repo analysis, and technical comparison queries
   return (
     /\b(?:search\s+(?:the\s+)?web|web\s+search|look\s+up\s+online|search\s+online|google\s+(?:for|about)|deep\s+research|research\s+(?:online|the\s+latest|recent))\b/i.test(lower) ||
-    /\b(?:latest|current|recent|today'?s|breaking|live)\s+(?:news|updates?|prices?|stock\s+price|weather|release|version|scores?|events?|headlines?|benchmarks?)\b/i.test(lower) ||
+    /\b(?:latest|current|recent|today'?s|breaking|live)\s+(?:news|updates?|prices?|stock\s+price|weather|release|version|scores?|events?|headlines?|benchmarks?|docs|documentation)\b/i.test(lower) ||
     /\b(?:who\s+won|what\s+is\s+the\s+current\s+(?:price|weather|version|ceo|president|score)|what\s+happened\s+(?:today|yesterday|this\s+week))\b/i.test(lower) ||
-    /\b(?:find|fetch|cite)\s+(?:sources|documentation|official\s+docs|recent\s+articles?)\s+(?:for|on|about)\b/i.test(lower)
+    /\b(?:find|fetch|cite|look\s+up|check)\s+(?:the\s+)?(?:sources|documentation|official\s+docs|docs|api\s+reference|recent\s+articles?)\s+(?:for|on|about|of)\b/i.test(lower) ||
+    /\bcompare\s+.{2,50}\s+(?:vs\.?|versus|and|with)\s+.{2,50}/i.test(lower) ||
+    (!/^(?:please\s+)?(?:open|launch|start|close|focus|switch\s+to)\s+/i.test(lower) &&
+      /\b[a-z0-9][a-z0-9.+_-]{1,28}\s+(?:vs\.?|versus)\s+(?!code\b)[a-z0-9][a-z0-9.+_-]{1,28}\b/i.test(lower)) ||
+    /\b(?:analyze|analyse|review|summarize)\s+(?:the\s+)?(?:github\s+)?(?:repo(?:sitory)?\s+)?https?:\/\/github\.com\/[^\s]+/i.test(lower)
   );
 }
 

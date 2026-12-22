@@ -5,23 +5,35 @@ import { Router, type Request, type Response } from "express";
 import {
   ALLOWLISTED_TOOLS,
   ApprovalStore,
+  classifyActionRiskTier,
   redactSecrets,
   validateLoopbackAgentUrl,
   validateToolArguments,
   type RiskLevel,
 } from "./safety.ts";
 import {
+  DEFAULT_RESEARCH_TIMEOUT_MS,
   analyzeScreenFrame,
   checkOllamaStatus,
+  checkOmniRouteStatus,
+  getActiveGeminiTextModel,
   isGeminiConfigured,
   planCompanionTask,
+  runGroundedWebResearch,
   streamCompanionReply,
   streamOllamaReply,
+  streamOmniRouteReply,
   synthesizeGeminiSpeech,
   transcribeGeminiAudio,
   type CompanionChatMessage,
   type CompanionLanguage,
+  type WebResearchResult,
 } from "./gemini.ts";
+import {
+  isNvidiaConfigured,
+  getNvidiaStatus,
+  streamNvidiaChat,
+} from "./nvidia.ts";
 import {
   DesktopSessionManager,
   buildDeterministicDesktopSteps,
@@ -32,8 +44,10 @@ import {
 } from "./desktopEngine.ts";
 import {
   parseDesktopVoiceCommand,
+  parseVoiceApprovalDecision,
   type ExecutionStage,
   type ParsedDesktopVoiceCommand,
+  type VoiceApprovalDecision,
 } from "./voiceCommandRouter.ts";
 
 export interface VoiceCommandStageEvent {
@@ -77,8 +91,9 @@ export interface CompanionRuntime {
     accessibilitySummary: string;
   };
   getActiveAiProvider: () => Promise<{
-    provider: "gemini" | "ollama" | "unconfigured";
+    provider: "gemini" | "nvidia" | "ollama" | "unconfigured";
     model: string;
+    activeKeySlot?: "primary" | "secondary" | "none";
     ollamaReachable: boolean;
     ollamaBaseUrl: string;
   }>;
@@ -88,11 +103,21 @@ export interface CompanionRuntime {
     includeScreenContext?: boolean;
     signal?: AbortSignal;
     onDelta: (delta: string) => void;
-  }) => Promise<{ provider: "gemini" | "ollama" | "unconfigured"; model: string; interrupted?: boolean }>;
+  }) => Promise<{ provider: "gemini" | "nvidia" | "omniroute" | "ollama" | "unconfigured"; model: string; interrupted?: boolean }>;
   executeVoiceDesktopCommand: (
     rawText: string,
     onStage?: (ev: VoiceCommandStageEvent) => void,
   ) => Promise<VoiceCommandExecutionReport>;
+  resolvePendingApprovalByVoice: (
+    rawText: string,
+    onStage?: (ev: VoiceCommandStageEvent) => void,
+  ) => Promise<VoiceApprovalResolutionReport>;
+  runWebResearch: (params: {
+    query: string;
+    language: CompanionLanguage;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  }) => Promise<WebResearchResult>;
   triggerGlobalStop: (reason: string) => Promise<{
     ok: boolean;
     generation: number;
@@ -100,6 +125,18 @@ export interface CompanionRuntime {
     cancelledApprovals: number;
     agentNotified: boolean;
   }>;
+}
+
+export interface VoiceApprovalResolutionReport {
+  matched: boolean;
+  decision?: VoiceApprovalDecision;
+  approvalId?: string;
+  ok?: boolean;
+  status?: string;
+  executed?: boolean;
+  reply?: string;
+  tool?: string;
+  args?: Record<string, unknown>;
 }
 
 export interface CompanionActivityEntry {
@@ -124,6 +161,15 @@ export interface CompanionRouterDeps {
   getInterruptGeneration: () => number;
   bumpInterruptGeneration: () => number;
   recordUltronAction: (tool: string, args: Record<string, unknown>, result: string, channel?: string) => void;
+  circuitBreaker?: {
+    isOpen: (service: "omniroute" | "gemini" | "nvidia" | "ollama" | "local_agent") => boolean;
+    recordOutcome: (
+      service: "omniroute" | "gemini" | "nvidia" | "ollama" | "local_agent",
+      ok: boolean,
+      error?: string | null,
+      latencyMs?: number | null,
+    ) => void;
+  };
 }
 
 function parseLanguage(raw: unknown): CompanionLanguage {
@@ -601,8 +647,9 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
 
     const startGen = deps.getInterruptGeneration();
 
-    // High-risk actions (e.g. lock_screen) require explicit parameter-bound confirmation first
-    if (parsed.requiresConfirmation) {
+    // Tier-1 policy classifier gate (read/navigate/focus = auto; send/delete/overwrite/system = approval)
+    const policy = classifyActionRiskTier(parsed.tool, parsed.args);
+    if (parsed.requiresConfirmation || policy.requiresApproval) {
       const approval = approvalStore.create({
         tool: parsed.tool,
         args: parsed.args,
@@ -612,25 +659,31 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
       emit({
         stage: "permission_required",
         label: "Permission required",
-        detail: `Confirmation required for "${parsed.intentSummary}" (ID: ${approval.id}).`,
+        detail: `${policy.reason} Approval ID: ${approval.id} (tier=${policy.tier}, category=${policy.category}).`,
         tool: parsed.tool,
         args: parsed.args,
       });
       pushActivity({
         kind: "approval",
-        summary: `Voice command queued confirmation for ${parsed.tool}: ${parsed.intentSummary}`,
+        summary: `Voice command queued confirmation for ${parsed.tool} [${policy.category}]: ${parsed.intentSummary}`,
         status: "pending",
         riskLevel: approval.riskLevel,
       });
       return {
         matched: true,
-        parsed,
+        parsed: {
+          ...parsed,
+          requiresConfirmation: true,
+          riskTier: "approval",
+          riskCategory: policy.category,
+          riskReason: policy.reason,
+        },
         finalStage: "permission_required",
         ok: false,
         executed: false,
         verified: false,
         approvalId: approval.id,
-        reply: `Confirmation required before running "${parsed.intentSummary}". Approve it in Companion → Tasks & Approvals to execute.`,
+        reply: `Confirmation required before running "${parsed.intentSummary}" (${policy.category}). Approve it in Companion → Tasks & Approvals to execute.`,
         stages,
       };
     }
@@ -1009,8 +1062,8 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
       task: sessionManager.getTaskSnapshot(),
       gemini: {
         configured: geminiConfigured,
-        textModel: "gemini-4-hydrogen",
-        visionModel: "gemini-4-hydrogen",
+        textModel: getActiveGeminiTextModel(),
+        visionModel: getActiveGeminiTextModel(),
         transcribeModel: "gemini-3.5-transcribe",
         ttsModel: "gemini-3.8-flash-lite-tts",
       },
@@ -1648,36 +1701,110 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
     });
 
     try {
-      const useOllama =
-        providerMode === "ollama" || (providerMode === "auto" && !isGeminiConfigured());
+      const prefer = process.env.ULTRON_PREFER_PROVIDER?.trim().toLowerCase();
+      const useOllamaOnly =
+        providerMode === "ollama" ||
+        (providerMode === "auto" && !isGeminiConfigured() && !isNvidiaConfigured());
 
-      if (!useOllama && isGeminiConfigured()) {
-        writeEvent({ meta: { provider: "gemini", model: "gemini-4-hydrogen", generation: startGen } });
-        for await (const chunk of streamCompanionReply({
-          messages,
-          language,
-          screenFrameDataUrl,
-          ocrText,
-          accessibilitySummary,
-          localAgentConnected: Boolean(localAgent),
-          screenReaderMode,
-          signal: controller.signal,
-        })) {
+      let handled = false;
+      let yieldedAny = false;
+
+      if (!useOllamaOnly && isGeminiConfigured() && prefer !== "nvidia") {
+        const activeModel = getActiveGeminiTextModel();
+        try {
+          writeEvent({ meta: { provider: "gemini", model: activeModel, generation: startGen } });
+          for await (const chunk of streamCompanionReply({
+            messages,
+            language,
+            screenFrameDataUrl,
+            ocrText,
+            accessibilitySummary,
+            localAgentConnected: Boolean(localAgent),
+            screenReaderMode,
+            signal: controller.signal,
+          })) {
+            if (controller.signal.aborted || deps.getInterruptGeneration() !== startGen) {
+              writeEvent({ interrupted: true, done: true });
+              handled = true;
+              break;
+            }
+            if (chunk.delta) {
+              yieldedAny = true;
+              writeEvent({ delta: chunk.delta });
+            }
+          }
+          if (!handled) {
+            pushActivity({
+              kind: "chat",
+              summary: `Gemini reply (${activeModel}, ${language}${screenFrameDataUrl ? ", with authorized screen frame" : ""})`,
+              status: "ok",
+            });
+            writeEvent({ done: true, provider: "gemini", model: activeModel });
+            handled = true;
+          }
+        } catch (geminiErr) {
           if (controller.signal.aborted || deps.getInterruptGeneration() !== startGen) {
             writeEvent({ interrupted: true, done: true });
-            break;
+            handled = true;
+          } else if (yieldedAny) {
+            throw geminiErr;
           }
-          if (chunk.delta) {
-            writeEvent({ delta: chunk.delta });
-          }
+          // Otherwise fall through to NVIDIA NIM -> Ollama
         }
-        pushActivity({
-          kind: "chat",
-          summary: `Gemini reply (${language}${screenFrameDataUrl ? ", with authorized screen frame" : ""})`,
-          status: "ok",
-        });
-        writeEvent({ done: true, provider: "gemini" });
-      } else {
+      }
+
+      if (!handled && !useOllamaOnly && isNvidiaConfigured() && !controller.signal.aborted) {
+        const nv = getNvidiaStatus();
+        try {
+          writeEvent({ meta: { provider: "nvidia", model: nv.defaultModel, generation: startGen } });
+          const systemPrompt = [
+            "You are ULTRON, a desktop AI assistant on Ubuntu Linux.",
+            language === "ta-IN"
+              ? "Respond natively in Tamil (தமிழ்)."
+              : language === "ta-Latn"
+                ? "Respond in conversational Tanglish (Tamil written in English script)."
+                : "Provide clear, concise, and accurate responses.",
+            ocrText ? `Visible Screen Context:\n${ocrText}` : "",
+            accessibilitySummary ? `Accessibility Tree Context:\n${accessibilitySummary}` : "",
+          ]
+            .filter(Boolean)
+            .join("\n\n");
+          for await (const chunk of streamNvidiaChat({
+            messages: messages.map((m) => ({ role: m.role, content: m.content })),
+            systemPrompt,
+            signal: controller.signal,
+          })) {
+            if (controller.signal.aborted || deps.getInterruptGeneration() !== startGen) {
+              writeEvent({ interrupted: true, done: true });
+              handled = true;
+              break;
+            }
+            if (chunk.delta) {
+              yieldedAny = true;
+              writeEvent({ delta: chunk.delta });
+            }
+          }
+          if (!handled) {
+            pushActivity({
+              kind: "chat",
+              summary: `NVIDIA NIM fallback reply (${nv.defaultModel}, ${language})`,
+              status: "ok",
+            });
+            writeEvent({ done: true, provider: "nvidia", model: nv.defaultModel });
+            handled = true;
+          }
+        } catch (nvidiaErr) {
+          if (controller.signal.aborted || deps.getInterruptGeneration() !== startGen) {
+            writeEvent({ interrupted: true, done: true });
+            handled = true;
+          } else if (yieldedAny) {
+            throw nvidiaErr;
+          }
+          // Otherwise fall through to Ollama
+        }
+      }
+
+      if (!handled) {
         const ollamaUrl = process.env.OLLAMA_BASE_URL?.trim() || "http://127.0.0.1:11434";
         const ollamaModel =
           typeof req.body?.ollamaModel === "string" && req.body.ollamaModel.trim()
@@ -1935,26 +2062,41 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
     res.json({ approvals: approvalStore.list() });
   });
 
-  router.post("/approvals/:id/decide", async (req: Request, res: Response) => {
-    const decision = req.body?.decision === "approve" ? "approve" : req.body?.decision === "reject" ? "reject" : null;
-    if (!decision) {
-      return res.status(400).json({ ok: false, error: "decision must be 'approve' or 'reject'." });
-    }
-    const expectedHash = typeof req.body?.actionHash === "string" ? req.body.actionHash : undefined;
+  async function decideApproval(
+    approvalId: string,
+    decision: VoiceApprovalDecision,
+    expectedHash?: string,
+  ): Promise<{
+    httpStatus: number;
+    payload: Record<string, unknown>;
+    executed: boolean;
+    status: string;
+    detail: string;
+    tool?: string;
+    args?: Record<string, unknown>;
+    label?: string;
+  }> {
     const currentGen = deps.getInterruptGeneration();
-    const verdict = approvalStore.decide(req.params.id, decision, currentGen, expectedHash);
+    const verdict = approvalStore.decide(approvalId, decision, currentGen, expectedHash);
 
     if (!verdict.ok || !verdict.record) {
+      const errMsg = verdict.error || "Approval decision failed.";
       pushActivity({
         kind: "approval",
-        summary: `Approval decision rejected: ${verdict.error}`,
+        summary: `Approval decision rejected: ${errMsg}`,
         status: "blocked",
       });
-      return res.status(409).json({ ok: false, error: verdict.error, approval: verdict.record });
+      return {
+        httpStatus: 409,
+        payload: { ok: false, error: errMsg, approval: verdict.record },
+        executed: false,
+        status: "conflict",
+        detail: errMsg,
+      };
     }
 
     const currentTask = sessionManager.getTaskSnapshot();
-    const linkedStepIndex = currentTask.steps.findIndex((s) => s.approvalId === req.params.id);
+    const linkedStepIndex = currentTask.steps.findIndex((s) => s.approvalId === approvalId);
 
     if (decision === "reject") {
       if (linkedStepIndex >= 0) {
@@ -1971,13 +2113,22 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
         status: "cancelled",
         riskLevel: verdict.record.riskLevel,
       });
-      return res.json({
-        ok: true,
-        status: "rejected",
+      return {
+        httpStatus: 200,
+        payload: {
+          ok: true,
+          status: "rejected",
+          executed: false,
+          approval: verdict.record,
+          task: sessionManager.getTaskSnapshot(),
+        },
         executed: false,
-        approval: verdict.record,
-        task: sessionManager.getTaskSnapshot(),
-      });
+        status: "rejected",
+        detail: `Cancelled "${verdict.record.summary}".`,
+        tool: verdict.record.tool,
+        args: verdict.record.args,
+        label: verdict.record.label,
+      };
     }
 
     if (linkedStepIndex >= 0) {
@@ -2027,13 +2178,138 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
       status: outcome.executed ? "ok" : "blocked",
       riskLevel: verdict.record.riskLevel,
     });
-    res.json({
-      ok: outcome.executed,
-      approval: verdict.record,
-      task: sessionManager.getTaskSnapshot(),
-      session: sessionManager.getSessionSnapshot(Boolean(localAgent)),
-      ...outcome,
+    return {
+      httpStatus: 200,
+      payload: {
+        ok: outcome.executed,
+        approval: verdict.record,
+        task: sessionManager.getTaskSnapshot(),
+        session: sessionManager.getSessionSnapshot(Boolean(localAgent)),
+        ...outcome,
+      },
+      executed: outcome.executed,
+      status: outcome.status,
+      detail: outcome.detail,
+      tool: verdict.record.tool,
+      args: verdict.record.args,
+      label: verdict.record.label,
+    };
+  }
+
+  async function resolvePendingApprovalByVoice(
+    rawText: string,
+    onStage?: (ev: VoiceCommandStageEvent) => void,
+  ): Promise<VoiceApprovalResolutionReport> {
+    const decision = parseVoiceApprovalDecision(rawText);
+    if (!decision) return { matched: false };
+
+    const pending = approvalStore
+      .list()
+      .filter((a) => a.status === "pending");
+    if (pending.length === 0) return { matched: false };
+
+    // Resolve the most recent pending approval (list() returns newest-first).
+    const target = pending.reduce((latest, item) =>
+      item.createdAt >= latest.createdAt ? item : latest,
+    );
+
+    const isTamilScript = /[\u0B80-\u0BFF]/.test(rawText);
+    const isTanglish = /\b(aamam|aama|ama|amam|seri|sari|venda|vendam|venam|illai|illa|pannu|pannunga|rattu|ratthu)\b/i.test(rawText);
+
+    onStage?.({
+      stage: "command_understood",
+      label: decision === "approve" ? "Voice confirmation received" : "Voice cancellation received",
+      detail: `${decision === "approve" ? "Approving" : "Rejecting"} pending action "${target.summary}" (${target.id})`,
+      tool: target.tool,
+      args: target.args,
     });
+
+    const result = await decideApproval(target.id, decision);
+
+    if (decision === "reject") {
+      const reply = isTamilScript
+        ? `ரத்து செய்யப்பட்டது: "${target.summary}" இயக்கப்படவில்லை.`
+        : isTanglish
+          ? `Cancel pannitten: "${target.summary}" run pannala.`
+          : `Cancelled "${target.summary}". It was not executed.`;
+      onStage?.({
+        stage: "completed",
+        label: "Action cancelled",
+        detail: reply,
+        tool: target.tool,
+      });
+      return {
+        matched: true,
+        decision,
+        approvalId: target.id,
+        ok: result.httpStatus === 200,
+        status: result.status,
+        executed: false,
+        reply,
+        tool: target.tool,
+        args: target.args,
+      };
+    }
+
+    if (result.executed) {
+      const reply = isTamilScript
+        ? `உறுதி செய்யப்பட்டது. "${target.summary}" இயக்கப்பட்டது: ${result.detail}`
+        : isTanglish
+          ? `Confirm pannitten. "${target.summary}" run aayiduchu: ${result.detail}`
+          : `Confirmed and executed "${target.summary}": ${result.detail}`;
+      onStage?.({
+        stage: "completed",
+        label: "Approved action executed",
+        detail: result.detail,
+        tool: target.tool,
+      });
+      return {
+        matched: true,
+        decision,
+        approvalId: target.id,
+        ok: true,
+        status: result.status,
+        executed: true,
+        reply,
+        tool: target.tool,
+        args: target.args,
+      };
+    }
+
+    const stage: ExecutionStage =
+      result.status === "requires_local_agent" ? "local_agent_disconnected" : "failed";
+    const reply = isTamilScript
+      ? `உறுதி செய்யப்பட்டது, ஆனால் "${target.summary}" இயக்க முடியவில்லை: ${result.detail}`
+      : isTanglish
+        ? `Confirm pannitten, aana "${target.summary}" run panna mudiyala: ${result.detail}`
+        : `Confirmed "${target.summary}", but it could not execute: ${result.detail}`;
+    onStage?.({
+      stage,
+      label: stage === "local_agent_disconnected" ? "Local agent disconnected" : "Failed",
+      detail: result.detail,
+      tool: target.tool,
+    });
+    return {
+      matched: true,
+      decision,
+      approvalId: target.id,
+      ok: false,
+      status: result.status,
+      executed: false,
+      reply,
+      tool: target.tool,
+      args: target.args,
+    };
+  }
+
+  router.post("/approvals/:id/decide", async (req: Request, res: Response) => {
+    const decision = req.body?.decision === "approve" ? "approve" : req.body?.decision === "reject" ? "reject" : null;
+    if (!decision) {
+      return res.status(400).json({ ok: false, error: "decision must be 'approve' or 'reject'." });
+    }
+    const expectedHash = typeof req.body?.actionHash === "string" ? req.body.actionHash : undefined;
+    const outcome = await decideApproval(req.params.id, decision, expectedHash);
+    res.status(outcome.httpStatus).json(outcome.payload);
   });
 
   // -------------------------------------------------------------------------
@@ -2156,14 +2432,39 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
   const getActiveAiProvider = async () => {
     const ollamaUrl = process.env.OLLAMA_BASE_URL?.trim() || "http://127.0.0.1:11434";
     const ollamaModel = process.env.OLLAMA_MODEL?.trim() || "qwen3.5:2b";
-    if (isGeminiConfigured()) {
+    const prefer = process.env.ULTRON_PREFER_PROVIDER?.trim().toLowerCase();
+
+    if (prefer === "nvidia" && isNvidiaConfigured()) {
+      const nv = getNvidiaStatus();
       return {
-        provider: "gemini" as const,
-        model: "gemini-4-hydrogen",
+        provider: "nvidia" as const,
+        model: nv.defaultModel,
+        activeKeySlot: nv.activeKeySlot,
         ollamaReachable: false,
         ollamaBaseUrl: ollamaUrl,
       };
     }
+
+    if (isGeminiConfigured() && prefer !== "ollama" && prefer !== "nvidia") {
+      return {
+        provider: "gemini" as const,
+        model: getActiveGeminiTextModel(),
+        ollamaReachable: false,
+        ollamaBaseUrl: ollamaUrl,
+      };
+    }
+
+    if (isNvidiaConfigured() && prefer !== "ollama") {
+      const nv = getNvidiaStatus();
+      return {
+        provider: "nvidia" as const,
+        model: nv.defaultModel,
+        activeKeySlot: nv.activeKeySlot,
+        ollamaReachable: false,
+        ollamaBaseUrl: ollamaUrl,
+      };
+    }
+
     const ollama = await checkOllamaStatus(ollamaUrl);
     if (ollama.reachable) {
       const activeModel = ollama.models.includes(ollamaModel)
@@ -2176,12 +2477,56 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
         ollamaBaseUrl: ollama.baseUrl,
       };
     }
+
     return {
       provider: "unconfigured" as const,
       model: "none",
       ollamaReachable: false,
       ollamaBaseUrl: ollama.baseUrl,
     };
+  };
+
+  const loopbackCache = new Map<
+    string,
+    { reachable: boolean; checkedAt: number; models?: string[]; model?: string; error?: string; warnedOffline?: boolean }
+  >();
+  const LOOPBACK_DOWN_TTL_MS = 30_000;
+  const LOOPBACK_UP_TTL_MS = 15_000;
+
+  const getCachedOmniRoute = async (omniUrl: string) => {
+    const key = `omni:${omniUrl}`;
+    const now = Date.now();
+    const cached = loopbackCache.get(key);
+    if (cached && now - cached.checkedAt < (cached.reachable ? LOOPBACK_UP_TTL_MS : LOOPBACK_DOWN_TTL_MS)) {
+      return { reachable: cached.reachable, model: cached.model || "ultron-free", error: cached.error, fromCache: true };
+    }
+    const status = await checkOmniRouteStatus(omniUrl);
+    loopbackCache.set(key, {
+      reachable: status.reachable,
+      checkedAt: now,
+      model: status.model,
+      error: status.error,
+      warnedOffline: cached?.reachable === false ? cached.warnedOffline : false,
+    });
+    return { reachable: status.reachable, model: status.model, error: status.error, fromCache: false };
+  };
+
+  const getCachedOllama = async (ollamaUrl: string) => {
+    const key = `ollama:${ollamaUrl}`;
+    const now = Date.now();
+    const cached = loopbackCache.get(key);
+    if (cached && now - cached.checkedAt < (cached.reachable ? LOOPBACK_UP_TTL_MS : LOOPBACK_DOWN_TTL_MS)) {
+      return { reachable: cached.reachable, models: cached.models || [], error: cached.error, fromCache: true };
+    }
+    const status = await checkOllamaStatus(ollamaUrl);
+    loopbackCache.set(key, {
+      reachable: status.reachable,
+      checkedAt: now,
+      models: status.models,
+      error: status.error,
+      warnedOffline: cached?.reachable === false ? cached.warnedOffline : false,
+    });
+    return { reachable: status.reachable, models: status.models, error: status.error, fromCache: false };
   };
 
   const streamConversation: CompanionRuntime["streamConversation"] = async (params) => {
@@ -2199,52 +2544,355 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
       allowScreen && screenStatus.hasAccessibility ? screenStatus.accessibilitySummary : undefined;
 
     try {
-      if (isGeminiConfigured()) {
-        for await (const chunk of streamCompanionReply({
-          messages: params.messages,
-          language: params.language,
-          ocrText,
-          accessibilitySummary,
-          localAgentConnected: Boolean(localAgent),
-          signal: controller.signal,
-        })) {
-          if (controller.signal.aborted || deps.getInterruptGeneration() !== startGen) {
-            return { provider: "gemini", model: "gemini-4-hydrogen", interrupted: true };
+      const startedAt = Date.now();
+      const defaultTimeoutMs = 12000;
+      const geminiTimeoutMs = 20000;
+      const prefer = process.env.ULTRON_PREFER_PROVIDER?.trim().toLowerCase();
+      let lastProviderError: unknown = null;
+
+      const withInitialTimeout = async <T>(
+        label: string,
+        timeoutMs: number,
+        fn: (attemptSignal: AbortSignal) => Promise<T>,
+      ): Promise<T> => {
+        const attemptController = new AbortController();
+        let timedOut = false;
+        const onParentAbort = () => attemptController.abort();
+        controller.signal.addEventListener("abort", onParentAbort, { once: true });
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        try {
+          return await Promise.race([
+            fn(attemptController.signal),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => {
+                timedOut = true;
+                attemptController.abort();
+                reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+              }, timeoutMs);
+            }),
+          ]);
+        } catch (err) {
+          if (timedOut && !(err instanceof Error && err.message.includes("timed out"))) {
+            throw new Error(`${label} timed out after ${timeoutMs}ms`);
           }
-          if (chunk.delta) params.onDelta(chunk.delta);
+          throw err;
+        } finally {
+          if (timer) clearTimeout(timer);
+          controller.signal.removeEventListener("abort", onParentAbort);
         }
-        return { provider: "gemini", model: "gemini-4-hydrogen" };
+      };
+
+      const runWithFirstTokenTimeout = async (
+        label: string,
+        timeoutMs: number,
+        makeGen: (attemptSignal: AbortSignal) => AsyncGenerator<{ delta: string; model?: string }>,
+      ): Promise<{ ok: boolean; interrupted: boolean; model?: string; error?: unknown }> => {
+        const attemptController = new AbortController();
+        const onParentAbort = () => attemptController.abort();
+        controller.signal.addEventListener("abort", onParentAbort, { once: true });
+        let yieldedAny = false;
+        let lastModel: string | undefined;
+        try {
+          const gen = makeGen(attemptController.signal);
+          const first = await withInitialTimeout(label, timeoutMs, (sig) => {
+            if (sig !== attemptController.signal) {
+              sig.addEventListener("abort", () => attemptController.abort(), { once: true });
+            }
+            return gen.next();
+          });
+          if (controller.signal.aborted || deps.getInterruptGeneration() !== startGen) {
+            return { ok: false, interrupted: true, model: lastModel };
+          }
+          if (!first.done && first.value) {
+            if (first.value.model) lastModel = first.value.model;
+            if (first.value.delta) {
+              yieldedAny = true;
+              params.onDelta(first.value.delta);
+            }
+          }
+          if (!first.done) {
+            for await (const chunk of gen) {
+              if (controller.signal.aborted || deps.getInterruptGeneration() !== startGen) {
+                return { ok: false, interrupted: true, model: chunk.model || lastModel };
+              }
+              if (chunk.model) lastModel = chunk.model;
+              if (chunk.delta) {
+                yieldedAny = true;
+                params.onDelta(chunk.delta);
+              }
+            }
+          }
+          return { ok: yieldedAny, interrupted: false, model: lastModel };
+        } catch (err) {
+          if (controller.signal.aborted || deps.getInterruptGeneration() !== startGen) {
+            return { ok: false, interrupted: true, model: lastModel };
+          }
+          if (yieldedAny) {
+            throw err;
+          }
+          return { ok: false, interrupted: false, model: lastModel, error: err };
+        } finally {
+          controller.signal.removeEventListener("abort", onParentAbort);
+        }
+      };
+
+      const tryOmniRoute = async (): Promise<{
+        outcome: "ok" | "interrupted" | "fail" | "skipped";
+        model: string;
+      }> => {
+        const explicitlyConfigured = Boolean(process.env.OMNIROUTE_URL?.trim());
+        const omniUrl = process.env.OMNIROUTE_URL?.trim() || "http://127.0.0.1:20128";
+        const omniModel =
+          process.env.OMNIROUTE_MODEL?.trim() ||
+          process.env.OMNIROUTE_MODELS?.split(",")[0]?.trim() ||
+          "ultron-free";
+        const probe = await getCachedOmniRoute(omniUrl);
+        if (!probe.reachable) {
+          deps.circuitBreaker?.recordOutcome("omniroute", false, probe.error || "unreachable", null);
+          if (explicitlyConfigured && !probe.fromCache) {
+            console.warn(`[ultron-chat] OmniRoute unreachable (${omniUrl}): ${probe.error || "offline"}`);
+          }
+          return { outcome: "skipped", model: omniModel };
+        }
+        const attemptStart = Date.now();
+        const res = await runWithFirstTokenTimeout("OmniRoute", 8000, (sig) =>
+          streamOmniRouteReply({
+            baseUrl: omniUrl,
+            model: omniModel,
+            messages: params.messages,
+            language: params.language,
+            ocrText,
+            localAgentConnected: Boolean(localAgent),
+            signal: sig,
+            timeoutMs: 8000,
+          }),
+        );
+        const elapsed = Date.now() - attemptStart;
+        if (res.interrupted) return { outcome: "interrupted", model: omniModel };
+        if (res.ok) {
+          deps.circuitBreaker?.recordOutcome("omniroute", true, null, elapsed);
+          console.info(`[ultron-chat] provider=omniroute model=${omniModel} elapsed=${elapsed}ms total=${Date.now() - startedAt}ms`);
+          return { outcome: "ok", model: omniModel };
+        }
+        if (res.error) lastProviderError = res.error;
+        const msg = redactSecrets(res.error instanceof Error ? res.error.message : String(res.error || "no output"));
+        deps.circuitBreaker?.recordOutcome("omniroute", false, msg, elapsed);
+        console.warn(`[ultron-chat] OmniRoute failed (${omniUrl}, model=${omniModel}, elapsed=${elapsed}ms): ${msg}`);
+        return { outcome: "fail", model: omniModel };
+      };
+
+      const tryGemini = async (): Promise<{
+        outcome: "ok" | "interrupted" | "fail";
+        model: string;
+      }> => {
+        const activeModel = getActiveGeminiTextModel();
+        const attemptStart = Date.now();
+        const res = await runWithFirstTokenTimeout("Gemini", geminiTimeoutMs, (sig) =>
+          streamCompanionReply({
+            messages: params.messages,
+            language: params.language,
+            ocrText,
+            accessibilitySummary,
+            localAgentConnected: Boolean(localAgent),
+            signal: sig,
+          }),
+        );
+        const elapsed = Date.now() - attemptStart;
+        const resolvedModel = res.model || activeModel;
+        if (res.interrupted) return { outcome: "interrupted", model: resolvedModel };
+        if (res.ok) {
+          deps.circuitBreaker?.recordOutcome("gemini", true, null, elapsed);
+          console.info(`[ultron-chat] provider=gemini model=${resolvedModel} elapsed=${elapsed}ms total=${Date.now() - startedAt}ms`);
+          return { outcome: "ok", model: resolvedModel };
+        }
+        if (res.error) lastProviderError = res.error;
+        const msg = redactSecrets(res.error instanceof Error ? res.error.message : String(res.error || "no output"));
+        deps.circuitBreaker?.recordOutcome("gemini", false, msg, elapsed);
+        console.warn(`[ultron-chat] Gemini failed (${resolvedModel}, elapsed=${elapsed}ms): ${msg}`);
+        return { outcome: "fail", model: resolvedModel };
+      };
+
+      const tryNvidia = async (): Promise<{
+        outcome: "ok" | "interrupted" | "fail";
+        model: string;
+      }> => {
+        const nv = getNvidiaStatus();
+        const attemptStart = Date.now();
+        const systemPrompt = [
+          "You are ULTRON, a desktop AI assistant on Ubuntu Linux.",
+          params.language === "ta-IN"
+            ? "Respond natively in Tamil (தமிழ்)."
+            : params.language === "ta-Latn"
+              ? "Respond in conversational Tanglish (Tamil written in English script)."
+              : "Provide clear, concise, and accurate responses.",
+          ocrText ? `Visible Screen Context:\n${ocrText}` : "",
+          accessibilitySummary ? `Accessibility Tree Context:\n${accessibilitySummary}` : "",
+        ]
+          .filter(Boolean)
+          .join("\n\n");
+        const res = await runWithFirstTokenTimeout("NVIDIA", defaultTimeoutMs, (sig) =>
+          streamNvidiaChat({
+            messages: params.messages.map((m) => ({ role: m.role, content: m.content })),
+            systemPrompt,
+            signal: sig,
+          }),
+        );
+        const elapsed = Date.now() - attemptStart;
+        const model = res.model || nv.defaultModel;
+        if (res.interrupted) return { outcome: "interrupted", model };
+        if (res.ok) {
+          deps.circuitBreaker?.recordOutcome("nvidia", true, null, elapsed);
+          console.info(`[ultron-chat] provider=nvidia model=${model} elapsed=${elapsed}ms total=${Date.now() - startedAt}ms`);
+          return { outcome: "ok", model };
+        }
+        if (res.error) lastProviderError = res.error;
+        const msg = redactSecrets(res.error instanceof Error ? res.error.message : String(res.error || "no output"));
+        deps.circuitBreaker?.recordOutcome("nvidia", false, msg, elapsed);
+        console.warn(`[ultron-chat] NVIDIA failed (${model}, elapsed=${elapsed}ms): ${msg}`);
+        return { outcome: "fail", model };
+      };
+
+      // Default priority order: OmniRoute first only when OMNIROUTE_URL is explicitly set
+      // (and pre-probed via cached checkOmniRouteStatus); otherwise Gemini -> OmniRoute -> NVIDIA.
+      // Honors ULTRON_PREFER_PROVIDER override when explicitly set.
+      const omniExplicitlyConfigured = Boolean(process.env.OMNIROUTE_URL?.trim());
+      const cloudOrder: Array<"omniroute" | "gemini" | "nvidia"> =
+        prefer === "gemini"
+          ? ["gemini", "omniroute", "nvidia"]
+          : prefer === "nvidia"
+            ? ["nvidia", "omniroute", "gemini"]
+            : prefer === "ollama"
+              ? []
+              : omniExplicitlyConfigured
+                ? ["omniroute", "gemini", "nvidia"]
+                : ["gemini", "omniroute", "nvidia"];
+
+      let cloudAttempted = 0;
+      let cloudSkippedOpenCircuit = 0;
+      for (const provider of cloudOrder) {
+        if (provider === "omniroute") {
+          if (deps.circuitBreaker?.isOpen("omniroute")) {
+            cloudSkippedOpenCircuit += 1;
+            continue;
+          }
+          cloudAttempted += 1;
+          const r = await tryOmniRoute();
+          if (r.outcome === "interrupted") return { provider: "omniroute", model: r.model, interrupted: true };
+          if (r.outcome === "ok") return { provider: "omniroute", model: r.model };
+        } else if (provider === "gemini" && isGeminiConfigured()) {
+          if (deps.circuitBreaker?.isOpen("gemini")) {
+            cloudSkippedOpenCircuit += 1;
+            continue;
+          }
+          cloudAttempted += 1;
+          const r = await tryGemini();
+          if (r.outcome === "interrupted") return { provider: "gemini", model: r.model, interrupted: true };
+          if (r.outcome === "ok") return { provider: "gemini", model: r.model };
+        } else if (provider === "nvidia" && isNvidiaConfigured()) {
+          if (deps.circuitBreaker?.isOpen("nvidia")) {
+            cloudSkippedOpenCircuit += 1;
+            continue;
+          }
+          cloudAttempted += 1;
+          const r = await tryNvidia();
+          if (r.outcome === "interrupted") return { provider: "nvidia", model: r.model, interrupted: true };
+          if (r.outcome === "ok") return { provider: "nvidia", model: r.model };
+        }
       }
 
+      if (cloudOrder.length > 0 && (cloudAttempted === 0 || cloudSkippedOpenCircuit > 0)) {
+        console.info(
+          `[ultron-chat] Offline fallback mode active (cloudAttempted=${cloudAttempted}, openCircuitSkipped=${cloudSkippedOpenCircuit}) — routing directly to local Ollama (keep_alive=30m).`,
+        );
+      }
+
+      // Local Ollama fallback (only reached after all cloud providers fail, are open-circuit, or prefer=ollama)
       const ollamaUrl = process.env.OLLAMA_BASE_URL?.trim() || "http://127.0.0.1:11434";
-      const ollamaModel = process.env.OLLAMA_MODEL?.trim() || "qwen3.5:2b";
-      const ollama = await checkOllamaStatus(ollamaUrl);
+      const configuredOllamaModel = process.env.OLLAMA_MODEL?.trim() || "qwen3.5:2b";
+      const ollamaStart = Date.now();
+      const ollama = await getCachedOllama(ollamaUrl);
       if (ollama.reachable) {
-        const activeModel = ollama.models.includes(ollamaModel)
-          ? ollamaModel
-          : ollama.models[0] || ollamaModel;
-        for await (const chunk of streamOllamaReply({
-          baseUrl: ollamaUrl,
-          model: activeModel,
-          messages: params.messages,
-          language: params.language,
-          ocrText,
-          localAgentConnected: Boolean(localAgent),
-          signal: controller.signal,
-        })) {
-          if (controller.signal.aborted || deps.getInterruptGeneration() !== startGen) {
-            return { provider: "ollama", model: activeModel, interrupted: true };
+        const installedMatch = ollama.models.includes(configuredOllamaModel)
+          ? configuredOllamaModel
+          : ollama.models[0];
+        if (!installedMatch) {
+          deps.circuitBreaker?.recordOutcome("ollama", false, "no models installed", Date.now() - ollamaStart);
+          console.warn(`[ultron-chat] Ollama reachable (${ollamaUrl}) but no models installed (elapsed=${Date.now() - ollamaStart}ms).`);
+        } else {
+          if (installedMatch !== configuredOllamaModel) {
+            console.warn(
+              `[ultron-chat] OLLAMA_MODEL="${configuredOllamaModel}" is not installed; falling back to "${installedMatch}".`,
+            );
           }
-          if (chunk.delta) params.onDelta(chunk.delta);
+          const res = await runWithFirstTokenTimeout("Ollama", defaultTimeoutMs, (sig) =>
+            streamOllamaReply({
+              baseUrl: ollamaUrl,
+              model: installedMatch,
+              messages: params.messages,
+              language: params.language,
+              ocrText,
+              localAgentConnected: Boolean(localAgent),
+              signal: sig,
+              timeoutMs: defaultTimeoutMs,
+            }),
+          );
+          const ollamaElapsed = Date.now() - ollamaStart;
+          if (res.interrupted) {
+            return { provider: "ollama", model: installedMatch, interrupted: true };
+          }
+          if (res.ok) {
+            deps.circuitBreaker?.recordOutcome("ollama", true, null, ollamaElapsed);
+            console.info(`[ultron-chat] provider=ollama model=${installedMatch} keep_alive=30m elapsed=${ollamaElapsed}ms total=${Date.now() - startedAt}ms`);
+            return { provider: "ollama", model: installedMatch };
+          }
+          if (res.error) lastProviderError = res.error;
+          const msg = redactSecrets(res.error instanceof Error ? res.error.message : String(res.error || "no output"));
+          deps.circuitBreaker?.recordOutcome("ollama", false, msg, ollamaElapsed);
+          console.warn(`[ultron-chat] Ollama failed (${ollamaUrl}, model=${installedMatch}, elapsed=${ollamaElapsed}ms): ${msg}`);
         }
-        return { provider: "ollama", model: activeModel };
+      } else {
+        deps.circuitBreaker?.recordOutcome("ollama", false, ollama.error || "unreachable", Date.now() - ollamaStart);
+        if (!ollama.fromCache || prefer === "ollama") {
+          console.warn(`[ultron-chat] Ollama unreachable (${ollamaUrl}, elapsed=${Date.now() - ollamaStart}ms): ${ollama.error || "unknown error"}`);
+        }
       }
 
+      if (lastProviderError) {
+        throw lastProviderError;
+      }
       return { provider: "unconfigured", model: "none" };
     } finally {
       params.signal?.removeEventListener("abort", onParentAbort);
       activeControllers.delete(controller);
     }
+  };
+
+  const runWebResearch = async (params: {
+    query: string;
+    language: CompanionLanguage;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  }): Promise<WebResearchResult> => {
+    const result = await runGroundedWebResearch({
+      query: params.query,
+      language: params.language,
+      timeoutMs: params.timeoutMs ?? DEFAULT_RESEARCH_TIMEOUT_MS,
+      signal: params.signal,
+    });
+    if (result.source === "gemini") {
+      pushActivity({
+        kind: "chat",
+        summary: `Web research (${result.sources.length} source(s), ${result.elapsedMs ?? 0}ms): ${result.query.slice(0, 80)}`,
+        status: "ok",
+      });
+    } else {
+      pushActivity({
+        kind: "chat",
+        summary: `Web research unavailable (${result.errorCode || "error"}): ${result.warning || result.answer.slice(0, 80)}`,
+        status: "error",
+      });
+    }
+    return result;
   };
 
   return {
@@ -2261,6 +2909,8 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
     getActiveAiProvider,
     streamConversation,
     executeVoiceDesktopCommand,
+    resolvePendingApprovalByVoice,
+    runWebResearch,
     triggerGlobalStop,
   };
 }

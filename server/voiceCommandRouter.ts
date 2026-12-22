@@ -1,4 +1,10 @@
-import { ALLOWLISTED_TOOLS, validateToolArguments } from "./safety.ts";
+import {
+  ALLOWLISTED_TOOLS,
+  classifyActionRiskTier,
+  validateToolArguments,
+  type PolicyActionCategory,
+  type PolicyRiskTier,
+} from "./safety.ts";
 
 export type ExecutionStage =
   | "command_received"
@@ -16,6 +22,9 @@ export interface ParsedDesktopStep {
   args: Record<string, unknown>;
   intentSummary: string;
   requiresConfirmation: boolean;
+  riskTier?: PolicyRiskTier;
+  riskCategory?: PolicyActionCategory;
+  riskReason?: string;
   validationError?: string;
 }
 
@@ -24,6 +33,9 @@ export interface ParsedDesktopVoiceCommand {
   args: Record<string, unknown>;
   intentSummary: string;
   requiresConfirmation: boolean;
+  riskTier?: PolicyRiskTier;
+  riskCategory?: PolicyActionCategory;
+  riskReason?: string;
   validationError?: string;
   /** Optional multi-step sequence for compound commands like "Open the browser and search for Python". */
   steps?: ParsedDesktopStep[];
@@ -63,8 +75,10 @@ function makeParsed(
 ): ParsedDesktopVoiceCommand {
   const def = ALLOWLISTED_TOOLS[tool];
   const validation = validateToolArguments(tool, rawArgs);
+  const effectiveArgs = validation.ok ? validation.args : rawArgs;
+  const policy = classifyActionRiskTier(tool, effectiveArgs);
   const requiresConfirmation =
-    forceConfirm !== undefined ? forceConfirm : def?.riskLevel === "high";
+    Boolean(forceConfirm) || policy.requiresApproval || def?.riskLevel === "high";
 
   if (!validation.ok) {
     return {
@@ -72,6 +86,9 @@ function makeParsed(
       args: rawArgs,
       intentSummary,
       requiresConfirmation,
+      riskTier: policy.tier,
+      riskCategory: policy.category,
+      riskReason: policy.reason,
       validationError: validation.error,
     };
   }
@@ -81,6 +98,9 @@ function makeParsed(
     args: validation.args,
     intentSummary,
     requiresConfirmation,
+    riskTier: requiresConfirmation ? "approval" : policy.tier,
+    riskCategory: policy.category,
+    riskReason: policy.reason,
   };
 }
 
@@ -345,7 +365,78 @@ export function parseDesktopVoiceCommand(rawInput: string): ParsedDesktopVoiceCo
     };
   }
 
-  // 9. Open Document / Find Recent Documents
+  // 9. File Operations ($HOME-confined): delete (approval), read, create, move, rename
+  const tamilDeleteMatch = text.match(/^(?:கோப்பு|ஃபைல்)\s+["']?(.+?)["']?\s*(?:நீக்கு|டெலீட்(?:\s*செய்)?)$/);
+  if (tamilDeleteMatch?.[1]) {
+    const target = tamilDeleteMatch[1].trim();
+    return makeParsed("delete_file", { path: target }, `Move "${target}" to Trash`, true);
+  }
+  const tanglishDeleteMatch = text.match(/^(?:please\s+)?["']?(.+?)["']?\s+(?:file\s+)?(?:delete|remove|trash)\s+(?:pannu|pannunga|sei|seinga)$/i);
+  if (tanglishDeleteMatch?.[1]) {
+    const target = tanglishDeleteMatch[1].trim();
+    return makeParsed("delete_file", { path: target }, `Move "${target}" to Trash`, true);
+  }
+  const trashMoveMatch = text.match(/^(?:please\s+)?move\s+(?:the\s+)?(?:file|document)?\s*["']?(.+?)["']?\s+to\s+(?:the\s+)?trash$/i);
+  if (trashMoveMatch?.[1]) {
+    const target = trashMoveMatch[1].trim();
+    return makeParsed("delete_file", { path: target }, `Move "${target}" to Trash`, true);
+  }
+  const deleteFileMatch = text.match(/^(?:please\s+)?(?:delete|remove|trash)\s+(?:the\s+)?(?:file|document)\s+["']?(.+?)["']?$/i);
+  if (deleteFileMatch?.[1]) {
+    const target = deleteFileMatch[1].trim();
+    return makeParsed("delete_file", { path: target }, `Move "${target}" to Trash`, true);
+  }
+
+  const tamilReadMatch = text.match(/^(?:கோப்பு|ஃபைல்)\s+["']?(.+?)["']?\s*(?:படி|காட்டு)$/);
+  if (tamilReadMatch?.[1]) {
+    const target = tamilReadMatch[1].trim();
+    return makeParsed("read_file", { path: target }, `Read file "${target}"`);
+  }
+  const tanglishReadMatch = text.match(/^(?:please\s+)?["']?(.+?)["']?\s+(?:file\s+)?(?:padi|padikkanum|open\s+panni\s+padi|kaatu)$/i);
+  if (tanglishReadMatch?.[1] && (tanglishReadMatch[1].includes("/") || tanglishReadMatch[1].includes("."))) {
+    const target = tanglishReadMatch[1].trim();
+    return makeParsed("read_file", { path: target }, `Read file "${target}"`);
+  }
+  const readFileMatch = text.match(/^(?:please\s+)?(?:read|show\s+contents?\s+of|cat)\s+(?:the\s+)?(?:file|document)\s+["']?(.+?)["']?$/i)
+    || text.match(/^(?:please\s+)?read\s+["']?(~\/[^\s"']+|[A-Za-z0-9_.-]+\/[^\s"']+)["']?$/i);
+  if (readFileMatch?.[1]) {
+    const target = readFileMatch[1].trim();
+    return makeParsed("read_file", { path: target }, `Read file "${target}"`);
+  }
+
+  const overwriteFileMatch = text.match(/^(?:please\s+)?overwrite\s+(?:the\s+)?(?:file|document)\s+["']?([^\s"']+)["']?(?:\s+(?:with|containing)\s+([\s\S]+))?$/i);
+  if (overwriteFileMatch?.[1]) {
+    const target = overwriteFileMatch[1].trim();
+    const content = (overwriteFileMatch[2] || "").replace(/^["']|["']$/g, "");
+    return makeParsed("create_file", { path: target, content, overwrite: true }, `Overwrite file "${target}"`, true);
+  }
+  const createFileMatch = text.match(/^(?:please\s+)?(?:create|make|new)\s+(?:a\s+|the\s+)?(?:file|document)\s+["']?([^\s"']+)["']?(?:\s+(?:with|containing)\s+([\s\S]+))?$/i);
+  if (createFileMatch?.[1]) {
+    const target = createFileMatch[1].trim();
+    const content = (createFileMatch[2] || "").replace(/^["']|["']$/g, "");
+    return makeParsed("create_file", { path: target, content, overwrite: false }, `Create file "${target}"`);
+  }
+
+  const renameFileMatch = text.match(/^(?:please\s+)?rename\s+(?:the\s+)?(?:file|document)?\s*["']?([^\s"']+)["']?\s+to\s+["']?([^\s"']+)["']?$/i);
+  if (renameFileMatch?.[1] && renameFileMatch?.[2] && (renameFileMatch[1].includes("/") || renameFileMatch[1].includes(".") || /\b(?:file|document)\b/i.test(text))) {
+    const target = renameFileMatch[1].trim();
+    const newName = renameFileMatch[2].trim();
+    return makeParsed("rename_file", { path: target, newName, overwrite: false }, `Rename "${target}" to "${newName}"`);
+  }
+
+  const moveFileMatch = text.match(/^(?:please\s+)?move\s+(?:the\s+)?(?:file|document)?\s*["']?([^\s"']+)["']?\s+to\s+["']?([^\s"']+)["']?$/i);
+  if (
+    moveFileMatch?.[1] &&
+    moveFileMatch?.[2] &&
+    !/\b(?:mouse|cursor|pointer)\b/i.test(moveFileMatch[1]) &&
+    (moveFileMatch[1].includes("/") || moveFileMatch[1].includes(".") || moveFileMatch[2].includes("/") || /\b(?:file|document)\b/i.test(text))
+  ) {
+    const source = moveFileMatch[1].trim();
+    const destination = moveFileMatch[2].trim();
+    return makeParsed("move_file", { source, destination, overwrite: false }, `Move "${source}" to "${destination}"`);
+  }
+
+  // 9b. Open Document / Find Recent Documents
   const openDocPath = text.match(/^(?:please\s+)?open\s+(?:the\s+)?(?:document|file)\s+["']?(.+?)["']?$/i);
   if (openDocPath?.[1]) {
     const rawTarget = openDocPath[1].trim();
@@ -407,3 +498,60 @@ export function parseDesktopVoiceCommand(rawInput: string): ParsedDesktopVoiceCo
 
   return null;
 }
+
+export type VoiceApprovalDecision = "approve" | "reject";
+
+const VOICE_APPROVAL_TRAILING_RE =
+  /[\s,.!?]*(?:\b(?:ultron|please|bro|sir|da|pa|anna)\b[\s,.!?]*)*$/i;
+
+const VOICE_APPROVAL_LEADING_RE =
+  /^(?:(?:hey|ok|okay|ultron)[\s,.!?]+)*/i;
+
+// Reject patterns are checked BEFORE approve patterns so phrases like
+// "no confirm" or "don't approve" never resolve as an approval.
+const VOICE_REJECT_PATTERNS: RegExp[] = [
+  /^(?:no|nope|nah|cancel|abort|deny|reject|decline|stop|never\s*mind|forget\s*it)(?:\s+(?:it|that|this|now|action|command|confirm|confirmation|approve|approval|proceed))?$/i,
+  /^(?:don'?t|do\s+not)(?:\s+(?:do\s+it|do\s+that|run\s+it|proceed|confirm|approve|execute|send|delete))?$/i,
+  /^(?:no\s+thanks|not\s+now|skip\s+it|leave\s+it)$/i,
+  // Tanglish rejections
+  /^(?:venda|vendam|venam|vendaa|illai|illa|pothum|podhum|niruthu|niruthunga|rattu|ratthu|stop\s+pannu|cancel\s+pannu|cancel\s+pannunga|venda\s+cancel|illa\s+venda)(?:\s+(?:pannu|pannunga|cancel))?$/i,
+  // Tamil script rejections
+  /^(?:வேண்டாம்|வேண்டா|வேணாம்|இல்லை|இல்ல|ரத்து|ரத்து\s*செய்|ரத்து\s*செய்யுங்கள்|நிறுத்து|நிறுத்துங்கள்|தவிர்|போதும்)$/,
+];
+
+const VOICE_APPROVE_PATTERNS: RegExp[] = [
+  /^(?:yes|yeah|yep|yup|sure|confirm|approve|approved|proceed|continue|go\s+ahead|do\s+it|execute|run\s+it|confirmed)(?:\s+(?:confirm|approve|proceed|continue|it|that|this|now|please|go\s+ahead|do\s+it|action|command))?$/i,
+  /^(?:ok|okay)\s+(?:confirm|approve|proceed|go\s+ahead|do\s+it|run\s+it|execute)$/i,
+  /^(?:yes\s+confirm|yes\s+approve|yes\s+proceed|yes\s+go\s+ahead|yes\s+do\s+it)$/i,
+  // Tanglish confirmations
+  /^(?:aamam|aama|ama|amam|aam|seri|sari|pannu|pannunga|confirm\s+pannu|confirm\s+pannunga|approve\s+pannu|approve\s+pannunga|ok\s+pannu|ok\s+pannunga|seri\s+pannu|seri\s+pannunga|aamam\s+confirm|aama\s+confirm|aama\s+pannu|aamam\s+pannu|pannidunga|pannidu|seinga|sei)$/i,
+  // Tamil script confirmations
+  /^(?:ஆம்|ஆமாம்|ஆமா|சரி|சம்மதம்|உறுதி|உறுதிப்படுத்து|உறுதி\s*செய்|உறுதி\s*செய்யுங்கள்|தொடர்|தொடருங்கள்|செய்|செய்யுங்கள்|அனுமதி|அனுமதிக்குகிறேன்)$/,
+];
+
+/**
+ * Parse a short English, Tamil, or Tanglish utterance as a spoken approval
+ * or rejection for a pending `riskTier === "approval"` action.
+ * Returns null for ambiguous or unrelated sentences.
+ */
+export function parseVoiceApprovalDecision(rawText: string): VoiceApprovalDecision | null {
+  if (typeof rawText !== "string") return null;
+  const trimmed = rawText.trim().replace(/\s+/g, " ");
+  if (!trimmed || trimmed.length > 80) return null;
+
+  const cleaned = trimmed
+    .replace(VOICE_APPROVAL_LEADING_RE, "")
+    .replace(VOICE_APPROVAL_TRAILING_RE, "")
+    .trim();
+
+  if (!cleaned) return null;
+
+  for (const re of VOICE_REJECT_PATTERNS) {
+    if (re.test(cleaned)) return "reject";
+  }
+  for (const re of VOICE_APPROVE_PATTERNS) {
+    if (re.test(cleaned)) return "approve";
+  }
+  return null;
+}
+

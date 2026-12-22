@@ -8,6 +8,8 @@ import { VitePWA } from 'vite-plugin-pwa';
 // disables the savings leaderboard at runtime (see src/lib/supabase.ts) rather
 // than failing the build, so the package/app stays publishable without it.
 
+const apiTarget = process.env.VITE_API_TARGET || 'http://127.0.0.1:8000';
+
 export default defineConfig({
   resolve: {
     alias: {
@@ -62,5 +64,29 @@ export default defineConfig({
     host: '0.0.0.0',
     port: 3000,
     allowedHosts: true,
+    proxy: {
+      '/v1/companion': {
+        target: process.env.ULTRON_COMPANION_URL || 'http://127.0.0.1:3000',
+        changeOrigin: true,
+      },
+      // ws: true is required for the /v1/agents/events WebSocket. Without it
+      // Vite proxies the HTTP request but not the upgrade, so the socket never
+      // opens — no error, no close event, just silence — and every live agent
+      // view sits empty in dev while working in a production build.
+      '/v1': {
+        target: apiTarget,
+        changeOrigin: true,
+        ws: true,
+      },
+      '/health': apiTarget,
+      '/api': apiTarget,
+      // Voice mode talks to the local OmniRoute gateway directly: ~0.3s to
+      // first token vs ~4.6s through the agent server's tool-laden prompt.
+      '/omni': {
+        target: process.env.OMNIROUTE_URL || 'http://127.0.0.1:20128',
+        changeOrigin: true,
+        rewrite: (p) => p.replace(/^\/omni/, ''),
+      },
+    },
   },
 });
