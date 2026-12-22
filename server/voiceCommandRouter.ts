@@ -51,21 +51,128 @@ const APP_ALIASES: Record<string, string> = {
   terminal: "gnome-terminal",
   console: "gnome-terminal",
   files: "nautilus",
+  nautilus: "nautilus",
   "file manager": "nautilus",
   calculator: "gnome-calculator",
+  calc: "gnome-calculator",
+  "gnome-calculator": "gnome-calculator",
   settings: "gnome-control-center",
   "system settings": "gnome-control-center",
   "vs code": "code",
   vscode: "code",
+  code: "code",
   "visual studio code": "code",
-  editor: "gedit",
-  "text editor": "gedit",
+  editor: "gnome-text-editor",
+  "text editor": "gnome-text-editor",
+  "gnome-text-editor": "gnome-text-editor",
   gedit: "gedit",
   libreoffice: "libreoffice",
   writer: "libreoffice",
   spotify: "spotify",
+  discord: "discord",
+  antigravity: "antigravity",
   vlc: "vlc",
+  gimp: "gimp",
+  obsidian: "obsidian",
+  slack: "slack",
+  thunderbird: "thunderbird",
+  telegram: "telegram-desktop",
+  zoom: "zoom",
+  postman: "postman",
+  "system monitor": "gnome-system-monitor",
 };
+
+export const SITE_URLS: Record<string, string> = {
+  github: "https://github.com",
+  "git hub": "https://github.com",
+  youtube: "https://www.youtube.com",
+  gmail: "https://mail.google.com",
+  google: "https://www.google.com",
+  whatsapp: "https://web.whatsapp.com",
+  "whatsapp web": "https://web.whatsapp.com",
+  chatgpt: "https://chatgpt.com",
+  "chat gpt": "https://chatgpt.com",
+  "spotify web": "https://open.spotify.com",
+  "web spotify": "https://open.spotify.com",
+  "discord web": "https://discord.com/app",
+  "slack web": "https://app.slack.com",
+  reddit: "https://www.reddit.com",
+  stackoverflow: "https://stackoverflow.com",
+  "stack overflow": "https://stackoverflow.com",
+  twitter: "https://x.com",
+  x: "https://x.com",
+  linkedin: "https://www.linkedin.com",
+  instagram: "https://www.instagram.com",
+  facebook: "https://www.facebook.com",
+  netflix: "https://www.netflix.com",
+  amazon: "https://www.amazon.in",
+  wikipedia: "https://en.wikipedia.org",
+  notion: "https://www.notion.so",
+  figma: "https://www.figma.com",
+  drive: "https://drive.google.com",
+  "google drive": "https://drive.google.com",
+  docs: "https://docs.google.com",
+  "google docs": "https://docs.google.com",
+  sheets: "https://sheets.google.com",
+  "google sheets": "https://sheets.google.com",
+  calendar: "https://calendar.google.com",
+  "google calendar": "https://calendar.google.com",
+  maps: "https://maps.google.com",
+  "google maps": "https://maps.google.com",
+  claude: "https://claude.ai",
+  gemini: "https://gemini.google.com",
+  perplexity: "https://www.perplexity.ai",
+  huggingface: "https://huggingface.co",
+  "hugging face": "https://huggingface.co",
+  npm: "https://www.npmjs.com",
+  npmjs: "https://www.npmjs.com",
+  pypi: "https://pypi.org",
+  "hacker news": "https://news.ycombinator.com",
+  hackernews: "https://news.ycombinator.com",
+};
+
+const SEARCH_ENGINE_URLS: Record<string, (q: string) => string> = {
+  google: (q) => `https://www.google.com/search?q=${encodeURIComponent(q)}`,
+  youtube: (q) => `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}`,
+  github: (q) => `https://github.com/search?q=${encodeURIComponent(q)}`,
+  amazon: (q) => `https://www.amazon.in/s?k=${encodeURIComponent(q)}`,
+  wikipedia: (q) => `https://en.wikipedia.org/wiki/Special:Search?search=${encodeURIComponent(q)}`,
+};
+
+const WEB_DOMAIN_RE =
+  /^(?:www\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.(?:com|org|net|io|dev|ai|app|edu|gov|in|co|me|tv|xyz|info|uk|de|fr|jp|cc|gg|so|sh|tech|cloud|site|online|store|news|wiki)(?:\/[^\s"'`<>|;$]*)?$/i;
+
+export function resolveSiteOrDomainUrl(rawTarget: string): { url: string; label: string; service?: string } | null {
+  const cleaned = rawTarget.trim().replace(/^["']|["']$/g, "").trim();
+  if (!cleaned || /[\x00-\x1f"'`<>|;$]/.test(cleaned)) {
+    return null;
+  }
+  const lower = cleaned.toLowerCase().replace(/^the\s+/, "").replace(/\s+(?:website|site|web\s*app)$/, "").trim();
+  if (SITE_URLS[lower]) {
+    return {
+      url: SITE_URLS[lower],
+      label: cleaned,
+      service: lower.replace(/\s+/g, "_"),
+    };
+  }
+  if (/\s/.test(cleaned)) {
+    return null;
+  }
+  // Reject dangerous non-http(s) schemes explicitly
+  if (/^[a-z][a-z0-9+.-]*:/i.test(cleaned)) {
+    if (/^https:\/\//i.test(cleaned) || /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(cleaned)) {
+      return { url: cleaned, label: cleaned };
+    }
+    return null;
+  }
+  if (/^localhost(?::\d+)?(?:\/[^\s"'`<>|;$]*)?$/i.test(cleaned) || /^127\.0\.0\.1(?::\d+)?(?:\/[^\s"'`<>|;$]*)?$/i.test(cleaned)) {
+    return { url: `http://${cleaned}`, label: cleaned };
+  }
+  if (WEB_DOMAIN_RE.test(cleaned)) {
+    return { url: `https://${cleaned}`, label: cleaned };
+  }
+  return null;
+}
 
 function makeParsed(
   tool: string,
@@ -326,6 +433,121 @@ export function parseDesktopVoiceCommand(rawInput: string): ParsedDesktopVoiceCo
     if (absVolMatch?.[1]) {
       const level = Number(absVolMatch[1]);
       return makeParsed("set_volume", { level }, `Set system volume to ${level}%`);
+    }
+  }
+
+  // 3b. YouTube Play / Search / Open (EN / Tanglish) & Universal Website Opener
+  const makeYouTubeAction = (
+    rawQuery: string,
+    verbLabel: string,
+    autoplay = true,
+  ): ParsedDesktopVoiceCommand => {
+    const cleanQuery = rawQuery.trim().replace(/^["']|["']$/g, "").trim();
+    const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(cleanQuery)}`;
+    return makeParsed(
+      "open_url",
+      { url, query: cleanQuery, service: "youtube", ...(autoplay ? { autoplay: true } : {}) },
+      `${verbLabel} "${cleanQuery}" on YouTube`,
+    );
+  };
+
+  const ytPlayMatch = text.match(
+    /^(?:please\s+)?(?:play|stream|put\s+on|listen\s+to)\s+(?:the\s+)?(.+?)\s+(?:in|on)\s+youtube(?:\s+(?:for\s+me|now|please))?$/i,
+  );
+  if (ytPlayMatch?.[1]?.trim()) {
+    return makeYouTubeAction(ytPlayMatch[1], "Open YouTube to play", true);
+  }
+
+  const ytOpenAndDoMatch = text.match(
+    /^(?:please\s+)?(?:open|launch|go\s+to)\s+youtube(?:\s+and)?\s+(?:search(?:\s+for)?|find|look\s+up|play)\s+(.+?)(?:\s+(?:in|on)\s+youtube)?(?:\s+please)?$/i,
+  );
+  if (ytOpenAndDoMatch?.[1]?.trim()) {
+    const isPlay = /\byoutube(?:\s+and)?\s+play\b/i.test(text);
+    return makeYouTubeAction(ytOpenAndDoMatch[1], "Open YouTube and play/search", isPlay);
+  }
+
+  const ytSearchMatch = text.match(
+    /^(?:please\s+)?(?:search(?:\s+for)?|find|look\s+up)\s+(.+?)\s+(?:in|on)\s+youtube(?:\s+please)?$/i,
+  );
+  if (ytSearchMatch?.[1]?.trim()) {
+    return makeYouTubeAction(ytSearchMatch[1], "Search YouTube for", false);
+  }
+
+  const ytTanglishMatch = text.match(
+    /^(?:please\s+)?youtube[\s-]*(?:la|il)\s+(.+?)\s+(?:play\s+pannu|play\s+pannunga|podu|podunga|search\s+pannu|thedu)$/i,
+  );
+  if (ytTanglishMatch?.[1]?.trim()) {
+    const isSearch = /(?:search\s+pannu|thedu)$/i.test(text.trim());
+    return makeYouTubeAction(ytTanglishMatch[1], "Open YouTube to play", !isSearch);
+  }
+
+  if (/^(?:please\s+)?(?:open|launch|start|go\s+to|visit)\s+youtube$/i.test(lower)) {
+    return makeParsed(
+      "open_url",
+      { url: "https://www.youtube.com", service: "youtube" },
+      "Open YouTube in default browser",
+    );
+  }
+
+  // 3c. Search on Google / YouTube / GitHub / Amazon / Wikipedia
+  const siteSearchOnMatch = text.match(
+    /^(?:please\s+)?(?:search(?:\s+for)?|look\s+up|find)\s+["']?(.+?)["']?\s+(?:on|in)\s+(google|youtube|github|amazon|wikipedia)(?:\s+please)?$/i,
+  );
+  if (siteSearchOnMatch?.[1]?.trim() && siteSearchOnMatch?.[2]) {
+    const engine = siteSearchOnMatch[2].toLowerCase();
+    const query = siteSearchOnMatch[1].trim();
+    const builder = SEARCH_ENGINE_URLS[engine];
+    if (builder) {
+      return makeParsed(
+        "open_url",
+        { url: builder(query), query, service: engine },
+        `Search ${engine} for "${query}"`,
+      );
+    }
+  }
+  const siteSearchEngineFirst = text.match(
+    /^(?:please\s+)?search\s+(google|youtube|github|amazon|wikipedia)\s+(?:for\s+)?["']?(.+?)["']?(?:\s+please)?$/i,
+  );
+  if (siteSearchEngineFirst?.[1] && siteSearchEngineFirst?.[2]?.trim()) {
+    const engine = siteSearchEngineFirst[1].toLowerCase();
+    const query = siteSearchEngineFirst[2].trim();
+    const builder = SEARCH_ENGINE_URLS[engine];
+    if (builder) {
+      return makeParsed(
+        "open_url",
+        { url: builder(query), query, service: engine },
+        `Search ${engine} for "${query}"`,
+      );
+    }
+  }
+
+  // 3d. Universal website / bare domain / URL opener ("open github", "open github.com", "go to https://...")
+  const openSiteMatch = text.match(
+    /^(?:please\s+)?(?:go\s+to|visit|navigate\s+to|open|launch|start)\s+(?:the\s+)?(.+?)(?:\s+(?:website|site|in\s+(?:the\s+)?browser))?$/i,
+  );
+  if (openSiteMatch?.[1]?.trim()) {
+    const target = openSiteMatch[1].trim();
+    if (/^(?:javascript|data|vbscript|file|ftp|about|chrome):/i.test(target)) {
+      return null;
+    }
+    const resolvedSite = resolveSiteOrDomainUrl(target);
+    if (resolvedSite) {
+      return makeParsed(
+        "open_url",
+        { url: resolvedSite.url, ...(resolvedSite.service ? { service: resolvedSite.service } : {}) },
+        `Open ${resolvedSite.label} in default browser`,
+      );
+    }
+  }
+
+  // 3e. Bare "play <song/video query>" -> YouTube autoplay (keep generic "play music/media/song" for media control)
+  const barePlayMatch = text.match(
+    /^(?:please\s+)?(?:play|put\s+on|stream)\s+(?:the\s+)?(.+?)(?:\s+please)?$/i,
+  );
+  if (barePlayMatch?.[1]?.trim()) {
+    const playTarget = barePlayMatch[1].trim();
+    if (!/^(?:the\s+)?(?:music|media|song|video|audio|playback|pause|it|that|this|next|previous|prev)$/i.test(playTarget) && !/^\/?\s*pause$/i.test(playTarget)) {
+      return makeYouTubeAction(playTarget, "Open YouTube to play", true);
     }
   }
 
@@ -618,15 +840,23 @@ export function parseDesktopVoiceCommand(rawInput: string): ParsedDesktopVoiceCo
   if (/டெர்மினல்\s*திற/.test(text)) {
     return makeParsed("open_application", { app: "gnome-terminal" }, 'Launch Linux application "gnome-terminal"');
   }
-  const tanglishOpenMatch = text.match(/^(?:please\s+)?([a-zA-Z0-9 ._-]{2,32}?)\s+(?:open|start)\s+(?:pannu|pannunga|seinga|sei)$/i);
+  const tanglishOpenMatch = text.match(/^(?:please\s+)?([a-zA-Z0-9 ._-]{2,40}?)\s+(?:open|start)\s+(?:pannu|pannunga|seinga|sei)$/i);
   if (tanglishOpenMatch?.[1]) {
-    const rawApp = tanglishOpenMatch[1].trim().toLowerCase();
-    const mapped = APP_ALIASES[rawApp];
+    const rawTarget = tanglishOpenMatch[1].trim().toLowerCase();
+    const resolvedSite = resolveSiteOrDomainUrl(rawTarget);
+    if (resolvedSite && !APP_ALIASES[rawTarget]) {
+      return makeParsed(
+        "open_url",
+        { url: resolvedSite.url, ...(resolvedSite.service ? { service: resolvedSite.service } : {}) },
+        `Open ${resolvedSite.label} in default browser`,
+      );
+    }
+    const mapped = APP_ALIASES[rawTarget];
     if (mapped) {
       return makeParsed("open_application", { app: mapped }, `Launch Linux application "${mapped}"`);
     }
-    if (/^[a-z0-9][a-z0-9._-]{1,32}$/.test(rawApp)) {
-      return makeParsed("open_application", { app: rawApp }, `Launch Linux application "${rawApp}"`);
+    if (/^[a-z0-9][a-z0-9._-]{1,40}$/.test(rawTarget)) {
+      return makeParsed("open_application", { app: rawTarget }, `Launch Linux application "${rawTarget}"`);
     }
   }
   const openAppMatch = text.match(/^(?:please\s+)?(?:open|launch|start)\s+(?:the\s+)?(?:app(?:lication)?\s+)?(.+)$/i);
@@ -639,6 +869,9 @@ export function parseDesktopVoiceCommand(rawInput: string): ParsedDesktopVoiceCo
       rawApp === "companion" ||
       rawApp === "agents" ||
       rawApp === "data sources" ||
+      rawApp === "it" ||
+      rawApp === "that" ||
+      rawApp === "this" ||
       rawApp.endsWith(" page")
     ) {
       return null;
@@ -647,8 +880,8 @@ export function parseDesktopVoiceCommand(rawInput: string): ParsedDesktopVoiceCo
     if (mapped) {
       return makeParsed("open_application", { app: mapped }, `Launch Linux application "${mapped}"`);
     }
-    // Single safe identifier like "open gimp" or "launch alacritty"
-    if (/^[a-z0-9][a-z0-9._-]{1,32}$/.test(rawApp)) {
+    // Single or multi-word safe app identifier like "open gimp", "launch alacritty", "open antigravity"
+    if (/^[a-z0-9][a-z0-9._ -]{1,48}$/.test(rawApp) && !/\b(?:and|for|with|from|to|the|my|a|an|file|document|folder|directory)\b/i.test(rawApp)) {
       return makeParsed("open_application", { app: rawApp }, `Launch Linux application "${rawApp}"`);
     }
   }
@@ -704,7 +937,7 @@ const VOICE_REJECT_PATTERNS: RegExp[] = [
 ];
 
 const VOICE_APPROVE_PATTERNS: RegExp[] = [
-  /^(?:yes|yeah|yep|yup|sure|confirm|approve|approved|proceed|continue|go\s+ahead|do\s+it|execute|run\s+it|confirmed)(?:\s+(?:confirm|approve|proceed|continue|it|that|this|now|please|go\s+ahead|do\s+it|action|command))?$/i,
+  /^(?:yes|yeah|yep|yup|sure|ok|okay|confirm|approve|approved|proceed|continue|go\s+ahead|do\s+it|execute|run\s+it|confirmed)(?:\s+(?:confirm|approve|proceed|continue|it|that|this|now|please|go\s+ahead|do\s+it|action|command))?$/i,
   /^(?:ok|okay)\s+(?:confirm|approve|proceed|go\s+ahead|do\s+it|run\s+it|execute)$/i,
   /^(?:yes\s+confirm|yes\s+approve|yes\s+proceed|yes\s+go\s+ahead|yes\s+do\s+it)$/i,
   // Tanglish confirmations

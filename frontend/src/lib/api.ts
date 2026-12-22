@@ -458,14 +458,21 @@ export async function interruptUltronReply(conversationId = 'voice', cancelPendi
 }
 
 export type UltronProviderStatus = {
-  cloud: { name: string; model: string; available: boolean };
+  active_provider?: string;
+  cloud: { name: string; model: string; available: boolean; active_slot?: string };
   local: { name: string; available: boolean; models: string[]; configured_model: string; model_ready: boolean };
 };
 
 export async function fetchUltronProviderStatus(): Promise<UltronProviderStatus> {
-  const res = await apiFetch('/v1/ultron/provider-status');
-  if (!res.ok) throw new Error(`Provider status unavailable (${res.status})`);
-  return res.json();
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 4000);
+  try {
+    const res = await apiFetch('/v1/ultron/provider-status', { signal: controller.signal });
+    if (!res.ok) throw new Error(`Provider status unavailable (${res.status})`);
+    return res.json();
+  } finally {
+    window.clearTimeout(timer);
+  }
 }
 
 export interface TtsHealth {

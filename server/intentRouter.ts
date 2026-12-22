@@ -1,5 +1,6 @@
 import {
   parseDesktopVoiceCommand,
+  parseVoiceApprovalDecision,
   type ParsedDesktopVoiceCommand,
 } from "./voiceCommandRouter.ts";
 
@@ -426,6 +427,9 @@ function matchMixedTask(
   if (openAndDoMatch?.[1] && openAndDoMatch?.[2]) {
     const openPart = openAndDoMatch[1].trim();
     const restPart = openAndDoMatch[2].trim();
+    if (/^youtube$/i.test(openPart) && /^(?:play|search|find|look\s+up)\b/i.test(restPart)) {
+      return null;
+    }
     const openCmd = parseDesktopVoiceCommand(`open ${openPart}`);
     const restCmd = parseDesktopVoiceCommand(restPart);
     if (openCmd && restCmd) {
@@ -487,13 +491,87 @@ function matchMixedTask(
   return null;
 }
 
+export interface IntentClassificationContext {
+  previousAssistantMessage?: string;
+  previousUserMessage?: string;
+  pendingProposedCommand?: ParsedDesktopVoiceCommand | null;
+}
+
+export function isShortConfirmation(rawInput: string): boolean {
+  return parseVoiceApprovalDecision(rawInput) === "approve";
+}
+
+/**
+ * Extracts a concrete desktop command when the assistant's previous message
+ * proposed an action (e.g., "Would you like me to open your default browser to YouTube...?").
+ */
+export function extractProposedActionCommand(
+  assistantMessage?: string,
+  previousUserMessage?: string,
+): ParsedDesktopVoiceCommand | null {
+  const assistant = (assistantMessage || "").trim();
+  if (!assistant) return null;
+
+  const looksLikeProposal =
+    /\b(?:would you like|shall i|should i|do you want me to|want me to|can i|say\s+["']?(?:yes|confirm)["']?|confirm\s+(?:before|if))\b/i.test(
+      assistant,
+    ) ||
+    (/\?/.test(assistant) && /\b(?:open|launch|play|search|click|run|execute|youtube|browser)\b/i.test(assistant));
+
+  if (!looksLikeProposal) return null;
+
+  // 1. If the user's preceding request already maps to a concrete desktop command (e.g. play X on YouTube), reuse it.
+  if (previousUserMessage) {
+    const fromPrevUser = parseDesktopVoiceCommand(previousUserMessage);
+    if (fromPrevUser) return fromPrevUser;
+  }
+
+  // 2. Explicit https:// URL in assistant proposal
+  const urlMatch = assistant.match(/https:\/\/[^\s"'<>)]+/i);
+  if (urlMatch?.[0]) {
+    const url = urlMatch[0].replace(/[.,?!]+$/, "");
+    return {
+      tool: "open_url",
+      args: { url, ...(url.includes("youtube.com") ? { service: "youtube" } : {}) },
+      intentSummary: `Open ${url}`,
+      requiresConfirmation: false,
+      riskTier: "auto",
+      riskCategory: "navigate",
+    };
+  }
+
+  // 3. YouTube proposal in assistant text ("open your default browser to YouTube and search for '...'")
+  if (/\byoutube\b/i.test(assistant)) {
+    const quotedQuery = assistant.match(
+      /(?:search(?:\s+for)?|play|find|look\s+up)\s+["']([^"']{2,160})["']/i,
+    );
+    if (quotedQuery?.[1]) {
+      return parseDesktopVoiceCommand(`open youtube and play ${quotedQuery[1]}`);
+    }
+    return parseDesktopVoiceCommand("open youtube");
+  }
+
+  // 4. Browser / named application proposal
+  const appProposal = assistant.match(
+    /\b(?:open|launch|start)\s+(?:your\s+(?:default\s+)?)?(?:web\s+)?(firefox|chrome|google\s+chrome|chromium|browser|vs\s*code|terminal|calculator|files)\b/i,
+  );
+  if (appProposal?.[1]) {
+    return parseDesktopVoiceCommand(`open ${appProposal[1]}`);
+  }
+
+  return null;
+}
+
 /**
  * Classifies a natural-language user utterance (English, Tamil, or Tanglish)
  * into one of seven canonical execution paths:
  *   NORMAL_CONVERSATION | DESKTOP_ACTION | SCREEN_UNDERSTANDING |
  *   WEB_RESEARCH | DEVELOPER_TASK | MULTI_STEP_TASK | CLARIFICATION_REQUIRED
  */
-export function classifyIntent(rawInput: string): IntentClassification {
+export function classifyIntent(
+  rawInput: string,
+  context?: IntentClassificationContext,
+): IntentClassification {
   const text = rawInput.trim().replace(/[.?!]+$/, "").trim();
   const language = detectLanguage(rawInput);
 
@@ -514,6 +592,22 @@ export function classifyIntent(rawInput: string): IntentClassification {
 
   const lower = text.toLowerCase();
 
+  // 0. Short confirmations ("yes", "yeah", "ok", "aamam") when previous turn proposed an action
+  if (isShortConfirmation(rawInput)) {
+    const proposed =
+      context?.pendingProposedCommand ??
+      extractProposedActionCommand(context?.previousAssistantMessage, context?.previousUserMessage);
+    if (proposed) {
+      return makeClassification({
+        intent: "desktop_action",
+        confidence: 0.95,
+        reason: `Confirmed pending proposed action: ${proposed.intentSummary}.`,
+        language,
+        desktopCommand: proposed,
+      });
+    }
+  }
+
   // 1. Ambiguous bare/referential commands ("start", "do it", "click it", "click the button")
   const ambiguous = matchAmbiguousCommand(text, lower, language);
   if (ambiguous) {
@@ -524,6 +618,27 @@ export function classifyIntent(rawInput: string): IntentClassification {
   const mixed = matchMixedTask(text, lower, language);
   if (mixed) {
     return mixed;
+  }
+
+  // 2b. Explicit YouTube, website opener, URL, bare play, and site-search commands before web_research or conversation
+  if (
+    /\b(?:youtube|google|github|amazon|wikipedia|gmail|whatsapp|chatgpt|spotify\s+web|reddit|stackoverflow|linkedin|instagram|facebook|netflix|notion|figma|claude|gemini|perplexity|huggingface|npmjs|pypi)\b/i.test(
+      lower,
+    ) ||
+    /^(?:please\s+)?(?:play|stream|put\s+on|go\s+to|visit|navigate\s+to)\s+/i.test(lower) ||
+    /https?:\/\//i.test(lower) ||
+    /\.(?:com|org|net|io|dev|ai|app|edu|gov|in|co|me|tv|xyz|info|uk|de|fr|jp|cc|gg|so|tech|cloud|site|online|store|news|wiki)\b/i.test(lower)
+  ) {
+    const webCmd = parseDesktopVoiceCommand(rawInput);
+    if (webCmd && (webCmd.tool === "open_url" || webCmd.tool === "open_application")) {
+      return makeClassification({
+        intent: "desktop_action",
+        confidence: 0.94,
+        reason: `Matched desktop action: ${webCmd.intentSummary}.`,
+        language,
+        desktopCommand: webCmd,
+      });
+    }
   }
 
   // 3. Screen understanding ("What is on my screen?", "Screen la enna irukku?", "ஸ்கிரீன்ல என்ன இருக்கு?")
@@ -590,3 +705,170 @@ export function classifyIntent(rawInput: string): IntentClassification {
     language,
   });
 }
+
+// ---------------------------------------------------------------------------
+// Visual OS Agent shared schemas: pacing, 0..1000 grounding & risk gating
+// ---------------------------------------------------------------------------
+
+export type PacingMode = "deliberate" | "balanced" | "high_speed";
+
+export interface PacingConfig {
+  mode: PacingMode;
+  captureFps: number;
+  frameIntervalMs: number;
+  actionDelayMs: number;
+  verifyDelayMs: number;
+  maxRetries: number;
+}
+
+export const PACING_CONFIGS: Record<PacingMode, PacingConfig> = {
+  deliberate: {
+    mode: "deliberate",
+    captureFps: 0.5,
+    frameIntervalMs: 2000,
+    actionDelayMs: 180,
+    verifyDelayMs: 350,
+    maxRetries: 3,
+  },
+  balanced: {
+    mode: "balanced",
+    captureFps: 1.5,
+    frameIntervalMs: 667,
+    actionDelayMs: 60,
+    verifyDelayMs: 200,
+    maxRetries: 2,
+  },
+  high_speed: {
+    mode: "high_speed",
+    captureFps: 3.0,
+    frameIntervalMs: 333,
+    actionDelayMs: 10,
+    verifyDelayMs: 100,
+    maxRetries: 2,
+  },
+};
+
+export function normalizePacingMode(raw: unknown): PacingMode {
+  const s = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (s === "deliberate" || s === "slow") return "deliberate";
+  if (s === "high_speed" || s === "high-speed" || s === "fast") return "high_speed";
+  return "balanced";
+}
+
+export interface NormalizedPoint {
+  x: number;
+  y: number;
+}
+
+export interface NormalizedGroundingBox {
+  x: number;
+  y: number;
+  w?: number;
+  h?: number;
+  label?: string;
+  kind?: "circle" | "box" | "arrow";
+}
+
+export interface MappedPixelPoint {
+  x: number;
+  y: number;
+  screenWidth: number;
+  screenHeight: number;
+}
+
+export function isValidNormalizedCoord(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1000;
+}
+
+export function mapNormalizedToPixels(
+  normX: number,
+  normY: number,
+  screenWidth: number,
+  screenHeight: number,
+): MappedPixelPoint | null {
+  if (
+    !isValidNormalizedCoord(normX) ||
+    !isValidNormalizedCoord(normY) ||
+    !Number.isFinite(screenWidth) ||
+    !Number.isFinite(screenHeight) ||
+    screenWidth < 320 ||
+    screenWidth > 10000 ||
+    screenHeight < 240 ||
+    screenHeight > 10000
+  ) {
+    return null;
+  }
+  const sw = Math.round(screenWidth);
+  const sh = Math.round(screenHeight);
+  const x = Math.max(0, Math.min(sw - 1, Math.round((normX / 1000) * (sw - 1))));
+  const y = Math.max(0, Math.min(sh - 1, Math.round((normY / 1000) * (sh - 1))));
+  return { x, y, screenWidth: sw, screenHeight: sh };
+}
+
+export interface OverlayAnnotationLike {
+  id: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  label: string;
+  kind: "circle" | "box" | "arrow";
+  color: string;
+  durationMs: number;
+  createdAt: number;
+}
+
+export function groundingBoxToOverlayAnnotation(
+  box: NormalizedGroundingBox,
+  opts?: { id?: string; color?: string; durationMs?: number; now?: number },
+): OverlayAnnotationLike | null {
+  if (!isValidNormalizedCoord(box.x) || !isValidNormalizedCoord(box.y)) {
+    return null;
+  }
+  const rawW = box.w ?? 80;
+  const rawH = box.h ?? 80;
+  if (
+    typeof rawW !== "number" ||
+    typeof rawH !== "number" ||
+    !Number.isFinite(rawW) ||
+    !Number.isFinite(rawH) ||
+    rawW <= 0 ||
+    rawW > 1000 ||
+    rawH <= 0 ||
+    rawH > 1000
+  ) {
+    return null;
+  }
+  const x = Math.max(0, Math.min(0.999, box.x / 1000));
+  const y = Math.max(0, Math.min(0.999, box.y / 1000));
+  const w = Math.max(0.001, Math.min(1 - x, rawW / 1000));
+  const h = Math.max(0.001, Math.min(1 - y, rawH / 1000));
+  const now = opts?.now ?? Date.now();
+  const kind = box.kind === "circle" || box.kind === "arrow" ? box.kind : "box";
+  const label = (box.label || "Target")
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 80);
+  return {
+    id: opts?.id || `ground-${now}`,
+    x,
+    y,
+    w,
+    h,
+    label: label || "Target",
+    kind,
+    color: opts?.color && /^#[0-9a-fA-F]{3,8}$/.test(opts.color) ? opts.color : "#34e1a1",
+    durationMs: Math.max(1000, Math.min(30000, Math.round(opts?.durationMs ?? 4000))),
+    createdAt: now,
+  };
+}
+
+const HIGH_RISK_ACTION_RE =
+  /\b(rm\s+-rf|rm\s+-r|delete\s+(?:the\s+|this\s+|all\s+)?(?:file|folder|directory|message|email|record|data|account|it)|remove\s+(?:the\s+|this\s+|all\s+)?(?:file|folder|directory|app|package)s?|erase\s+|empty\s+trash|trash\s+(?:the\s+|this\s+)?|wipe\s+(?:disk|drive|my|all)|format\s+(?:usb|disk|drive|partition)|shutdown|reboot|poweroff|send\s+(?:the\s+|this\s+|a\s+)?(?:email|mail|message|reply|dm|text|it)|(?:hit|press|click)\s+send|email\s+\w+|submit\s+(?:the\s+|this\s+)?(?:form|order|payment|application|it)|purchase\b|buy\s+|checkout|place\s+(?:the\s+)?order|pay\s+(?:now|for|with|the\s+)|complete\s+(?:the\s+)?payment|confirm\s+(?:the\s+)?(?:payment|order|purchase|delete|send)|wire\s+\$?\d|transfer\s+(?:money|funds)|overwrite\b|replace\s+(?:the\s+)?file|run\s+(?:shell|bash|sudo|command|this\s+script)|execute\s+(?:bash|shell|script|command)|sudo\s+|chmod\s+|curl\b[^|\n]*\|\s*(?:ba)?sh|git\s+push\s+--force|git\s+reset\s+--hard|apt\s+(?:install|remove|purge)|dpkg\s+-i|killall\b|drop\s+table|truncate\s+)\b/i;
+
+export function isHighRiskActionPhrase(text: string): boolean {
+  if (!text || typeof text !== "string") return false;
+  return HIGH_RISK_ACTION_RE.test(text);
+}
+

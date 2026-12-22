@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import socket
 import tempfile
@@ -1044,6 +1045,380 @@ class TestUltronLinuxAgent(unittest.TestCase):
         self.assertEqual(c_cr, 200)
         self.assertEqual(d_cr["text"], "copied hello")
 
+    def test_vision_capture_with_and_without_tesseract_and_missing_tools(self) -> None:
+        # 1. Successful capture + active window + OCR via tesseract (and temp file unlinked)
+        created_tmp: list[Path] = []
+
+        def fake_capture(mode: str = "full", max_width: int = 1024) -> Path:
+            fd, name = tempfile.mkstemp(prefix="ultron_test_cap_", suffix=".png")
+            os.close(fd)
+            p = Path(name)
+            p.write_bytes(b"\x89PNG\r\n\x1a\nfakeframe")
+            os.chmod(p, 0o600)
+            created_tmp.append(p)
+            return p
+
+        with mock.patch("ultron_linux_agent.shutil.which", side_effect=lambda n: f"/usr/bin/{n}" if n in ("tesseract", "xdotool") else None):
+            with mock.patch.object(self.state, "_capture_temp_png", side_effect=fake_capture):
+                with mock.patch.object(
+                    self.state,
+                    "run_cmd",
+                    side_effect=[
+                        (0, "VS Code — main.py\n", ""),
+                        (0, "TypeError: cannot read properties\n", ""),
+                    ],
+                ):
+                    code, data = self._request("/vision/capture?image=1&ocr=1", token=self.token)
+
+        self.assertEqual(code, 200)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["active_window"], "VS Code — main.py")
+        self.assertTrue(data["ocr_available"])
+        self.assertIn("TypeError: cannot read properties", data["ocr_text"])
+        self.assertTrue(data["imageDataUrl"].startswith("data:image/png;base64,"))
+        self.assertTrue(all(not p.exists() for p in created_tmp))
+
+        # 2. Graceful degradation when tesseract binary is absent
+        with mock.patch("ultron_linux_agent.shutil.which", return_value=None):
+            with mock.patch.object(self.state, "_capture_temp_png", side_effect=fake_capture):
+                code2, data2 = self._request(
+                    "/vision/capture",
+                    method="POST",
+                    body={"mode": "window", "include_ocr": True, "include_image": False},
+                    token=self.token,
+                )
+
+        self.assertEqual(code2, 200)
+        self.assertTrue(data2["ok"])
+        self.assertFalse(data2["ocr_available"])
+        self.assertEqual(data2["ocr_text"], "")
+        self.assertNotIn("imageDataUrl", data2)
+        self.assertTrue(all(not p.exists() for p in created_tmp))
+
+        # 3. Missing screen-capture binaries returns structured 422 error without crashing server
+        with mock.patch("ultron_linux_agent.shutil.which", return_value=None):
+            code3, data3 = self._request("/vision/capture", token=self.token)
+        self.assertEqual(code3, 422)
+        self.assertFalse(data3["ok"])
+        self.assertIn("screen-capture backend", data3["error"].lower())
+
+    def test_open_url_valid_youtube_and_rejects_unsafe_urls(self) -> None:
+        yt_url = "https://www.youtube.com/results?search_query=aeroplane%20from%20scene"
+        with mock.patch("ultron_linux_agent.shutil.which", side_effect=lambda n: "/usr/bin/xdg-open" if n == "xdg-open" else None):
+            with mock.patch("ultron_linux_agent.subprocess.Popen") as popen_mock:
+                code, data = self._request(
+                    "/v1/execute",
+                    method="POST",
+                    body={"tool": "open_url", "args": {"url": yt_url, "query": "aeroplane from scene", "service": "youtube"}},
+                    token=self.token,
+                )
+        self.assertEqual(code, 200)
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["verified"])
+        self.assertEqual(data["url"], yt_url)
+        popen_mock.assert_called_once()
+        argv = popen_mock.call_args[0][0]
+        self.assertEqual(argv, ["/usr/bin/xdg-open", yt_url])
+        self.assertEqual(popen_mock.call_args[1].get("shell"), False)
+
+        for bad_url in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://www.youtube.com/results?q=test;rm+-rf",
+            "https://youtube.com/watch?v=abc def",
+            "",
+        ]:
+            c_bad, _ = self._request(
+                "/v1/execute",
+                method="POST",
+                body={"tool": "open_url", "args": {"url": bad_url}},
+                token=self.token,
+            )
+            self.assertEqual(c_bad, 400, f"Expected 400 for unsafe URL: {bad_url!r}")
+
+    def test_open_url_site_alias_bare_domain_and_youtube_autoplay(self) -> None:
+        with mock.patch("ultron_linux_agent.shutil.which", side_effect=lambda n: "/usr/bin/xdg-open" if n == "xdg-open" else None):
+            with mock.patch("ultron_linux_agent.subprocess.Popen") as popen_mock:
+                c_gh, d_gh = self._request(
+                    "/v1/execute",
+                    method="POST",
+                    body={"tool": "open_url", "args": {"url": "github"}},
+                    token=self.token,
+                )
+                c_dom, d_dom = self._request(
+                    "/v1/execute",
+                    method="POST",
+                    body={"tool": "open_url", "args": {"url": "github.com"}},
+                    token=self.token,
+                )
+        self.assertEqual(c_gh, 200)
+        self.assertEqual(d_gh["url"], "https://github.com")
+        self.assertEqual(c_dom, 200)
+        self.assertEqual(d_dom["url"], "https://github.com")
+        for call in popen_mock.call_args_list:
+            self.assertEqual(call[1].get("shell"), False)
+            self.assertEqual(call[1].get("start_new_session"), True)
+
+        # YouTube autoplay resolves direct video ID when urlopen returns search HTML
+        fake_html = b'{"videoId":"dQw4w9WgXcQ","title":{"runs":[{"text":"Test"}]}}'
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def read(self, _n=-1):
+                return fake_html
+
+        with mock.patch("ultron_linux_agent.urlopen", return_value=_FakeResp()):
+            with mock.patch("ultron_linux_agent.shutil.which", side_effect=lambda n: "/usr/bin/xdg-open" if n == "xdg-open" else None):
+                with mock.patch("ultron_linux_agent.subprocess.Popen") as popen_mock:
+                    c_yt, d_yt = self._request(
+                        "/v1/execute",
+                        method="POST",
+                        body={
+                            "tool": "open_url",
+                            "args": {
+                                "url": "https://www.youtube.com/results?search_query=aeroplane%20from%20scene",
+                                "query": "aeroplane from scene",
+                                "service": "youtube",
+                                "autoplay": True,
+                            },
+                        },
+                        token=self.token,
+                    )
+        self.assertEqual(c_yt, 200)
+        self.assertEqual(d_yt["url"], "https://www.youtube.com/watch?v=dQw4w9WgXcQ&autoplay=1")
+        popen_mock.assert_called_once()
+        self.assertEqual(popen_mock.call_args[0][0], ["/usr/bin/xdg-open", "https://www.youtube.com/watch?v=dQw4w9WgXcQ&autoplay=1"])
+
+    def test_open_application_desktop_lookup_binary_fallback_and_real_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            desktop_dir = Path(tmpdir)
+            (desktop_dir / "org.gnome.Calculator.desktop").write_text(
+                "[Desktop Entry]\nName=Calculator\nExec=gnome-calculator\n",
+                encoding="utf-8",
+            )
+            with mock.patch("ultron_linux_agent.DESKTOP_SEARCH_DIRS", (desktop_dir,)):
+                with mock.patch("ultron_linux_agent.shutil.which", side_effect=lambda n: "/usr/bin/gtk-launch" if n == "gtk-launch" else None):
+                    with mock.patch("ultron_linux_agent.subprocess.Popen") as popen_mock:
+                        code, data = self._request(
+                            "/v1/execute",
+                            method="POST",
+                            body={"tool": "open_application", "args": {"app": "calculator"}},
+                            token=self.token,
+                        )
+                self.assertEqual(code, 200)
+                self.assertTrue(data["ok"])
+                self.assertEqual(data["desktop_id"], "org.gnome.Calculator")
+                popen_mock.assert_called_once()
+                self.assertEqual(popen_mock.call_args[0][0], ["gtk-launch", "org.gnome.Calculator"])
+                self.assertEqual(popen_mock.call_args[1].get("start_new_session"), True)
+
+                # Nonexistent app MUST return error even when gtk-launch exists on PATH
+                with mock.patch("ultron_linux_agent.shutil.which", side_effect=lambda n: "/usr/bin/gtk-launch" if n == "gtk-launch" else None):
+                    with mock.patch("ultron_linux_agent.subprocess.Popen") as popen_mock2:
+                        c_miss, d_miss = self._request(
+                            "/v1/execute",
+                            method="POST",
+                            body={"tool": "open_application", "args": {"app": "definitely-not-installed-app-xyz"}},
+                            token=self.token,
+                        )
+                self.assertGreaterEqual(c_miss, 400)
+                self.assertFalse(d_miss["ok"])
+                popen_mock2.assert_not_called()
+
+    def test_normalized_coords_grounding_and_validation(self) -> None:
+        px, py, meta = self.state.map_normalized_coords(500, 500, width=1920, height=1080)
+        self.assertEqual((px, py), (960, 540))
+        self.assertEqual(meta["screen"]["width"], 1920)
+        self.assertEqual(meta["screen"]["height"], 1080)
+
+        px0, py0, _ = self.state.map_normalized_coords(0, 0, width=2560, height=1440)
+        self.assertEqual((px0, py0), (0, 0))
+        pxm, pym, _ = self.state.map_normalized_coords(1000, 1000, width=2560, height=1440)
+        self.assertEqual((pxm, pym), (2559, 1439))
+
+        for bad_x, bad_y in [(-1, 10), (1001, 10), (float("nan"), 10), (True, 10)]:
+            with self.assertRaises(ValueError):
+                self.state.map_normalized_coords(bad_x, bad_y, width=1920, height=1080)
+
+        code, data = self._request(
+            "/v1/ground",
+            method="POST",
+            body={"x": 250, "y": 500, "w": 100, "h": 80, "label": "Search Bar", "screen_width": 1920, "screen_height": 1080},
+            token=self.token,
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["annotation"]["x"], 0.25)
+        self.assertEqual(data["annotation"]["y"], 0.5)
+        self.assertEqual(data["annotation"]["label"], "Search Bar")
+
+    def test_pacing_modes_and_frame_buffer_verification(self) -> None:
+        c1, d1 = self._request("/v1/pacing", method="POST", body={"mode": "deliberate"}, token=self.token)
+        self.assertEqual(c1, 200)
+        self.assertEqual(d1["mode"], "deliberate")
+        self.assertEqual(d1["profile"]["capture_fps"], 0.5)
+
+        c2, d2 = self._request("/v1/pacing", method="POST", body={"mode": "fast"}, token=self.token)
+        self.assertEqual(c2, 200)
+        self.assertEqual(d2["mode"], "high_speed")
+        self.assertEqual(d2["profile"]["capture_fps"], 3.0)
+
+        c_bad, _ = self._request("/v1/pacing", method="POST", body={"mode": "invalid"}, token=self.token)
+        self.assertEqual(c_bad, 400)
+
+        # Ring buffer stays capped at maxlen=8
+        for i in range(12):
+            self.state._append_frame_record(f"frame-{i}".encode("utf-8"), active_window="Firefox")
+        cb, db = self._request("/v1/vision/buffer", token=self.token)
+        self.assertEqual(cb, 200)
+        self.assertEqual(db["buffer_size"], 8)
+        self.assertEqual(db["frames"][0]["seq"], 5)
+
+        # Closed-loop verify_frame_change detects hash change & cleans up temp file
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_png = Path(tmpdir) / "post.png"
+            temp_png.write_bytes(b"new-frame-bytes")
+            with mock.patch.object(self.state, "_capture_temp_png", return_value=temp_png):
+                res = self.state.verify_frame_change("old-hash", max_retries=1, delay_s=0.0)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["changed"])
+            self.assertFalse(temp_png.exists())
+
+    def test_drag_and_drop_normalized_via_ydotool(self) -> None:
+        tmp_bin, bin_dir, log_file, _ = self._setup_fake_ydotool()
+        try:
+            env_patch = {
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "XDG_SESSION_TYPE": "wayland",
+                "FAKE_YDOTOOL_LOG": str(log_file),
+            }
+            with mock.patch.dict(os.environ, env_patch, clear=False), mock.patch.object(
+                self.state, "get_screen_resolution", return_value=(1920, 1080, "1920x1080")
+            ):
+                code, data = self._request(
+                    "/v1/execute",
+                    method="POST",
+                    body={
+                        "tool": "drag_and_drop",
+                        "args": {"from_x": 0, "from_y": 500, "to_x": 500, "to_y": 500, "normalized": True, "label": "Slider"},
+                    },
+                    token=self.token,
+                )
+            self.assertEqual(code, 200)
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["from"], {"x": 0, "y": 540})
+            self.assertEqual(data["to"], {"x": 960, "y": 540})
+            argvs = [e["argv"] for e in self._read_fake_log(log_file)]
+            self.assertIn(["mousemove", "--absolute", "-x", "0", "-y", "540"], argvs)
+            self.assertIn(["click", "0x40"], argvs)
+            self.assertIn(["mousemove", "--absolute", "-x", "960", "-y", "540"], argvs)
+            self.assertIn(["click", "0x80"], argvs)
+        finally:
+            tmp_bin.cleanup()
+
+    def test_kill_switch_double_esc_and_physical_mouse_abort(self) -> None:
+        # Single Escape does not trigger
+        r1 = self.state.register_escape_press(ts=10.0)
+        self.assertFalse(r1["triggered"])
+        # Second Escape within 600ms triggers kill switch
+        r2 = self.state.register_escape_press(ts=10.35)
+        self.assertTrue(r2["triggered"])
+        self.assertEqual(r2["source"], "double_esc")
+
+        # Far-apart Escape presses do not trigger
+        r3 = self.state.register_escape_press(ts=20.0)
+        r4 = self.state.register_escape_press(ts=21.0)
+        self.assertFalse(r3["triggered"])
+        self.assertFalse(r4["triggered"])
+
+        # Physical mouse movement beyond threshold triggers abort
+        with self.state.lock:
+            self.state._last_agent_pointer = (500, 500)
+            self.state._last_agent_pointer_ts = 30.0
+        m_small = self.state.check_physical_mouse_abort(510, 510, threshold_px=65.0, ts=30.5)
+        self.assertFalse(m_small["triggered"])
+        m_big = self.state.check_physical_mouse_abort(700, 500, threshold_px=65.0, ts=30.6)
+        self.assertTrue(m_big["triggered"])
+        self.assertEqual(m_big["source"], "physical_mouse")
+
+        # /v1/abort-signal endpoint works
+        code, data = self._request(
+            "/v1/abort-signal",
+            method="POST",
+            body={"signal": "barge_in", "reason": "User spoke stop"},
+            token=self.token,
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue(data["triggered"])
+        self.assertEqual(data["source"], "barge_in")
+
+    def test_security_audit_poc_bounds_caps_and_abort_cleanup(self) -> None:
+        # 1. Invalid threshold_px values must return 400 (never silently coerce or DoS)
+        for bad_thresh in (-5, 0, True, "abc", float("nan"), 99999):
+            if isinstance(bad_thresh, float) and math.isnan(bad_thresh):
+                with self.assertRaises(ValueError):
+                    self.state.check_physical_mouse_abort(500, 500, threshold_px=bad_thresh)
+                continue
+            code, data = self._request(
+                "/v1/abort-signal",
+                method="POST",
+                body={"signal": "physical_mouse", "x": 500, "y": 500, "threshold_px": bad_thresh},
+                token=self.token,
+            )
+            self.assertEqual(code, 400, f"Expected 400 for threshold_px={bad_thresh!r}, got {code}: {data}")
+
+        # 2. Grounding at (1000, 1000) stays strictly within 0..1 overlay frame
+        cg, dg = self._request(
+            "/v1/ground",
+            method="POST",
+            body={"x": 1000, "y": 1000, "w": 80, "h": 80, "label": "Corner", "screen_width": 1920, "screen_height": 1080},
+            token=self.token,
+        )
+        self.assertEqual(cg, 200)
+        ann = dg["annotation"]
+        self.assertLessEqual(ann["x"] + ann["w"], 1.0000001)
+        self.assertLessEqual(ann["y"] + ann["h"], 1.0000001)
+
+        # 3. Oversized frame is not buffered in RAM, and stop_all clears buffer bytes
+        oversized = b"x" * (4 * 1024 * 1024 + 16)
+        meta_big = self.state._append_frame_record(oversized, active_window="4K Display")
+        self.assertFalse(meta_big["image_buffered"])
+        self.state._append_frame_record(b"small-frame", active_window="Editor")
+        self.assertGreater(self.state._frame_buffer_bytes, 0)
+        self.state.stop_all("Privacy clear test", source="manual")
+        self.assertEqual(len(self.state.frame_buffer), 0)
+        self.assertEqual(self.state._frame_buffer_bytes, 0)
+
+        # 4. Mid-drag cancellation aborts before subsequent HID steps execute
+        step_calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], timeout: float = 10.0, input_text=None, env=None):
+            step_calls.append(cmd)
+            if len(step_calls) == 1:
+                self.state.stop_all("Mid-drag cancel", source="double_esc")
+            return 0, "", ""
+
+        tmp_bin, bin_dir, _, _ = self._setup_fake_ydotool()
+        try:
+            env_patch = {"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}", "XDG_SESSION_TYPE": "wayland"}
+            with mock.patch.dict(os.environ, env_patch, clear=False), mock.patch.object(
+                self.state, "run_cmd", side_effect=fake_run
+            ):
+                with self.assertRaises(InterruptedError):
+                    self.state.execute_tool("drag_and_drop", {"from_x": 100, "from_y": 100, "to_x": 600, "to_y": 600})
+            self.assertEqual(len(step_calls), 1, "Queued drag steps must NOT run after emergency stop!")
+        finally:
+            tmp_bin.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+

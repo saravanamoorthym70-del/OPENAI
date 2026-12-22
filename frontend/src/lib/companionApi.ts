@@ -122,6 +122,7 @@ export interface AllowlistedToolInfo {
 
 export interface CompanionStatus {
   mode: 'hybrid' | 'browser-only' | 'offline-ollama';
+  activeProvider?: string;
   interruptGeneration: number;
   activeStreams: number;
   pendingApprovals: number;
@@ -133,6 +134,13 @@ export interface CompanionStatus {
     visionModel: string;
     transcribeModel: string;
     ttsModel: string;
+  };
+  nvidia?: {
+    configured: boolean;
+    activeKeySlot: string;
+    defaultModel: string;
+    primaryConfigured?: boolean;
+    secondaryConfigured?: boolean;
   };
   ollama: {
     reachable: boolean;

@@ -1,0 +1,89 @@
+{
+  "package": "ultron_visual_os_migration",
+  "version": "1.0.0",
+  "target_os": "Ubuntu 26.04.1 LTS (GNOME Wayland)",
+  "protected_paths": [
+    "src/ultron/",
+    "src/ultron/server/linux_desktop_control.py",
+    "scripts/start-ultron-linux.sh",
+    "openultron-ydotoold.service",
+    ".env"
+  ],
+  "files": [
+    {
+      "path": "HOST_VALIDATION.md",
+      "sha256": "c4f75ebc8e506d2cff073321b0bd31e24f5fe432a7996d4f890edc4e6e072ed3",
+      "size": 1971
+    },
+    {
+      "path": "INSTALL.md",
+      "sha256": "d48386d0234e465c117723f04dcac8f751235d3d2218e1cd1a1d32ddccd67100",
+      "size": 901
+    },
+    {
+      "path": "README.md",
+      "sha256": "c09c1d21c091b31dc03257ff9ac9039aaac83ea54f5519b40c05b5ed92e61811",
+      "size": 1035
+    },
+    {
+      "path": "ROLLBACK.md",
+      "sha256": "6c91024829e62aa80ed61a58eeb9b57c1bf760fee6de7a1c7997d0bcaa58ef99",
+      "size": 1215
+    },
+    {
+      "path": "SECURITY_AUDIT.md",
+      "sha256": "3bc6881636ae149b6d42202e28125523452055e4d3973e6ad682208030ac7aac",
+      "size": 3373
+    },
+    {
+      "path": "files/local_agent/ultron_linux_agent.py",
+      "sha256": "3ad78039c4ef9859e34990f6cdb70e8fa62eeb2825430ce72ebafefb7220dfa2",
+      "size": 177428
+    },
+    {
+      "path": "files/server/intentRouter.ts",
+      "sha256": "f664de11a77c8411c03f2b0cbfe2e64239a9d3bffbd02f838c75f2ae2f4ffef7",
+      "size": 33164
+    },
+    {
+      "path": "files/server/safety.ts",
+      "sha256": "9dd25639d6b4f7f9bb462dc0ed2ffb1278d1bd0b1805dbf278fd1184e7c7b48b",
+      "size": 51642
+    },
+    {
+      "path": "files/server/skydiveRouter.ts",
+      "sha256": "b94e1590d95b3492af6533393f6c8e486bbd56892b96b541774d6005c99fe3c7",
+      "size": 33589
+    },
+    {
+      "path": "install.sh",
+      "sha256": "8e9e63a1a48844f53c6ed3953910726b4368a36d9aab683085487ecc050cb7a4",
+      "size": 4850
+    },
+    {
+      "path": "preflight.sh",
+      "sha256": "be979f66cb2ab5fbb0eee88f66c33bab89bcef9ff366aafb1bb75f174afc245d",
+      "size": 2970
+    },
+    {
+      "path": "rollback.sh",
+      "sha256": "4a5810315cf6962bde4100075d05c83306f0a429436b0099a6ce6f14636dff9e",
+      "size": 2228
+    },
+    {
+      "path": "tests/local_agent/test_agent.py",
+      "sha256": "1f1cf0f7a9460368cdf718fa8211515f2d5f5515d7e508e5f2ba29e2a727abc4",
+      "size": 66191
+    },
+    {
+      "path": "tests/server/skydiveRouter.test.ts",
+      "sha256": "f2a83a869f507d7c5e6044efef384e278ef158b9facd6f626a15e8978ceec558",
+      "size": 29848
+    },
+    {
+      "path": "verify.sh",
+      "sha256": "15d1e63bc4abc09cad6e16af10789b15cb8da8428af6c7d341c1d2f872092441",
+      "size": 1950
+    }
+  ]
+}

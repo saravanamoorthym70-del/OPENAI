@@ -415,7 +415,14 @@ export function UltronPage() {
     let stopped = false;
     const load = () => fetchUltronProviderStatus()
       .then((status) => { if (!stopped) setProviderStatus(status); })
-      .catch(() => { if (!stopped) setProviderStatus(null); });
+      .catch(() => {
+        if (!stopped) {
+          setProviderStatus({
+            cloud: { name: 'Cloud AI', model: 'unavailable', available: false },
+            local: { name: 'Ollama', available: false, models: [], configured_model: '', model_ready: false },
+          });
+        }
+      });
     const loadSpeech = () => fetch('/v1/speech/health', { headers: authHeaders() })
       .then((r) => r.ok ? r.json() : null)
       .then((status) => { if (!stopped) setSpeechBackend(status); })
@@ -1206,20 +1213,7 @@ export function UltronPage() {
               setActiveAgent(ev.stage === 'completed' || ev.stage === 'cancelled' || ev.stage === 'failed' ? null : ev.agent);
             } else if (ev.type === 'step') {
               setActiveAgent(ev.stage === 'completed' || ev.stage === 'cancelled' || ev.stage === 'failed' ? null : ev.agent);
-              const stepLine: Line = {
-                role: 'status',
-                meta: ev.agent,
-                text: ev.detail ? `${ev.label} — ${ev.detail}` : ev.label,
-              };
-              setLog((l) => (l.length > 0 ? [...l.slice(0, -1), stepLine, l[l.length - 1]] : [stepLine]));
             } else if (ev.type === 'status') {
-              const statusLine: Line = {
-                role: 'status',
-                stage: ev.stage,
-                meta: ev.tool,
-                text: ev.detail ? `${ev.label} — ${ev.detail}` : ev.label,
-              };
-              setLog((l) => (l.length > 0 ? [...l.slice(0, -1), statusLine, l[l.length - 1]] : [statusLine]));
               if (ev.stage === 'failed' || ev.stage === 'local_agent_disconnected' || ev.stage === 'permission_required') {
                 desktopFailed = true;
                 if (ev.stage !== 'permission_required') orbBeat('errorAt');
@@ -1990,24 +1984,18 @@ export function UltronPage() {
             <h2>Transcript</h2><span aria-hidden>{folded.log ? '▸' : '▾'}</span>
           </button>
           <div ref={logRef} className="jv-log-body" aria-live="polite" hidden={folded.log}>
-            {!log.some((l) => l.role !== 'system') && <p className="jv-hint">Press Space or tap the core to speak continuously. Say “stop” to silence a reply while keeping the mic live, “stop listening” to stand down, or double-tap Escape to exit.</p>}
-            {log.map((l, i) => l.role !== 'system' && (
+            {!log.some((l) => l.role !== 'system' && l.role !== 'status') && <p className="jv-hint">Press Space or tap the core to speak continuously. Say “stop” to silence a reply while keeping the mic live, “stop listening” to stand down, or double-tap Escape to exit.</p>}
+            {log.map((l, i) => l.role !== 'system' && l.role !== 'status' && (
               <p
                 key={i}
-                className={
-                  l.role === 'status'
-                    ? `jv-line jv-exec-status jv-stage-${l.stage || 'progress'}`
-                    : `jv-line jv-${l.role}`
-                }
+                className={`jv-line jv-${l.role}`}
               >
                 <b>
                   {l.role === 'user'
                     ? 'You'
                     : l.role === 'ultron'
                       ? 'Ultron'
-                      : l.role === 'status'
-                        ? (l.meta ? `Desktop · ${l.meta}` : 'Desktop Status')
-                        : 'System'}
+                      : 'System'}
                 </b>
                 {l.text || <span className="jv-dots" aria-label="thinking">···</span>}
                 {l.sources && l.sources.length > 0 && (
@@ -2064,12 +2052,12 @@ export function UltronPage() {
             <dd>{settings.aiMode === 'local'
               ? `Offline · ${providerStatus?.local.configured_model || 'Ollama'}`
               : settings.aiMode === 'auto'
-                ? `Automatic · cloud + ${providerStatus?.local.model_ready ? providerStatus.local.configured_model : 'local model missing'}`
+                ? `Automatic · ${providerStatus?.cloud.available ? providerStatus.cloud.name : 'local'} + ${providerStatus?.local.model_ready ? providerStatus.local.configured_model : 'local model missing'}`
                 : providerStatus
                   ? providerStatus.cloud.available
-                    ? `OmniRoute · ${providerStatus.cloud.model}`
-                    : 'OmniRoute · unavailable'
-                  : 'OmniRoute · checking'}</dd>
+                    ? `${providerStatus.cloud.name} · ${providerStatus.cloud.model}`
+                    : `${providerStatus.cloud.name === 'Unconfigured' ? 'Cloud AI' : providerStatus.cloud.name} · unavailable`
+                  : 'Cloud AI · checking'}</dd>
             <dt>Local model</dt>
             <dd>{providerStatus?.local.available
               ? `Ollama · ${providerStatus.local.models.length} model${providerStatus.local.models.length === 1 ? '' : 's'} ready`
