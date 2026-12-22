@@ -20,6 +20,7 @@ import hashlib
 import hmac
 import importlib.util
 import json
+import math
 import os
 import platform
 import re
@@ -30,6 +31,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections import deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -102,6 +104,7 @@ ALLOWED_TOOLS = {
     "clipboard_read",
     "clipboard_write",
     "open_url",
+    "drag_and_drop",
 }
 
 PROTECTED_PROCESS_NAMES = {
@@ -244,11 +247,65 @@ BARE_DOMAIN_RE = re.compile(
 YOUTUBE_VIDEO_ID_RE = re.compile(r'"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"')
 
 ACTION_SPEED_PROFILES: dict[str, dict[str, Any]] = {
-    "slow": {"move_delay_s": 0.18, "click_delay_s": 0.15, "key_delay_ms": 40},
-    "balanced": {"move_delay_s": 0.06, "click_delay_s": 0.05, "key_delay_ms": 12},
-    "fast": {"move_delay_s": 0.01, "click_delay_s": 0.01, "key_delay_ms": 4},
+    "deliberate": {
+        "capture_fps": 0.5,
+        "frame_interval_s": 2.0,
+        "move_delay_s": 0.18,
+        "click_delay_s": 0.15,
+        "key_delay_ms": 40,
+        "verify_delay_s": 0.35,
+        "verify_retries": 3,
+    },
+    "slow": {
+        "capture_fps": 0.5,
+        "frame_interval_s": 2.0,
+        "move_delay_s": 0.18,
+        "click_delay_s": 0.15,
+        "key_delay_ms": 40,
+        "verify_delay_s": 0.35,
+        "verify_retries": 3,
+    },
+    "balanced": {
+        "capture_fps": 1.5,
+        "frame_interval_s": 0.67,
+        "move_delay_s": 0.06,
+        "click_delay_s": 0.05,
+        "key_delay_ms": 12,
+        "verify_delay_s": 0.2,
+        "verify_retries": 2,
+    },
+    "high_speed": {
+        "capture_fps": 3.0,
+        "frame_interval_s": 0.33,
+        "move_delay_s": 0.01,
+        "click_delay_s": 0.01,
+        "key_delay_ms": 4,
+        "verify_delay_s": 0.1,
+        "verify_retries": 2,
+    },
+    "fast": {
+        "capture_fps": 3.0,
+        "frame_interval_s": 0.33,
+        "move_delay_s": 0.01,
+        "click_delay_s": 0.01,
+        "key_delay_ms": 4,
+        "verify_delay_s": 0.1,
+        "verify_retries": 2,
+    },
+}
+PACING_MODE_ALIASES: dict[str, str] = {
+    "deliberate": "deliberate",
+    "slow": "deliberate",
+    "balanced": "balanced",
+    "normal": "balanced",
+    "high_speed": "high_speed",
+    "high-speed": "high_speed",
+    "fast": "high_speed",
 }
 MAX_READ_FILE_BYTES = 65_536
+MAX_BUFFERED_FRAME_BYTES = 4 * 1024 * 1024
+MAX_FRAME_BUFFER_TOTAL_BYTES = 16 * 1024 * 1024
+ALLOWED_ABORT_SIGNALS = {"double_esc", "physical_mouse", "barge_in", "manual", "api_stop"}
 
 DEFAULT_YDOTOOL_SOCKET = "/run/openultron-ydotoold/1000.sock"
 DEFAULT_PAIRING_CONFIG_PATH = Path.home() / ".config" / "ultron" / "agent-pairing.json"
@@ -385,13 +442,48 @@ class AgentState:
         self.cached_ocr_text: str = ""
         self.held_keys_released_count = 0
         self.wake_word = WakeWordEngine()
+        # Real-time perception ring buffer & decoupled stream state
+        self.frame_buffer: deque[dict[str, Any]] = deque(maxlen=8)
+        self._frame_buffer_bytes = 0
+        self.frame_seq = 0
+        self.frame_stream_active = False
+        self._frame_stream_id = 0
+        self._frame_stream_thread: threading.Thread | None = None
+        self._frame_stream_stop = threading.Event()
+        self._cancel_event = threading.Event()
+        # Grounding overlay hook & kill-switch state
+        self.last_highlight: dict[str, Any] | None = None
+        self.last_abort_signal: dict[str, Any] | None = None
+        self._last_escape_ts = 0.0
+        self._escape_double_tap_window_s = 0.6
+        self._last_agent_pointer: tuple[int, int] | None = None
+        self._last_agent_pointer_ts = 0.0
+        self._queued_hid_actions: deque[str] = deque(maxlen=32)
 
     def _resolve_action_speed(self) -> str:
+        current = getattr(self, "action_speed", None)
+        if isinstance(current, str) and current in ACTION_SPEED_PROFILES:
+            return current
         raw = os.environ.get("ULTRON_ACTION_SPEED", "balanced").strip().lower()
         return raw if raw in ACTION_SPEED_PROFILES else "balanced"
 
     def _action_speed_profile(self) -> dict[str, Any]:
         return ACTION_SPEED_PROFILES.get(self._resolve_action_speed(), ACTION_SPEED_PROFILES["balanced"])
+
+    def set_pacing_mode(self, mode: str) -> dict[str, Any]:
+        raw = str(mode or "").strip().lower()
+        if raw not in PACING_MODE_ALIASES:
+            raise ValueError("pacing mode must be one of: deliberate, balanced, high_speed (or aliases slow, fast).")
+        canonical = PACING_MODE_ALIASES[raw]
+        with self.lock:
+            self.action_speed = canonical
+        profile = dict(ACTION_SPEED_PROFILES[canonical])
+        return {
+            "ok": True,
+            "mode": canonical,
+            "requested": raw,
+            "profile": profile,
+        }
 
     def _resolve_ydotool_socket(self, explicit: str | None = None) -> str:
         uid = os.getuid() if hasattr(os, "getuid") else 1000
@@ -560,8 +652,8 @@ class AgentState:
             return has_ydotool
         return has_ydotool and not has_xdotool
 
-    def _get_screen_center(self) -> tuple[int, int, str]:
-        """Resolve screen center using xrandr/wlr-randr when available, else standard 1920x1080 center."""
+    def get_screen_resolution(self) -> tuple[int, int, str]:
+        """Resolve active monitor pixel dimensions via xrandr/wlr-randr, else 1920x1080 fallback."""
         for cmd in (["xrandr", "--current"], ["wlr-randr"]):
             if shutil.which(cmd[0]):
                 try:
@@ -573,10 +665,365 @@ class AgentState:
                         if m:
                             w, h = int(m.group(1)), int(m.group(2))
                             if 320 <= w <= 10000 and 240 <= h <= 10000:
-                                return w // 2, h // 2, f"{w}x{h} ({cmd[0]})"
+                                return w, h, f"{w}x{h} ({cmd[0]})"
                 except Exception:
                     pass
-        return 960, 540, "1920x1080 (default)"
+        return 1920, 1080, "1920x1080 (default)"
+
+    def _get_screen_center(self) -> tuple[int, int, str]:
+        """Resolve screen center using xrandr/wlr-randr when available, else standard 1920x1080 center."""
+        w, h, source = self.get_screen_resolution()
+        return w // 2, h // 2, source
+
+    def map_normalized_coords(
+        self,
+        norm_x: Any,
+        norm_y: Any,
+        width: int | None = None,
+        height: int | None = None,
+    ) -> tuple[int, int, dict[str, Any]]:
+        """Map normalized (0..1000, 0..1000) coordinates to clamped active monitor pixel coordinates."""
+        if (
+            isinstance(norm_x, bool)
+            or isinstance(norm_y, bool)
+            or not isinstance(norm_x, (int, float))
+            or not isinstance(norm_y, (int, float))
+            or not math.isfinite(norm_x)
+            or not math.isfinite(norm_y)
+            or not (0.0 <= float(norm_x) <= 1000.0 and 0.0 <= float(norm_y) <= 1000.0)
+        ):
+            raise ValueError("Normalized coordinates x and y must be finite numbers within 0..1000.")
+        if width is None or height is None:
+            sw, sh, source = self.get_screen_resolution()
+        else:
+            if not (320 <= int(width) <= 10000 and 240 <= int(height) <= 10000):
+                raise ValueError("Screen dimensions must be within 320..10000 x 240..10000.")
+            sw, sh, source = int(width), int(height), f"{int(width)}x{int(height)} (explicit)"
+        px = max(0, min(sw - 1, int(round((float(norm_x) / 1000.0) * (sw - 1)))))
+        py = max(0, min(sh - 1, int(round((float(norm_y) / 1000.0) * (sh - 1)))))
+        return px, py, {
+            "normalized": {"x": float(norm_x), "y": float(norm_y)},
+            "pixel": {"x": px, "y": py},
+            "screen": {"width": sw, "height": sh, "source": source},
+        }
+
+    def record_grounding_highlight(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Validate a 0..1000 grounding point/box, map to pixels, and record an overlay highlight hook."""
+        nx = payload.get("x")
+        ny = payload.get("y")
+        nw = payload.get("w", 80)
+        nh = payload.get("h", 80)
+        if (
+            isinstance(nw, bool)
+            or isinstance(nh, bool)
+            or not isinstance(nw, (int, float))
+            or not isinstance(nh, (int, float))
+            or not math.isfinite(nw)
+            or not math.isfinite(nh)
+            or not (1.0 <= float(nw) <= 1000.0 and 1.0 <= float(nh) <= 1000.0)
+        ):
+            raise ValueError("Grounding box dimensions w and h must be finite numbers within 1..1000.")
+        raw_sw = payload.get("screen_width")
+        raw_sh = payload.get("screen_height")
+        explicit_w: int | None = None
+        explicit_h: int | None = None
+        if raw_sw is not None:
+            if isinstance(raw_sw, bool) or not isinstance(raw_sw, (int, float)) or not math.isfinite(raw_sw):
+                raise ValueError("screen_width must be a finite number.")
+            explicit_w = int(round(raw_sw))
+        if raw_sh is not None:
+            if isinstance(raw_sh, bool) or not isinstance(raw_sh, (int, float)) or not math.isfinite(raw_sh):
+                raise ValueError("screen_height must be a finite number.")
+            explicit_h = int(round(raw_sh))
+        px, py, mapped = self.map_normalized_coords(
+            nx,
+            ny,
+            width=explicit_w,
+            height=explicit_h,
+        )
+        raw_label = re.sub(r"[\x00-\x1f\x7f]+", " ", str(payload.get("label", "Target"))).strip()[:80]
+        raw_kind = str(payload.get("kind", "box")).strip().lower()
+        kind = raw_kind if raw_kind in ("circle", "box", "arrow") else "box"
+        ox = max(0.0, min(0.999, float(nx) / 1000.0))
+        oy = max(0.0, min(0.999, float(ny) / 1000.0))
+        ow = max(0.001, min(1.0 - ox, float(nw) / 1000.0))
+        oh = max(0.001, min(1.0 - oy, float(nh) / 1000.0))
+        sw = mapped["screen"]["width"]
+        sh = mapped["screen"]["height"]
+        record = {
+            "ok": True,
+            "normalized": {"x": float(nx), "y": float(ny), "w": float(nw), "h": float(nh)},
+            "pixel": {
+                "x": px,
+                "y": py,
+                "w": max(1, int(round(ow * sw))),
+                "h": max(1, int(round(oh * sh))),
+            },
+            "screen": mapped["screen"],
+            "annotation": {
+                "id": f"ground-{int(time.time() * 1000)}",
+                "x": ox,
+                "y": oy,
+                "w": ow,
+                "h": oh,
+                "label": redact_secrets(raw_label),
+                "kind": kind,
+                "color": "#34e1a1",
+                "durationMs": 4000,
+                "createdAt": int(time.time() * 1000),
+            },
+            "recorded_at": time.time(),
+        }
+        with self.lock:
+            self.last_highlight = record
+        return record
+
+    def _append_frame_record(self, raw: bytes, active_window: str | None = None) -> dict[str, Any]:
+        digest = hashlib.sha256(raw).hexdigest()
+        now = time.time()
+        buffered_bytes = raw if len(raw) <= MAX_BUFFERED_FRAME_BYTES else b""
+        with self.lock:
+            self.frame_seq += 1
+            entry = {
+                "seq": self.frame_seq,
+                "ts": now,
+                "sha256": digest,
+                "bytes_len": len(raw),
+                "image_buffered": bool(buffered_bytes),
+                "active_window": redact_secrets(active_window)[:160] if active_window else None,
+                "_bytes": buffered_bytes,
+            }
+            if len(self.frame_buffer) == self.frame_buffer.maxlen and self.frame_buffer:
+                dropped = self.frame_buffer.popleft()
+                self._frame_buffer_bytes = max(0, self._frame_buffer_bytes - len(dropped.get("_bytes", b"")))
+            while self.frame_buffer and (self._frame_buffer_bytes + len(buffered_bytes)) > MAX_FRAME_BUFFER_TOTAL_BYTES:
+                dropped = self.frame_buffer.popleft()
+                self._frame_buffer_bytes = max(0, self._frame_buffer_bytes - len(dropped.get("_bytes", b"")))
+            self.frame_buffer.append(entry)
+            self._frame_buffer_bytes += len(buffered_bytes)
+            self.last_frame_sha256 = digest
+            self.last_frame_ts = now
+            return {k: v for k, v in entry.items() if k != "_bytes"}
+
+    def get_frame_buffer_metadata(self, include_latest_image: bool = False) -> dict[str, Any]:
+        with self.lock:
+            entries = [{k: v for k, v in e.items() if k != "_bytes"} for e in self.frame_buffer]
+            raw_latest = self.frame_buffer[-1]["_bytes"] if (include_latest_image and self.frame_buffer) else b""
+            latest_bytes = raw_latest if raw_latest else None
+            active = self.frame_stream_active
+            buffered_total = self._frame_buffer_bytes
+            mode = self._resolve_action_speed()
+            profile = dict(ACTION_SPEED_PROFILES.get(mode, ACTION_SPEED_PROFILES["balanced"]))
+        out: dict[str, Any] = {
+            "ok": True,
+            "active": active,
+            "pacing_mode": mode,
+            "capture_fps": profile.get("capture_fps", 1.5),
+            "buffer_size": len(entries),
+            "buffer_capacity": self.frame_buffer.maxlen,
+            "buffer_bytes": buffered_total,
+            "buffer_bytes_cap": MAX_FRAME_BUFFER_TOTAL_BYTES,
+            "frames": entries,
+        }
+        if latest_bytes is not None:
+            out["latest_image_data_url"] = f"data:image/png;base64,{base64.b64encode(latest_bytes).decode('ascii')}"
+        return out
+
+    def start_frame_stream(self, mode: str = "full", pacing: str | None = None) -> dict[str, Any]:
+        if mode not in ("full", "window"):
+            raise ValueError("mode must be 'full' or 'window'.")
+        if pacing is not None:
+            self.set_pacing_mode(pacing)
+        with self.lock:
+            if self.frame_stream_active and self._frame_stream_thread and self._frame_stream_thread.is_alive():
+                return self.get_frame_buffer_metadata()
+            self._frame_stream_stop.clear()
+            self.frame_stream_active = True
+            self._frame_stream_id += 1
+            stream_id = self._frame_stream_id
+            start_gen = self.cancel_generation
+
+        def _loop() -> None:
+            while not self._frame_stream_stop.is_set():
+                with self.lock:
+                    if (
+                        self.cancel_generation != start_gen
+                        or not self.frame_stream_active
+                        or self._frame_stream_id != stream_id
+                    ):
+                        break
+                    interval = float(self._action_speed_profile().get("frame_interval_s", 0.67))
+                tmp_path: Path | None = None
+                try:
+                    tmp_path = self._capture_temp_png(mode=mode, max_width=1024)
+                    raw = tmp_path.read_bytes()
+                    win = self._get_active_window_title()
+                    with self.lock:
+                        still_valid = self.cancel_generation == start_gen and self._frame_stream_id == stream_id
+                    if still_valid:
+                        self._append_frame_record(raw, active_window=win)
+                except Exception:
+                    pass
+                finally:
+                    if tmp_path is not None:
+                        tmp_path.unlink(missing_ok=True)
+                self._frame_stream_stop.wait(timeout=max(0.15, interval))
+            with self.lock:
+                if self._frame_stream_id == stream_id:
+                    self.frame_stream_active = False
+
+        thread = threading.Thread(target=_loop, name="ultron-frame-stream", daemon=True)
+        with self.lock:
+            self._frame_stream_thread = thread
+        thread.start()
+        return self.get_frame_buffer_metadata()
+
+    def stop_frame_stream(self) -> bool:
+        self._frame_stream_stop.set()
+        with self.lock:
+            was_active = self.frame_stream_active
+            self.frame_stream_active = False
+        return was_active
+
+    def verify_frame_change(
+        self,
+        prev_sha256: str | None,
+        mode: str = "full",
+        max_retries: int | None = None,
+        delay_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Closed-loop post-action verification checking whether the screen frame hash changed."""
+        profile = self._action_speed_profile()
+        retries = int(profile.get("verify_retries", 2) if max_retries is None else max(0, min(5, max_retries)))
+        wait_s = float(profile.get("verify_delay_s", 0.2) if delay_s is None else max(0.0, min(2.0, delay_s)))
+        with self.lock:
+            start_gen = self.cancel_generation
+
+        last_digest = prev_sha256
+        for attempt in range(retries + 1):
+            with self.lock:
+                if self.cancel_generation != start_gen:
+                    return {
+                        "ok": False,
+                        "cancelled": True,
+                        "changed": False,
+                        "attempts": attempt,
+                        "prev_sha256": prev_sha256,
+                        "post_sha256": last_digest,
+                    }
+            if wait_s > 0:
+                self._wait_cancellable(wait_s, start_gen)
+                with self.lock:
+                    if self.cancel_generation != start_gen:
+                        return {
+                            "ok": False,
+                            "cancelled": True,
+                            "changed": False,
+                            "attempts": attempt,
+                            "prev_sha256": prev_sha256,
+                            "post_sha256": last_digest,
+                        }
+            tmp_path: Path | None = None
+            try:
+                tmp_path = self._capture_temp_png(mode=mode, max_width=1024)
+                raw = tmp_path.read_bytes()
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "changed": False,
+                    "attempts": attempt + 1,
+                    "prev_sha256": prev_sha256,
+                    "post_sha256": last_digest,
+                    "error": redact_secrets(str(exc)),
+                }
+            finally:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
+            rec = self._append_frame_record(raw, active_window=self._get_active_window_title())
+            last_digest = rec["sha256"]
+            if prev_sha256 is None or last_digest != prev_sha256:
+                return {
+                    "ok": True,
+                    "changed": True,
+                    "attempts": attempt + 1,
+                    "prev_sha256": prev_sha256,
+                    "post_sha256": last_digest,
+                }
+        return {
+            "ok": True,
+            "changed": False,
+            "attempts": retries + 1,
+            "prev_sha256": prev_sha256,
+            "post_sha256": last_digest,
+        }
+
+    def register_escape_press(self, ts: float | None = None) -> dict[str, Any]:
+        """Double-tap Escape within 600ms acts as an immediate hardware kill switch."""
+        now = time.monotonic() if ts is None else float(ts)
+        with self.lock:
+            prev = self._last_escape_ts
+            self._last_escape_ts = now
+            window = self._escape_double_tap_window_s
+        if prev > 0.0 and 0.0 <= (now - prev) <= window:
+            with self.lock:
+                self._last_escape_ts = 0.0
+            stopped = self.stop_all("Double-tap Escape kill switch", source="double_esc")
+            stopped["triggered"] = True
+            return stopped
+        return {"ok": True, "triggered": False, "source": "double_esc", "message": "First Escape recorded."}
+
+    def _wait_cancellable(self, seconds: float, start_gen: int) -> bool:
+        """Sleep up to `seconds` in short slices, returning False immediately if cancelled."""
+        deadline = time.monotonic() + max(0.0, seconds)
+        while True:
+            with self.lock:
+                if self.cancel_generation != start_gen:
+                    return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return True
+            self._cancel_event.wait(timeout=min(0.025, remaining))
+
+    def check_physical_mouse_abort(
+        self,
+        x: float,
+        y: float,
+        threshold_px: float = 65.0,
+        ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Abort active HID automation if the user physically moves the pointer beyond threshold."""
+        if (
+            isinstance(x, bool)
+            or isinstance(y, bool)
+            or not isinstance(x, (int, float))
+            or not isinstance(y, (int, float))
+            or not math.isfinite(x)
+            or not math.isfinite(y)
+        ):
+            raise ValueError("Pointer coordinates x and y must be finite numbers.")
+        if (
+            isinstance(threshold_px, bool)
+            or not isinstance(threshold_px, (int, float))
+            or not math.isfinite(threshold_px)
+            or not (10.0 <= float(threshold_px) <= 2000.0)
+        ):
+            raise ValueError("threshold_px must be a finite number between 10 and 2000.")
+        now = time.monotonic() if ts is None else float(ts)
+        with self.lock:
+            last_pos = self._last_agent_pointer
+            last_ts = self._last_agent_pointer_ts
+        if last_pos is None or (now - last_ts) > 5.0:
+            return {"ok": True, "triggered": False, "delta_px": 0.0}
+        delta = math.hypot(float(x) - last_pos[0], float(y) - last_pos[1])
+        if delta >= float(threshold_px):
+            stopped = self.stop_all(
+                f"Physical mouse movement detected ({int(round(delta))}px).",
+                source="physical_mouse",
+            )
+            stopped["triggered"] = True
+            stopped["delta_px"] = round(delta, 1)
+            return stopped
+        return {"ok": True, "triggered": False, "delta_px": round(delta, 1)}
 
     def verify_token(self, auth_header: str | None) -> bool:
         if not auth_header or not auth_header.startswith("Bearer "):
@@ -639,13 +1086,28 @@ class AgentState:
                 self.held_keys_released_count += 1
         return released
 
-    def stop_all(self, reason: str = "User Stop") -> dict[str, Any]:
+    def stop_all(self, reason: str = "User Stop", source: str = "api_stop") -> dict[str, Any]:
+        stream_was_active = self.stop_frame_stream()
         terminated = 0
         with self.lock:
             self.cancel_generation += 1
             gen = self.cancel_generation
             procs = list(self.active_procs)
             self.active_procs.clear()
+            cleared_hid = len(self._queued_hid_actions)
+            self._queued_hid_actions.clear()
+            self._last_agent_pointer = None
+            self.frame_buffer.clear()
+            self._frame_buffer_bytes = 0
+            self.last_highlight = None
+            self.last_abort_signal = {
+                "source": redact_secrets(source)[:40],
+                "reason": redact_secrets(reason)[:160],
+                "generation": gen,
+                "ts": time.time(),
+            }
+            self._cancel_event.set()
+            self._cancel_event.clear()
         for proc in procs:
             try:
                 proc.terminate()
@@ -658,7 +1120,10 @@ class AgentState:
             "ok": True,
             "verified": True,
             "generation": gen,
+            "source": redact_secrets(source)[:40],
             "terminated_processes": terminated,
+            "cleared_hid_actions": cleared_hid,
+            "frame_stream_stopped": stream_was_active,
             "inputs_released": released_inputs,
             "wake_word": wake_status,
             "reason": redact_secrets(reason),
@@ -775,6 +1240,9 @@ class AgentState:
             "lock_ready": bins["loginctl"],
             "action_speed": self._resolve_action_speed(),
             "action_speed_profile": self._action_speed_profile(),
+            "pacing_modes": ["deliberate", "balanced", "high_speed"],
+            "frame_stream_active": self.frame_stream_active,
+            "frame_buffer_size": len(self.frame_buffer),
             "wake_word": self.wake_word.get_status(),
             "allowlisted_operations": sorted(ALLOWED_TOOLS),
         }
@@ -1993,6 +2461,102 @@ class AgentState:
                 return {"ok": True, "verified": True, "status": "completed", "message": f"Audio control '{action}' ({step}%) completed."}
             raise ValueError(f"Unsupported media action '{action}'.")
 
+        if tool == "drag_and_drop":
+            is_norm = args.get("normalized") is True
+            fx_raw, fy_raw = args.get("from_x"), args.get("from_y")
+            tx_raw, ty_raw = args.get("to_x"), args.get("to_y")
+            if is_norm:
+                sw, sh, screen_source = self.get_screen_resolution()
+                fx, fy, _ = self.map_normalized_coords(fx_raw, fy_raw, width=sw, height=sh)
+                tx, ty, _ = self.map_normalized_coords(tx_raw, ty_raw, width=sw, height=sh)
+                self.record_grounding_highlight({
+                    "x": min(float(fx_raw), float(tx_raw)),
+                    "y": min(float(fy_raw), float(ty_raw)),
+                    "w": max(20.0, abs(float(tx_raw) - float(fx_raw))),
+                    "h": max(20.0, abs(float(ty_raw) - float(fy_raw))),
+                    "label": str(args.get("label") or "Drag target"),
+                    "kind": "arrow",
+                    "screen_width": sw,
+                    "screen_height": sh,
+                })
+            else:
+                for val in (fx_raw, fy_raw, tx_raw, ty_raw):
+                    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or not (0 <= val <= 10000):
+                        raise ValueError("drag_and_drop requires finite from_x, from_y, to_x, to_y within 0..10000 (or 0..1000 with normalized=true).")
+                fx, fy, tx, ty = int(round(fx_raw)), int(round(fy_raw)), int(round(tx_raw)), int(round(ty_raw))
+                screen_source = "pixel"
+            speed = self._action_speed_profile()
+            with self.lock:
+                start_gen = self.cancel_generation
+                self._last_agent_pointer = (tx, ty)
+                self._last_agent_pointer_ts = time.monotonic()
+
+            def _ensure_not_cancelled() -> None:
+                with self.lock:
+                    if self.cancel_generation != start_gen:
+                        raise InterruptedError("drag_and_drop cancelled by priority Stop.")
+
+            try:
+                if self._prefer_ydotool() or (shutil.which("ydotool") and not shutil.which("xdotool")):
+                    yd_env = self._ydotool_env()
+                    cmds = [
+                        ["ydotool", "mousemove", "--absolute", "-x", str(fx), "-y", str(fy)],
+                        ["ydotool", "click", "0x40"],
+                        ["ydotool", "mousemove", "--absolute", "-x", str(tx), "-y", str(ty)],
+                        ["ydotool", "click", "0x80"],
+                    ]
+                    for idx, cmd in enumerate(cmds):
+                        _ensure_not_cancelled()
+                        rc, _, err = self.run_cmd(cmd, timeout=4.0, env=yd_env)
+                        if rc != 0:
+                            self._release_stuck_inputs()
+                            raise RuntimeError(err.strip() or f"ydotool drag step {idx + 1} failed with status {rc}.")
+                        if idx < len(cmds) - 1:
+                            if not self._wait_cancellable(float(speed.get("move_delay_s", 0.06)), start_gen):
+                                raise InterruptedError("drag_and_drop cancelled by priority Stop.")
+                    return {
+                        "ok": True,
+                        "verified": True,
+                        "status": "completed",
+                        "backend": "ydotool",
+                        "from": {"x": fx, "y": fy},
+                        "to": {"x": tx, "y": ty},
+                        "normalized": is_norm,
+                        "screen": screen_source,
+                        "ydotool_socket": self.ydotool_socket,
+                        "message": f"Dragged from ({fx}, {fy}) to ({tx}, {ty}) via ydotool.",
+                    }
+                if shutil.which("xdotool") and os.environ.get("XDG_SESSION_TYPE", "").lower() != "wayland":
+                    cmds = [
+                        ["xdotool", "mousemove", "--sync", str(fx), str(fy)],
+                        ["xdotool", "mousedown", "1"],
+                        ["xdotool", "mousemove", "--sync", str(tx), str(ty)],
+                        ["xdotool", "mouseup", "1"],
+                    ]
+                    for cmd in cmds:
+                        _ensure_not_cancelled()
+                        rc, _, err = self.run_cmd(cmd, timeout=4.0)
+                        if rc != 0:
+                            self._release_stuck_inputs()
+                            raise RuntimeError(err.strip() or "xdotool drag failed.")
+                    return {
+                        "ok": True,
+                        "verified": True,
+                        "status": "completed",
+                        "backend": "xdotool",
+                        "from": {"x": fx, "y": fy},
+                        "to": {"x": tx, "y": ty},
+                        "normalized": is_norm,
+                        "screen": screen_source,
+                        "message": f"Dragged from ({fx}, {fy}) to ({tx}, {ty}) via xdotool.",
+                    }
+            except (InterruptedError, TimeoutError):
+                self._release_stuck_inputs()
+                raise
+            raise RuntimeError(
+                f"Install ydotool (Wayland, socket {self.ydotool_socket}) or xdotool (X11) for drag_and_drop."
+            )
+
         if tool in ("move_mouse", "click_element", "double_click_element", "right_click_element", "mouse_move", "mouse_click", "mouse_double_click", "mouse_right_click"):
             is_double = tool in ("double_click_element", "mouse_double_click")
             is_right = tool in ("right_click_element", "mouse_right_click")
@@ -2076,15 +2640,30 @@ class AgentState:
             ix: int | None = None
             iy: int | None = None
             if not at_current:
-                if (
-                    isinstance(x, bool)
-                    or isinstance(y, bool)
-                    or not isinstance(x, (int, float))
-                    or not isinstance(y, (int, float))
-                    or not (0 <= x <= 10000 and 0 <= y <= 10000)
-                ):
-                    raise ValueError("Pointer coordinates x and y must be finite within 0..10000 (or use position='center' / relative=true / atCurrentPointer=true).")
-                ix, iy = int(round(x)), int(round(y))
+                if args.get("normalized") is True:
+                    ix, iy, mapped = self.map_normalized_coords(x, y)
+                    screen_info = mapped["screen"]["source"]
+                    self.record_grounding_highlight({
+                        "x": x,
+                        "y": y,
+                        "w": 60,
+                        "h": 60,
+                        "label": str(args.get("label") or args.get("target") or tool),
+                        "kind": "circle",
+                    })
+                else:
+                    if (
+                        isinstance(x, bool)
+                        or isinstance(y, bool)
+                        or not isinstance(x, (int, float))
+                        or not isinstance(y, (int, float))
+                        or not (0 <= x <= 10000 and 0 <= y <= 10000)
+                    ):
+                        raise ValueError("Pointer coordinates x and y must be finite within 0..10000 (or use position='center' / relative=true / atCurrentPointer=true / normalized=true).")
+                    ix, iy = int(round(x)), int(round(y))
+                with self.lock:
+                    self._last_agent_pointer = (ix, iy)
+                    self._last_agent_pointer_ts = time.monotonic()
 
             def _exec_pointer_checked(cmd: list[str], timeout: float, env: dict[str, str] | None = None) -> None:
                 rc, _, err = self.run_cmd(cmd, timeout=timeout, env=env)
@@ -2935,6 +3514,10 @@ def make_handler(state: AgentState) -> type[BaseHTTPRequestHandler]:
                         "ydotool_socket": state.ydotool_socket,
                         "ydotool_socket_ready": bool(sock_status["ready"]),
                         "ydotool_socket_status": sock_status,
+                        "pacing_mode": state._resolve_action_speed(),
+                        "frame_stream_active": state.frame_stream_active,
+                        "frame_buffer_size": len(state.frame_buffer),
+                        "last_abort_signal": state.last_abort_signal,
                         "wake_word": state.wake_word.get_status(),
                         "generation": state.cancel_generation,
                         "timestamp": int(time.time()),
@@ -2944,6 +3527,28 @@ def make_handler(state: AgentState) -> type[BaseHTTPRequestHandler]:
                 return
             if path == "/v1/capabilities":
                 self._send_cors_and_json(HTTPStatus.OK, state.probe_capabilities(), origin)
+                return
+            if path == "/v1/pacing":
+                mode = state._resolve_action_speed()
+                self._send_cors_and_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "mode": mode,
+                        "profile": dict(ACTION_SPEED_PROFILES.get(mode, ACTION_SPEED_PROFILES["balanced"])),
+                        "supported_modes": ["deliberate", "balanced", "high_speed"],
+                    },
+                    origin,
+                )
+                return
+            if path == "/v1/vision/buffer":
+                qs = parse_qs(parsed_url.query)
+                include_img = qs.get("image", ["0"])[0].lower() in ("1", "true", "yes")
+                self._send_cors_and_json(
+                    HTTPStatus.OK,
+                    state.get_frame_buffer_metadata(include_latest_image=include_img),
+                    origin,
+                )
                 return
             if path == "/v1/wake-word/status":
                 self._send_cors_and_json(HTTPStatus.OK, state.wake_word.get_status(), origin)
@@ -2989,8 +3594,69 @@ def make_handler(state: AgentState) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/v1/stop":
-                result = state.stop_all(str(body.get("reason", "User Stop")))
+                raw_src = str(body.get("source", "api_stop")).strip().lower() or "api_stop"
+                source = raw_src if raw_src in ALLOWED_ABORT_SIGNALS else "api_stop"
+                result = state.stop_all(str(body.get("reason", "User Stop")), source=source)
                 self._send_cors_and_json(HTTPStatus.OK, result, origin)
+                return
+
+            if path == "/v1/abort-signal":
+                signal_kind = str(body.get("signal", "")).strip().lower()
+                try:
+                    if signal_kind == "double_esc":
+                        result = state.register_escape_press()
+                    elif signal_kind == "physical_mouse":
+                        raw_thresh = body.get("threshold_px", 65.0)
+                        if isinstance(raw_thresh, bool) or not isinstance(raw_thresh, (int, float)):
+                            raise ValueError("threshold_px must be a finite number between 10 and 2000.")
+                        result = state.check_physical_mouse_abort(
+                            body.get("x"),
+                            body.get("y"),
+                            threshold_px=float(raw_thresh),
+                        )
+                    elif signal_kind in ("barge_in", "manual", "api_stop"):
+                        result = state.stop_all(
+                            str(body.get("reason", f"Abort signal: {signal_kind}")),
+                            source=signal_kind,
+                        )
+                        result["triggered"] = True
+                    else:
+                        raise ValueError("signal must be one of: double_esc, physical_mouse, barge_in, manual.")
+                    self._send_cors_and_json(HTTPStatus.OK, result, origin)
+                except ValueError as exc:
+                    self._send_cors_and_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}, origin)
+                return
+
+            if path == "/v1/pacing":
+                try:
+                    result = state.set_pacing_mode(str(body.get("mode", "")))
+                    self._send_cors_and_json(HTTPStatus.OK, result, origin)
+                except ValueError as exc:
+                    self._send_cors_and_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}, origin)
+                return
+
+            if path == "/v1/vision/stream":
+                enabled = bool(body.get("enabled", False))
+                try:
+                    if enabled:
+                        mode = str(body.get("mode", "full")).strip() or "full"
+                        pacing = str(body["pacing"]).strip() if isinstance(body.get("pacing"), str) else None
+                        result = state.start_frame_stream(mode=mode, pacing=pacing)
+                    else:
+                        stopped = state.stop_frame_stream()
+                        result = state.get_frame_buffer_metadata()
+                        result["stopped"] = stopped
+                    self._send_cors_and_json(HTTPStatus.OK, result, origin)
+                except ValueError as exc:
+                    self._send_cors_and_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}, origin)
+                return
+
+            if path == "/v1/ground":
+                try:
+                    result = state.record_grounding_highlight(body)
+                    self._send_cors_and_json(HTTPStatus.OK, result, origin)
+                except ValueError as exc:
+                    self._send_cors_and_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}, origin)
                 return
 
             if path == "/v1/wake-word/toggle":

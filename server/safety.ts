@@ -578,6 +578,16 @@ export const ALLOWLISTED_TOOLS: Record<string, ToolDefinition> = {
     reversible: true,
     timeoutMs: 6000,
   },
+  drag_and_drop: {
+    name: "drag_and_drop",
+    label: "Drag and Drop",
+    description: "Drag a UI item from validated start coordinates to target coordinates (supports normalized 0..1000).",
+    riskLevel: "medium",
+    category: "input",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 6000,
+  },
 };
 
 const PROTECTED_APP_CLOSES = new Set([
@@ -885,6 +895,42 @@ export function validateToolArguments(toolName: string, rawArgs: unknown): Valid
         return { ok: false, args: {}, error: `${toolName} requires finite x and y coordinates in [0, 10000].` };
       }
       const out: Record<string, unknown> = { x: Math.round(input.x), y: Math.round(input.y) };
+      if (input.normalized === true) {
+        if (!isFiniteInRange(input.x, 0, 1000) || !isFiniteInRange(input.y, 0, 1000)) {
+          return { ok: false, args: {}, error: `${toolName} with normalized=true requires x and y in [0, 1000].` };
+        }
+        out.normalized = true;
+      }
+      if (input.label !== undefined && isSafeText(input.label, 1, 120)) {
+        out.label = input.label.trim();
+      }
+      return { ok: true, args: out };
+    }
+
+    case "drag_and_drop": {
+      const isNorm = input.normalized === true;
+      const maxVal = isNorm ? 1000 : 10000;
+      if (
+        !isFiniteInRange(input.from_x, 0, maxVal) ||
+        !isFiniteInRange(input.from_y, 0, maxVal) ||
+        !isFiniteInRange(input.to_x, 0, maxVal) ||
+        !isFiniteInRange(input.to_y, 0, maxVal)
+      ) {
+        return {
+          ok: false,
+          args: {},
+          error: isNorm
+            ? "drag_and_drop with normalized=true requires finite from_x, from_y, to_x, to_y in [0, 1000]."
+            : "drag_and_drop requires finite from_x, from_y, to_x, to_y in [0, 10000].",
+        };
+      }
+      const out: Record<string, unknown> = {
+        from_x: Math.round(input.from_x),
+        from_y: Math.round(input.from_y),
+        to_x: Math.round(input.to_x),
+        to_y: Math.round(input.to_y),
+      };
+      if (isNorm) out.normalized = true;
       if (input.label !== undefined && isSafeText(input.label, 1, 120)) {
         out.label = input.label.trim();
       }
@@ -1389,6 +1435,7 @@ const NAVIGATE_TOOLS = new Set([
   "mouse_scroll",
   "move_mouse",
   "mouse_move",
+  "drag_and_drop",
   "cancel_current_action",
 ]);
 
@@ -1456,27 +1503,39 @@ export function classifyActionRiskTier(
   if (FOCUS_TOOLS.has(tool)) {
     return { tier: "auto", category: "focus", requiresApproval: false, reason: "Window focus change." };
   }
+  const sensitiveTargetRe =
+    /\b(submit|send|delete|remove|trash|pay|purchase|buy|checkout|transfer|shutdown|reboot|poweroff|wipe|format|uninstall|confirm|sudo|rm\s+-rf)\b/i;
+  if (tool === "drag_and_drop") {
+    const dragLabel = [args.label, args.target].filter((v): v is string => typeof v === "string").join(" ");
+    if (dragLabel && sensitiveTargetRe.test(dragLabel)) {
+      return {
+        tier: "approval",
+        category: "action",
+        requiresApproval: true,
+        reason: `Dragging onto sensitive target "${dragLabel.slice(0, 60)}" requires explicit user confirmation.`,
+      };
+    }
+  }
   if (NAVIGATE_TOOLS.has(tool)) {
     return { tier: "auto", category: "navigate", requiresApproval: false, reason: "Navigation / reversible UI action." };
   }
   if (ALLOWLISTED_TOOLS[tool]) {
     if (
-      (tool === "click_element" ||
-        tool === "double_click_element" ||
-        tool === "right_click_element" ||
-        tool === "mouse_click" ||
-        tool === "mouse_double_click") &&
-      typeof args.target === "string" &&
-      /\b(submit|send|delete|remove|trash|pay|purchase|buy|transfer|shutdown|reboot|poweroff|wipe|format|uninstall|confirm)\b/i.test(
-        args.target,
-      )
+      tool === "click_element" ||
+      tool === "double_click_element" ||
+      tool === "right_click_element" ||
+      tool === "mouse_click" ||
+      tool === "mouse_double_click"
     ) {
-      return {
-        tier: "approval",
-        category: "action",
-        requiresApproval: true,
-        reason: `Clicking sensitive control "${args.target.slice(0, 60)}" requires explicit user confirmation.`,
-      };
+      const clickDesc = [args.target, args.label].filter((v): v is string => typeof v === "string").join(" ");
+      if (clickDesc && sensitiveTargetRe.test(clickDesc)) {
+        return {
+          tier: "approval",
+          category: "action",
+          requiresApproval: true,
+          reason: `Clicking sensitive control "${clickDesc.slice(0, 60)}" requires explicit user confirmation.`,
+        };
+      }
     }
     if (ALLOWLISTED_TOOLS[tool].riskLevel === "high") {
       return {
