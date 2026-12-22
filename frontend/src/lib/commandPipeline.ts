@@ -152,11 +152,15 @@ export class SentenceBuffer {
     this.pending += delta;
     const ready: string[] = [];
 
-    // 1. Standard sentence boundary followed by whitespace
+    // 1. Standard sentence boundary followed by whitespace (avoid splitting decimals/abbreviations)
     let match: RegExpMatchArray | null;
     while ((match = this.pending.match(/^([\s\S]*?[.!?…।])(\s+)/))) {
-      const sentence = match[1].trim();
-      if (sentence) ready.push(sentence);
+      const candidate = match[1].trim();
+      const isAbbrev = /\b(?:e\.g|i\.e|mr|mrs|ms|dr|prof|vs|etc|st|no)\.$/i.test(candidate);
+      if (isAbbrev && this.pending.length < this.softClauseLimit) {
+        break;
+      }
+      if (candidate) ready.push(candidate);
       this.pending = this.pending.slice(match[0].length);
     }
 

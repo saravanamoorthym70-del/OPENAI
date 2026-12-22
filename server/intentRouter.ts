@@ -65,16 +65,37 @@ function makeClassification(
   };
 }
 
-export function detectLanguage(rawInput: string): DetectedLanguage {
+export function detectLanguage(
+  rawInput: string,
+  previousLanguage?: DetectedLanguage,
+): DetectedLanguage {
   const text = rawInput.trim();
+  if (!text) return previousLanguage ?? "en-IN";
   if (/[\u0b80-\u0bff]/.test(text)) {
     return "ta-IN";
   }
   const lower = text.toLowerCase();
-  const tanglishMarkers =
-    /\b(enna|irukku|pannu|pannunga|sollunga|sollu|thira|inga|inge|nadakkuthu|nadakuthu|athigam|kammi|kurai|konjam|vanakkam|epdi|eppadi|naan|nee|avan|adhu|idhu|paaru|paarunga|vendam|venum|thedu|thedunga|paru|ku|ah|la)\b/i;
-  if (tanglishMarkers.test(lower)) {
+  // High-confidence Tanglish tokens (avoid false positives on English "la" / "ah").
+  const strongTanglishMatches = lower.match(
+    /\b(enna|irukku|irukka|irukanga|pannu|pannunga|panna|panren|panniten|sollunga|sollu|thira|inga|inge|nadakkuthu|nadakuthu|athigam|kammi|kurai|konjam|vanakkam|epdi|eppadi|naan|nee|avan|adhu|adha|idhu|idha|indha|andha|paaru|paarunga|vendam|venam|venum|thedu|thedunga|paru|pesu|pesunga|mella|seri|sari|aamam|aama|illa|illai|thaan|kooda|romba|mudiyuma|evlo|enga|eppo|podu|podunga|maathu|moodu)\b/gi,
+  );
+  if (strongTanglishMatches && strongTanglishMatches.length >= 1) {
     return "ta-Latn";
+  }
+  // Weak suffix particles only count when paired with a conversational Tamil context.
+  if (
+    /\b(?:screen|chrome|youtube|window|file|mouse|settings|brightness|volume)\s*[- ]?(?:la|ku|oda)\b/i.test(lower)
+  ) {
+    return "ta-Latn";
+  }
+  // Keep previous Tamil/Tanglish language on very short neutral acknowledgements/tech terms.
+  if (
+    previousLanguage &&
+    previousLanguage !== "en-IN" &&
+    text.split(/\s+/).length <= 2 &&
+    /^(?:ok|okay|yes|no|sure|done|next|stop|wait|chrome|firefox|youtube|terminal|git)$/i.test(lower)
+  ) {
+    return previousLanguage;
   }
   return "en-IN";
 }

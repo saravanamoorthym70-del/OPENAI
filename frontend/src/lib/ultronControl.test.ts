@@ -37,4 +37,12 @@ describe('parseCommandIntent', () => {
     expect(parseCommandIntent('/new')).toEqual({ kind: 'new_chat' });
     expect(parseCommandIntent('What time is it?')).toEqual({ kind: 'query', text: 'What time is it?' });
   });
+
+  it('parses natural EN/Tamil/Tanglish stop and speaking-speed commands', () => {
+    expect(parseCommandIntent("Stop what you're doing")).toEqual({ kind: 'stop', releaseMic: false });
+    expect(parseCommandIntent('Illa, adha panna vendam')).toEqual({ kind: 'stop', releaseMic: false });
+    expect(parseCommandIntent('Konjam slow ah pesu')).toEqual({ kind: 'speed', delta: 'slower' });
+    expect(parseCommandIntent('speak slower')).toEqual({ kind: 'speed', delta: 'slower' });
+    expect(parseCommandIntent('Konjam fast ah pesu')).toEqual({ kind: 'speed', delta: 'faster' });
+  });
 });

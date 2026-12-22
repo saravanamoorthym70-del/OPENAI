@@ -52,6 +52,10 @@ import {
   loadUserSecretsFile,
 } from './server/secretsLoader.ts';
 import {
+  PermissionManager,
+  type PermissionScope,
+} from './server/permissionManager.ts';
+import {
   controlsPercentToOverlayAnnotations,
   DEFAULT_OVERLAY_DURATION_MS,
 } from './frontend/src/lib/overlayAnnotations.ts';
@@ -3089,6 +3093,64 @@ async function startServer() {
       if (err && !res.headersSent) {
         res.status(404).json({ detail: 'v3 audit report not found' });
       }
+    });
+  });
+
+  const permissionManager = new PermissionManager();
+
+  const resolveUserId = (req: Request): string => {
+    const authed = req as AuthedRequest;
+    return authed.user?.id || 'local';
+  };
+
+  app.get('/v1/permissions', (req: Request, res: Response) => {
+    res.json(permissionManager.getPermissions(resolveUserId(req)));
+  });
+
+  const handleSetScope = (req: Request, res: Response) => {
+    const userId = resolveUserId(req);
+    const scope = String(req.params.scope || '') as PermissionScope;
+    const result = permissionManager.setScope(userId, scope, {
+      enabled: typeof req.body?.enabled === 'boolean' ? req.body.enabled : undefined,
+      maxLevel: typeof req.body?.maxLevel === 'string' ? req.body.maxLevel : undefined,
+    });
+    if (!result.ok) {
+      return res.status(400).json({ ok: false, error: result.error });
+    }
+    auditLogger.record({
+      userId,
+      category: 'security',
+      action: 'permission_scope_update',
+      status: 'ok',
+      detail: `Updated scope ${scope} (enabled=${result.scope?.enabled}, maxLevel=${result.scope?.maxLevel})`,
+      ip: req.ip,
+    });
+    return res.json(result);
+  };
+  app.post('/v1/permissions/revoke-all', (req: Request, res: Response) => {
+    const userId = resolveUserId(req);
+    const result = permissionManager.revokeAll(userId);
+    auditLogger.record({
+      userId,
+      category: 'security',
+      action: 'permissions_revoke_all',
+      status: 'ok',
+      detail: 'Revoked all runtime permission scopes.',
+      ip: req.ip,
+    });
+    return res.json(result);
+  });
+
+  app.put('/v1/permissions/:scope', handleSetScope);
+  app.post('/v1/permissions/:scope', handleSetScope);
+
+  app.get('/v1/capabilities/registry', (req: Request, res: Response) => {
+    const userId = resolveUserId(req);
+    const perms = permissionManager.getPermissions(userId);
+    res.json({
+      capabilities: permissionManager.getCapabilityRegistry(),
+      scopes: perms.scopes,
+      levels: perms.levels,
     });
   });
 

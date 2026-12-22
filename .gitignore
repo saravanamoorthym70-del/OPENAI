@@ -71,6 +71,7 @@ MagicMock/
 site/
 
 # Frontend
+/node_modules/
 frontend/node_modules/
 frontend/dist/
 
@@ -139,3 +140,6 @@ minion_logs/
 oj-debug.*.json
 .ultron/
 agent-pairing.json
+ultron_ephemeral_*.png
+ultron-skydive-*.png
+*.ocr.txt

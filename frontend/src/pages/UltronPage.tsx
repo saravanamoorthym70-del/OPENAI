@@ -11,6 +11,13 @@ import { parseCommandIntent } from '../lib/ultronControl';
 import { ContinuousCommandQueue, RestartBackoff, SentenceBuffer, startSpeechSynthesisKeepAlive, type CommandSource } from '../lib/commandPipeline';
 import { canFallbackToDefaultMicrophone, microphoneConstraints, microphoneErrorMessage } from '../lib/microphone';
 import { computeSafeSpeechRate, isFastSynthVoice } from '../lib/tts';
+import {
+  chunkTextForSpeech,
+  containsSpeakableText,
+  estimateSpeechTimeoutMs,
+  shouldUseSpeechKeepAlive,
+  validateAudioBlob,
+} from '../lib/audioPlayback';
 import { OrbParams, demoFrame, resolveOrbState, splitStatusFrames, type Effort, type ExecutionStage, type OrbEvent, type OrbState, type ResearchSourceRef } from '../lib/orbStates';
 import { ScreenOverlay } from '../components/ScreenOverlay';
 import { DEFAULT_OVERLAY_DURATION_MS, type OverlayAnnotation } from '../lib/overlayAnnotations';
@@ -806,8 +813,8 @@ export function UltronPage() {
     // After Ultron stops (or while asking for confirmation), short EN/Tamil/Tanglish
     // approval or cancel utterances belong to the user even if they echo read-back words.
     if (APPROVAL_BARGE_IN_WORDS.test(heard)) return false;
-    const reply: string[] = spokenRef.current.toLowerCase().match(/[a-z0-9']+/g) ?? [];
-    const all: string[] = heard.toLowerCase().match(/[a-z0-9']+/g) ?? [];
+    const reply: string[] = spokenRef.current.toLocaleLowerCase().match(/[\p{L}\p{N}']+/gu) ?? [];
+    const all: string[] = heard.toLocaleLowerCase().match(/[\p{L}\p{N}']+/gu) ?? [];
     // Ignore little words ("the", "to", "it") that match any reply.
     const words = all.filter((w) => w.length > 3);
     if (!words.length) return all.length > 0 && all.every((w) => reply.includes(w));
@@ -827,7 +834,7 @@ export function UltronPage() {
   const stripEcho = useCallback((heard: string): string => {
     const recent = phaseRef.current === 'speaking' || phaseRef.current === 'thinking' || Date.now() - spokeAtRef.current < 4000;
     if (!recent) return heard;
-    const norm = (w: string) => w.toLowerCase().replace(/[^a-z0-9']/g, '');
+    const norm = (w: string) => w.toLocaleLowerCase().replace(/[^\p{L}\p{N}']/gu, '');
     const reply = (spokenRef.current.match(/\S+/g) ?? []).map(norm).filter(Boolean);
     const toks = heard.match(/\S+/g) ?? [];
     const words = toks.map(norm);
@@ -1003,8 +1010,15 @@ export function UltronPage() {
 
   // ----------------------------------------------------------------- speaking
   const playKokoro = useCallback(async (blob: Blob, runId: number) => {
+    const check = await validateAudioBlob(blob);
+    if (!check.valid) {
+      throw new Error(check.reason || 'Invalid TTS audio payload.');
+    }
     const ctx = ctxRef.current ?? new AudioContext();
     ctxRef.current = ctx;
+    if (ctx.state === 'suspended') {
+      await ctx.resume().catch(() => undefined);
+    }
     if (!outAnalyserRef.current) {
       const out = ctx.createAnalyser();
       out.fftSize = 1024;
@@ -1017,11 +1031,14 @@ export function UltronPage() {
       const src = ctx.createBufferSource();
       src.buffer = buf;
       src.connect(outAnalyserRef.current!);
-      src.onended = () => resolve();
+      src.onended = () => {
+        try { src.disconnect(); } catch { /* ignore */ }
+        resolve();
+      };
       sourceRef.current = src;
       src.start();
     });
-    sourceRef.current = null;
+    if (sourceRef.current) sourceRef.current = null;
   }, []);
 
   const playBrowser = useCallback(
@@ -1029,9 +1046,29 @@ export function UltronPage() {
       new Promise<void>((resolve) => {
         if (runId !== runIdRef.current) return resolve();
         if (typeof speechSynthesis === 'undefined') return resolve();
+        const s = settingsRef.current;
+        // Pick matching language voice for Tamil or Hindi script so English voices don't mangle it
+        const tamil = /[\u0B80-\u0BFF]/.test(text);
+        const hindi = /[\u0900-\u097f]/.test(text);
+        const voicesList = speechSynthesis.getVoices();
+        const v = tamil
+          ? voicesList.find((x) => x.lang.toLowerCase().startsWith('ta') && !isFastSynthVoice(x))
+            || voicesList.find((x) => x.lang.toLowerCase().startsWith('ta'))
+          : hindi
+            ? voicesList.find((x) => x.lang === 'hi-IN' && !isFastSynthVoice(x))
+              || voicesList.find((x) => x.lang === 'hi-IN')
+            : pickBrowserVoice(s.browserVoice);
+        const effectiveRate = computeSafeSpeechRate(s.rate, v);
         const u = new SpeechSynthesisUtterance(text);
+        if (v) u.voice = v;
+        if (tamil) u.lang = 'ta-IN';
+        else if (hindi) u.lang = 'hi-IN';
+        u.rate = effectiveRate;
+        u.volume = 1;
         let finished = false;
-        const stopKeepAlive = startSpeechSynthesisKeepAlive();
+        // Skip Chromium pause/resume keep-alive on Linux Speech Dispatcher / eSpeak
+        // where pausing mid-utterance causes stuttering and premature cutoffs.
+        const stopKeepAlive = shouldUseSpeechKeepAlive(v) ? startSpeechSynthesisKeepAlive() : () => {};
         const finish = () => {
           if (finished) return;
           finished = true;
@@ -1040,23 +1077,8 @@ export function UltronPage() {
           if (cancelBrowserSpeechRef.current === finish) cancelBrowserSpeechRef.current = () => {};
           resolve();
         };
-        const timer = window.setTimeout(finish, 45000);
+        const timer = window.setTimeout(finish, estimateSpeechTimeoutMs(text, effectiveRate));
         cancelBrowserSpeechRef.current = finish;
-        const s = settingsRef.current;
-        // Pick matching language voice for Tamil or Hindi script so English voices don't mangle it
-        const tamil = /[\u0B80-\u0BFF]/.test(text);
-        const hindi = /[\u0900-\u097f]/.test(text);
-        const v = tamil
-          ? speechSynthesis.getVoices().find((x) => x.lang.toLowerCase().startsWith('ta') && !isFastSynthVoice(x))
-            || speechSynthesis.getVoices().find((x) => x.lang.toLowerCase().startsWith('ta'))
-          : hindi
-            ? speechSynthesis.getVoices().find((x) => x.lang === 'hi-IN' && !isFastSynthVoice(x))
-              || speechSynthesis.getVoices().find((x) => x.lang === 'hi-IN')
-            : pickBrowserVoice(s.browserVoice);
-        if (v) u.voice = v;
-        if (tamil) u.lang = 'ta-IN';
-        else if (hindi) u.lang = 'hi-IN';
-        u.rate = computeSafeSpeechRate(s.rate, v);
         u.onend = u.onerror = finish;
         try { speechSynthesis.speak(u); } catch { finish(); }
       }),
@@ -1125,7 +1147,7 @@ export function UltronPage() {
       let playing: Promise<void> = Promise.resolve();
       const speak = (sentence: string) => {
         const clean = cleanForSpeech(sentence, s.creator);
-        if (!/[a-z0-9]/i.test(clean)) return;
+        if (!containsSpeakableText(clean)) return;
         const audio =
           useServerTts && s.engine === 'kokoro'
             ? synthesizeSpeech(clean, { voiceId: s.kokoroVoice, speed: s.rate, signal: abort.signal }).catch(() => null)
@@ -1310,6 +1332,8 @@ export function UltronPage() {
   /** Speak a server event (fired reminder, morning brief) without asking the model. */
   const announce = useCallback(
     async (text: string) => {
+      // Cancel any previous playback cleanly so announcements never overlap.
+      interrupt(true);
       const runId = ++runIdRef.current;
       const s = settingsRef.current;
       const useServerTts = s.engine !== 'browser' && serverTtsAvailableRef.current !== false;
@@ -1317,14 +1341,16 @@ export function UltronPage() {
       say({ role: 'ultron', text: shown });
       spokenRef.current = shown;
       go('speaking');
-      for (const part of shown.match(/[^.!?…।]+[.!?…।]*\s*/g) || [shown]) {
+      for (const part of chunkTextForSpeech(shown)) {
         if (runId !== runIdRef.current) return;
         if (useServerTts) {
           const blob = await (s.engine === 'ultron'
             ? ultronSpeech(part)
             : synthesizeSpeech(part, { voiceId: s.kokoroVoice, speed: s.rate })).catch(() => null);
-          if (blob) await playKokoro(blob, runId);
-          else await playBrowser(part, runId);
+          if (blob) {
+            try { await playKokoro(blob, runId); }
+            catch { if (runId === runIdRef.current) await playBrowser(part, runId); }
+          } else await playBrowser(part, runId);
         } else await playBrowser(part, runId);
       }
       spokeAtRef.current = Date.now();
@@ -1332,7 +1358,7 @@ export function UltronPage() {
         resume();
       }
     },
-    [go, playBrowser, playKokoro, resume, say],
+    [go, interrupt, playBrowser, playKokoro, resume, say],
   );
 
   // Reminders and the morning brief. While this page is listening it speaks
@@ -1409,6 +1435,13 @@ export function UltronPage() {
         interrupt();
         commandQueueRef.current?.markPreempted();
         commandQueueRef.current?.enqueue(intent.instruction, source, { preempt: true });
+        return;
+      }
+      if (intent.kind === 'speed') {
+        const nextRate = Math.max(0.6, Math.min(1.3, Math.round((settingsRef.current.rate + (intent.delta === 'slower' ? -0.12 : 0.12)) * 100) / 100));
+        update({ rate: nextRate });
+        say({ role: 'system', text: `Speaking speed set to ${nextRate.toFixed(2)}×.` });
+        resume();
         return;
       }
       if (intent.kind === 'look') {
@@ -1678,13 +1711,30 @@ export function UltronPage() {
   useEffect(() => {
     const id = setInterval(() => setNow(new Date()), 1000);
     const loadVoices = () => setVoices(speechSynthesis.getVoices());
+    const onDeviceChange = () => {
+      if (!navigator.mediaDevices?.enumerateDevices) return;
+      void navigator.mediaDevices.enumerateDevices()
+        .then((devices) => {
+          const inputs = devices.filter((d) => d.kind === 'audioinput');
+          setMicDevices(inputs);
+          const track = streamRef.current?.getAudioTracks()[0];
+          if (streamRef.current && (!track || track.readyState === 'ended')) {
+            setMicStatus('Microphone disconnected — reconnect or select another device.');
+            say({ role: 'system', text: 'Microphone disconnected. Reconnect your audio device and tap the core to resume.' });
+            stopMic();
+          }
+        })
+        .catch(() => undefined);
+    };
     loadVoices();
     speechSynthesis.addEventListener('voiceschanged', loadVoices);
+    navigator.mediaDevices?.addEventListener?.('devicechange', onDeviceChange);
     return () => {
       clearInterval(id);
       speechSynthesis.removeEventListener('voiceschanged', loadVoices);
+      navigator.mediaDevices?.removeEventListener?.('devicechange', onDeviceChange);
     };
-  }, []);
+  }, [say, stopMic]);
 
   useEffect(() => {
     logRef.current?.scrollTo({ top: logRef.current.scrollHeight });

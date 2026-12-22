@@ -105,6 +105,15 @@ ALLOWED_TOOLS = {
     "clipboard_write",
     "open_url",
     "drag_and_drop",
+    # System & File Intelligence + controlled argv terminal execution
+    "list_directory",
+    "search_files",
+    "copy_file",
+    "make_directory",
+    "list_processes",
+    "list_services",
+    "get_installed_apps",
+    "run_terminal_command",
 }
 
 PROTECTED_PROCESS_NAMES = {
@@ -1135,12 +1144,14 @@ class AgentState:
         timeout: float = 10.0,
         input_text: str | None = None,
         env: dict[str, str] | None = None,
+        cwd: str | None = None,
     ) -> tuple[int, str, str]:
         with self.lock:
             start_gen = self.cancel_generation
         proc = subprocess.Popen(
             cmd,
             shell=False,
+            cwd=cwd,
             stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -3097,6 +3108,188 @@ class AgentState:
                     raise RuntimeError(err.strip() or "Could not move file to trash.")
                 return {"ok": True, "verified": not target.exists(), "message": f"Moved '{target.name}' to Trash."}
             raise RuntimeError("Safe deletion requires 'gio trash' so files are recoverable from Trash.")
+
+        if tool == "list_directory":
+            target = resolve_confined_home_path(str(args.get("path", "") or str(self.home_dir)), self.home_dir)
+            if not target.is_dir():
+                raise NotADirectoryError(f"Directory does not exist: {target}")
+            limit = max(1, min(200, int(args.get("limit", 100))))
+            include_hidden = bool(args.get("includeHidden", False))
+            entries: list[dict[str, Any]] = []
+            for child in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+                if not include_hidden and child.name.startswith("."):
+                    continue
+                try:
+                    st = child.stat()
+                    entries.append({
+                        "name": child.name,
+                        "path": str(child),
+                        "type": "dir" if child.is_dir() else "file",
+                        "size": st.st_size if child.is_file() else 0,
+                        "modified_ts": int(st.st_mtime),
+                    })
+                except OSError:
+                    continue
+                if len(entries) >= limit:
+                    break
+            return {"ok": True, "verified": True, "path": str(target), "entries": entries, "count": len(entries)}
+
+        if tool == "search_files":
+            query = str(args.get("query", "")).strip().lower()
+            if not query:
+                raise ValueError("search_files.query is required.")
+            base = resolve_confined_home_path(str(args.get("path", "") or str(self.home_dir)), self.home_dir)
+            if not base.is_dir():
+                raise NotADirectoryError(f"Directory does not exist: {base}")
+            limit = max(1, min(100, int(args.get("limit", 30))))
+            matches: list[dict[str, Any]] = []
+            for root, dirs, files in os.walk(base):
+                dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("node_modules", ".git", "__pycache__", ".venv")]
+                for fname in files:
+                    if query in fname.lower():
+                        full = Path(root) / fname
+                        try:
+                            st = full.stat()
+                            matches.append({"name": fname, "path": str(full), "size": st.st_size})
+                        except OSError:
+                            continue
+                        if len(matches) >= limit:
+                            break
+                if len(matches) >= limit:
+                    break
+            return {"ok": True, "verified": True, "query": query, "matches": matches, "count": len(matches)}
+
+        if tool == "make_directory":
+            target = resolve_confined_home_path(str(args.get("path", "")), self.home_dir)
+            target.mkdir(parents=True, exist_ok=True)
+            return {"ok": True, "verified": target.is_dir(), "path": str(target), "message": f"Created directory '{target}'."}
+
+        if tool == "copy_file":
+            source = resolve_confined_home_path(str(args.get("source", "")), self.home_dir)
+            destination = resolve_confined_home_path(str(args.get("destination", "")), self.home_dir)
+            overwrite = bool(args.get("overwrite", False))
+            if not source.is_file():
+                raise FileNotFoundError(f"Source file does not exist: {source}")
+            if destination.exists() and not overwrite:
+                raise FileExistsError(f"Destination already exists: {destination}")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(str(source), str(destination))
+            return {
+                "ok": True,
+                "verified": destination.is_file(),
+                "source": str(source),
+                "destination": str(destination),
+                "message": f"Copied '{source.name}' to '{destination}'.",
+            }
+
+        if tool == "list_processes":
+            limit = max(1, min(100, int(args.get("limit", 30))))
+            rc, out, err = self.run_cmd(
+                ["ps", "-eo", "pid,pcpu,pmem,comm", "--sort=-pcpu"],
+                timeout=4.0,
+            )
+            if rc != 0:
+                raise RuntimeError(err.strip() or "Failed to list processes.")
+            procs: list[dict[str, Any]] = []
+            for line in (out or "").splitlines()[1 : limit + 1]:
+                parts = line.split(None, 3)
+                if len(parts) == 4:
+                    procs.append({"pid": int(parts[0]), "cpu": parts[1], "mem": parts[2], "name": parts[3]})
+            return {"ok": True, "verified": True, "processes": procs, "count": len(procs)}
+
+        if tool == "list_services":
+            scope = str(args.get("scope", "user")).strip().lower()
+            if scope not in ("user", "system"):
+                raise ValueError("list_services.scope must be 'user' or 'system'.")
+            cmd = ["systemctl"]
+            if scope == "user":
+                cmd.append("--user")
+            cmd.extend(["list-units", "--type=service", "--no-pager", "--no-legend", "--plain"])
+            rc, out, err = self.run_cmd(cmd, timeout=5.0)
+            if rc != 0:
+                raise RuntimeError(err.strip() or f"Failed to list {scope} services.")
+            limit = max(1, min(100, int(args.get("limit", 40))))
+            services: list[dict[str, str]] = []
+            for line in (out or "").splitlines()[:limit]:
+                parts = line.split(None, 4)
+                if len(parts) >= 4:
+                    services.append({
+                        "unit": parts[0],
+                        "load": parts[1],
+                        "active": parts[2],
+                        "sub": parts[3],
+                        "description": parts[4] if len(parts) > 4 else "",
+                    })
+            return {"ok": True, "verified": True, "scope": scope, "services": services, "count": len(services)}
+
+        if tool == "get_installed_apps":
+            limit = max(1, min(200, int(args.get("limit", 100))))
+            apps: dict[str, dict[str, str]] = {}
+            for base in (Path("/usr/share/applications"), self.home_dir / ".local/share/applications"):
+                if not base.is_dir():
+                    continue
+                for entry in sorted(base.glob("*.desktop")):
+                    desktop_id = entry.stem
+                    if desktop_id in apps:
+                        continue
+                    name = desktop_id
+                    try:
+                        for line in entry.read_text(encoding="utf-8", errors="ignore").splitlines():
+                            if line.startswith("Name="):
+                                name = line.split("=", 1)[1].strip()
+                                break
+                    except OSError:
+                        pass
+                    apps[desktop_id] = {"id": desktop_id, "name": name, "path": str(entry)}
+                    if len(apps) >= limit:
+                        break
+                if len(apps) >= limit:
+                    break
+            items = list(apps.values())
+            return {"ok": True, "verified": True, "apps": items, "count": len(items)}
+
+        if tool == "run_terminal_command":
+            argv_raw = args.get("argv")
+            if not isinstance(argv_raw, list) or not argv_raw or len(argv_raw) > 64:
+                raise ValueError("run_terminal_command.argv must be a non-empty list of up to 64 strings.")
+            argv = [str(t) for t in argv_raw]
+            if any(not t or "\x00" in t for t in argv):
+                raise ValueError("run_terminal_command.argv contains empty or invalid arguments.")
+            bin_name = Path(argv[0]).name.lower()
+            joined = " ".join(argv)
+            # Defense-in-depth Level 3 hard blocks on the agent side too
+            if bin_name in ("sh", "bash", "zsh", "dash", "fish") and "-c" in argv:
+                raise ValueError("LEVEL 3 RESTRICTED: Shell -c wrapper is permanently blocked.")
+            if re.search(
+                r"\b(mkfs|fdisk|parted|wipefs|dd|shred|sudo|su|pkexec|doas|visudo|passwd|usermod|insmod|rmmod|modprobe|ufw\s+disable|iptables)\b",
+                joined,
+                re.IGNORECASE,
+            ):
+                raise ValueError(f"LEVEL 3 RESTRICTED: Command '{bin_name}' is permanently blocked.")
+            if re.search(r"(/etc/shadow|/etc/sudoers|\.ssh/id_|\.gnupg/|secrets\.env|agent-pairing\.json|\.env\b)", joined, re.IGNORECASE):
+                raise ValueError("LEVEL 3 RESTRICTED: Access to credential or secret paths is blocked.")
+            if bin_name == "rm" and any(re.match(r"^-[a-z]*r[a-z]*f|^-[a-z]*f[a-z]*r|--no-preserve-root", t) for t in argv):
+                raise ValueError("LEVEL 3 RESTRICTED: Recursive forced rm is permanently blocked.")
+
+            cwd_raw = str(args.get("cwd", "") or str(self.home_dir))
+            cwd_path = resolve_confined_home_path(cwd_raw, self.home_dir)
+            if not cwd_path.is_dir():
+                raise NotADirectoryError(f"Working directory does not exist: {cwd_path}")
+            timeout_s = max(1.0, min(60.0, float(args.get("timeoutSec", 15.0))))
+            resolved_bin = shutil.which(argv[0])
+            if not resolved_bin:
+                raise FileNotFoundError(f"Command binary not found on PATH: {argv[0]}")
+            exec_argv = [resolved_bin, *argv[1:]]
+            rc, out, err = self.run_cmd(exec_argv, timeout=timeout_s, cwd=str(cwd_path))
+            return {
+                "ok": rc == 0,
+                "verified": True,
+                "returncode": rc,
+                "cwd": str(cwd_path),
+                "stdout": redact_secrets((out or "")[:16_000]),
+                "stderr": redact_secrets((err or "")[:8_000]),
+                "message": f"Executed '{bin_name}' (exit {rc}).",
+            }
 
         raise ValueError(f"Unhandled allowlisted tool '{tool}'.")
 

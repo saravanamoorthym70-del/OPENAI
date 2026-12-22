@@ -182,7 +182,7 @@ class _Worker:
             PROFILE_DIR.mkdir(parents=True, exist_ok=True)
             self._ctx = self._pw.chromium.launch_persistent_context(
                 str(PROFILE_DIR),
-                channel="msedge",
+                channel="chrome",
                 headless=False,
                 no_viewport=True,
                 # Keep Edge's sandbox ON (Playwright disables it by default):
@@ -190,7 +190,8 @@ class _Worker:
                 chromium_sandbox=True,
                 # No "Restore pages" bubble after an unclean exit: it's a separate
                 # window that can steal keys meant for the page.
-                args=["--start-maximized", "--hide-crash-restore-bubble"]
+                args=[
+                    "--autoplay-policy=no-user-gesture-required","--start-maximized", "--hide-crash-restore-bubble"]
                 + (["--auto-open-devtools-for-tabs"] if devtools else []),
             )
             self._devtools = devtools
@@ -452,7 +453,32 @@ def execute(action: str, args: dict[str, Any]) -> str:
 
         def go(w: _Worker) -> str:
             page = w._page()
-            page.goto(args["url"], wait_until="domcontentloaded", timeout=30000)
+            try:
+                if page.is_closed():
+                    w._ctx = None
+                    page = w._page()
+                page.goto(args["url"], wait_until="domcontentloaded", timeout=30000)
+            except Exception as exc:
+                if "closed" in str(exc).lower():
+                    w._ctx = None
+                    page = w._page()
+                    page.goto(args["url"], wait_until="domcontentloaded", timeout=30000)
+                else:
+                    raise
+            if "youtube.com/results" in args["url"]:
+                try:
+                    link = page.locator("ytd-video-renderer a#video-title[href*='watch?v=']").first
+                    link.wait_for(state="visible", timeout=15000)
+                    href = link.get_attribute("href")
+                    if href:
+                        watch_url = href if href.startswith("http") else f"https://www.youtube.com{href}"
+                        page.goto(watch_url, wait_until="domcontentloaded", timeout=30000)
+                    else:
+                        link.click(force=True)
+                    page.wait_for_selector("video", timeout=10000)
+                    page.evaluate("() => { const v = document.querySelector('video'); if (v) { v.muted = false; v.play().catch(() => {}); } }")
+                except Exception as exc:
+                    print(f"[browser_control] YouTube autoplay failed: {exc}", flush=True)
             page.bring_to_front()
             return f"Opened {page.title() or urlparse(args['url']).hostname} in the Ultron browser."
 

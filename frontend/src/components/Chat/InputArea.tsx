@@ -642,6 +642,16 @@ export function InputArea() {
         return;
       }
 
+      if (intent.kind === 'speed') {
+        if (!fromVoice) setInput('');
+        toast.info(
+          intent.delta === 'slower'
+            ? 'Open Voice Mode to adjust speaking speed slower.'
+            : 'Open Voice Mode to adjust speaking speed faster.',
+        );
+        return;
+      }
+
       if (intent.kind === 'look') {
         if (!fromVoice) setInput('');
         fetch(`/v1/ultron/sentinel?on=${intent.look === 'humanoid'}`, {

@@ -6,6 +6,7 @@ export type UtteranceControl =
 export type CommandIntent =
   | { kind: 'stop'; releaseMic: boolean }
   | { kind: 'redirect'; instruction: string }
+  | { kind: 'speed'; delta: 'slower' | 'faster' }
   | { kind: 'navigate'; path: string; label: string }
   | { kind: 'look'; look: 'orb' | 'humanoid' }
   | { kind: 'clear' }
@@ -17,7 +18,7 @@ export type CommandIntent =
 export function parseUtteranceControl(value: string): UtteranceControl {
   const text = value.trim();
   if (
-    /^(?:ultron[, ]+)?(?:stop|wait|hold on|cancel|pause|enough|shut up|quiet|let me do it|don't click|do not click|ruko|bas|chup|niruthu|pothum|podhum|vendam|venam|stop pannu|wait pannu|pause pannu|naan pathukuren|naan paathukuren|நிறுத்து|போதும்|வேண்டாம்|காத்திரு)[.!\s]*$/i.test(
+    /^(?:ultron[, ]+)?(?:stop|wait|hold on|cancel|pause|enough|shut up|quiet|stop what you(?:'re| are) doing|let me do it|don't click|do not click|ruko|bas|chup|niruthu|pothum|podhum|vendam|venam|illa[, ]+adha\s+panna\s+vendam|adha\s+panna\s+vendam|stop pannu|wait pannu|pause pannu|naan pathukuren|naan paathukuren|நிறுத்து|போதும்|வேண்டாம்|காத்திரு)[.!\s]*$/i.test(
       text,
     )
   ) {
@@ -89,6 +90,22 @@ export function parseCommandIntent(raw: string): CommandIntent {
   }
   if (/^(?:\/new|(?:ultron[, ]+)?(?:start a )?new chat)[.!\s]*$/i.test(text)) {
     return { kind: 'new_chat' };
+  }
+
+  // Natural speaking-pace controls (EN / Tamil / Tanglish)
+  if (
+    /^(?:ultron[, ]+)?(?:(?:konjam\s+)?slow(?:\s*ah|\s*ly|\s+down)?\s+(?:pesu|pesunga|speak|talk)|speak\s+slower|talk\s+slower|slow\s+down|மெதுவா(?:க)?\s*பேசு(?:ங்க)?)[.!\s]*$/i.test(
+      text,
+    )
+  ) {
+    return { kind: 'speed', delta: 'slower' };
+  }
+  if (
+    /^(?:ultron[, ]+)?(?:(?:konjam\s+)?fast(?:\s*ah|\s*ly)?\s+(?:pesu|pesunga|speak|talk)|speak\s+faster|talk\s+faster|speed\s+up|வேகமா(?:க)?\s*பேசு(?:ங்க)?)[.!\s]*$/i.test(
+      text,
+    )
+  ) {
+    return { kind: 'speed', delta: 'faster' };
   }
 
   // Deep research command

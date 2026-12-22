@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { classifyIntent } from "./intentRouter.ts";
+import { classifyIntent, detectLanguage } from "./intentRouter.ts";
 
 test("NORMAL_CONVERSATION: ordinary greetings, general questions, and technical queries route cleanly", () => {
   for (const phrase of [
@@ -199,5 +199,18 @@ test("Short confirmations ('yes', 'yeah', 'ok', 'aamam') route to pending propos
     const bare = classifyIntent(reply);
     assert.equal(bare.intent, "conversation", `Expected bare "${reply}" without proposal to remain conversation`);
   }
+});
+
+test("detectLanguage distinguishes English, Tamil, Tanglish, and avoids English false positives", () => {
+  assert.equal(detectLanguage("Open Chrome and search for Python docs"), "en-IN");
+  assert.equal(detectLanguage("வணக்கம், Chrome திற"), "ta-IN");
+  assert.equal(detectLanguage("Indha window close pannu"), "ta-Latn");
+  assert.equal(detectLanguage("Konjam slow ah pesu"), "ta-Latn");
+  assert.equal(detectLanguage("Illa, adha panna vendam"), "ta-Latn");
+  assert.equal(detectLanguage("screen la enna error irukku"), "ta-Latn");
+  // Stickiness: short neutral acknowledgment preserves prior Tamil/Tanglish context
+  assert.equal(detectLanguage("ok", "ta-Latn"), "ta-Latn");
+  assert.equal(detectLanguage("ok", "ta-IN"), "ta-IN");
+  assert.equal(detectLanguage("ok", "en-IN"), "en-IN");
 });
 
