@@ -6,6 +6,8 @@
  * live row toward the target so changes never snap.
  */
 
+import type { OverlayAnnotation } from './overlayAnnotations';
+
 export type OrbState =
   | 'idle' | 'wake' | 'listen' | 'easy' | 'normal' | 'hard' | 'tool' | 'speak' | 'success' | 'error';
 export type Effort = 'easy' | 'normal' | 'hard';
@@ -101,6 +103,7 @@ export type OrbEvent =
   | { type: 'agent'; agent: string; stage: string; label: string; detail?: string; riskTier?: 'auto' | 'approval' }
   | { type: 'step'; agent: string; stage: string; label: string; detail?: string; stepIndex?: number; totalSteps?: number; riskTier?: 'auto' | 'approval' }
   | { type: 'sources'; provider: 'gemini' | 'unavailable'; sources: ResearchSourceRef[]; warning?: string }
+  | { type: 'annotations'; annotations: OverlayAnnotation[] }
   | { type: 'error' };
 
 export const FRAME_MARK = '\x1e';

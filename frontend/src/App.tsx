@@ -21,6 +21,8 @@ import { OptInModal } from './components/OptInModal';
 import { UpdateChecker } from './components/Desktop/UpdateChecker';
 import { track, hashId } from './lib/analytics';
 import { offerAnalyticsChoice } from './lib/analytics-invitation';
+import { SkydiveOverlay } from './components/SkydiveOverlay';
+import { isSkydiveStandaloneUrl, registerTauriSkydiveShortcut } from './lib/skydiveWindow';
 
 export default function App() {
   const [setupDone, setSetupDone] = useState(!isTauri());
@@ -175,8 +177,25 @@ export default function App() {
   }, []);
 
   const toggleSystemPanel = useAppStore((s) => s.toggleSystemPanel);
+  const skydiveActive = useAppStore((s) => s.skydiveActive);
+  const setSkydiveActive = useAppStore((s) => s.setSkydiveActive);
+  const toggleSkydive = useAppStore((s) => s.toggleSkydive);
+  const standaloneSkydive = isSkydiveStandaloneUrl();
   const navigate = useNavigate();
   const location = useLocation();
+
+  // Optional Tauri OS-level global shortcut (Ctrl+Shift+U)
+  useEffect(() => {
+    let cleanup: (() => void) | undefined;
+    void registerTauriSkydiveShortcut(() => {
+      toggleSkydive();
+    }).then((fn) => {
+      cleanup = fn;
+    });
+    return () => {
+      cleanup?.();
+    };
+  }, [toggleSkydive]);
 
   // Global keyboard shortcuts
   useEffect(() => {
@@ -189,6 +208,10 @@ export default function App() {
         e.preventDefault();
         toggleSystemPanel();
       }
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'u') {
+        e.preventDefault();
+        toggleSkydive();
+      }
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'v') {
         e.preventDefault();
         navigate(location.pathname === '/ultron' ? '/' : '/ultron');
@@ -200,8 +223,23 @@ export default function App() {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [commandPaletteOpen, location.pathname, navigate, setCommandPaletteOpen, toggleSystemPanel]);
+  }, [commandPaletteOpen, location.pathname, navigate, setCommandPaletteOpen, toggleSkydive, toggleSystemPanel]);
 
+  if (standaloneSkydive) {
+    return (
+      <>
+        <SkydiveOverlay
+          isSkydiveActive={true}
+          standaloneWindow={true}
+          onExit={() => {
+            if (window.opener) window.close();
+            else navigate('/ultron');
+          }}
+        />
+        <Toaster position="bottom-right" />
+      </>
+    );
+  }
 
   if (!setupDone) {
     return <SetupScreen onReady={handleSetupReady} />;
@@ -230,6 +268,10 @@ export default function App() {
       {optInModalOpen && (
         <OptInModal onClose={() => setOptInModalOpen(false)} />
       )}
+      <SkydiveOverlay
+        isSkydiveActive={skydiveActive}
+        onExit={() => setSkydiveActive(false)}
+      />
     </>
   );
 }

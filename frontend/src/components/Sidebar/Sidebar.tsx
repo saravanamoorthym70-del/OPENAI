@@ -20,6 +20,7 @@ import {
   AudioLines,
   Sparkles,
   Wrench,
+  PictureInPicture2,
 } from 'lucide-react';
 import { ConversationList } from './ConversationList';
 import { useAppStore } from '../../lib/store';
@@ -40,6 +41,8 @@ export function Sidebar() {
 
   const settings = useAppStore((s) => s.settings);
   const updateSettings = useAppStore((s) => s.updateSettings);
+  const skydiveActive = useAppStore((s) => s.skydiveActive);
+  const toggleSkydive = useAppStore((s) => s.toggleSkydive);
 
   const ThemeIcon = settings.theme === 'light' ? Sun : settings.theme === 'dark' ? Moon : Monitor;
   const nextTheme = settings.theme === 'light' ? 'dark' : settings.theme === 'dark' ? 'system' : 'light';
@@ -233,6 +236,28 @@ export function Sidebar() {
                 </button>
               );
             })}
+            <button
+              type="button"
+              onClick={toggleSkydive}
+              className="mt-1 flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-sm transition-colors w-full text-left cursor-pointer"
+              style={{
+                background: skydiveActive ? 'var(--color-accent-subtle)' : 'transparent',
+                color: skydiveActive ? 'var(--color-accent)' : 'var(--color-text-secondary)',
+                border: skydiveActive ? '1px solid var(--color-accent)' : '1px solid transparent',
+              }}
+              title="Toggle Skydive Mode (Ctrl+Shift+U)"
+            >
+              <span className="flex items-center gap-3 whitespace-nowrap shrink-0">
+                <PictureInPicture2 size={16} />
+                Skydive Mode
+              </span>
+              <kbd
+                className="text-[10px] px-1.5 py-0.5 rounded font-mono"
+                style={{ background: 'var(--color-bg-tertiary)', color: 'var(--color-text-tertiary)' }}
+              >
+                ⌃⇧U
+              </kbd>
+            </button>
           </nav>
         </div>
       </aside>

@@ -864,6 +864,186 @@ class TestUltronLinuxAgent(unittest.TestCase):
             self.assertEqual(x_list["backend"], "wmctrl")
             self.assertEqual(x_focus["backend"], "wmctrl")
 
+    def test_release12_wake_word_state_machine_endpoints_and_stop_reset(self) -> None:
+        from wake_word import WakeWordEngine, matches_wake_phrase, strip_wake_phrase
+
+        self.assertTrue(matches_wake_phrase("Hey Ultron, what is my CPU usage?"))
+        self.assertTrue(matches_wake_phrase("Ultron open Firefox"))
+        self.assertFalse(matches_wake_phrase("What is the weather today?"))
+        self.assertEqual(strip_wake_phrase("Hey Ultron, what is the battery?"), "what is the battery?")
+
+        # Endpoint 1: default 'off'
+        c0, d0 = self._request("/v1/wake-word/status", token=self.token)
+        self.assertEqual(c0, 200)
+        self.assertEqual(d0["state"], "off")
+
+        # Endpoint 2: enable when no python audio backend -> graceful 'unavailable' fallback
+        with mock.patch("wake_word.WakeWordEngine.detect_backend", return_value="none"):
+            c1, d1 = self._request(
+                "/v1/wake-word/toggle",
+                method="POST",
+                body={"enabled": True},
+                token=self.token,
+            )
+            self.assertEqual(c1, 200)
+            self.assertEqual(d1["state"], "unavailable")
+            self.assertTrue(d1["browser_fallback"])
+
+        # Endpoint 3: trigger -> 'awake', then /v1/stop -> resets back to 'off'
+        c2, d2 = self._request(
+            "/v1/wake-word/trigger",
+            method="POST",
+            body={"phrase": "Hey Ultron", "ttl_seconds": 30},
+            token=self.token,
+        )
+        self.assertEqual(c2, 200)
+        self.assertEqual(d2["state"], "awake")
+
+        c_stop, d_stop = self._request(
+            "/v1/stop",
+            method="POST",
+            body={"reason": "Escx2"},
+            token=self.token,
+        )
+        self.assertEqual(c_stop, 200)
+        self.assertEqual(d_stop["wake_word"]["state"], "off")
+
+        # Simulated available engine transitions off -> listening_wake -> awake -> off
+        eng = WakeWordEngine(backend_override="openwakeword")
+        self.assertEqual(eng.get_status()["state"], "off")
+        self.assertEqual(eng.set_enabled(True)["state"], "listening_wake")
+        self.assertEqual(eng.trigger_detected("Ultron")["state"], "awake")
+        self.assertEqual(eng.reset_to_off("Escx2")["state"], "off")
+
+    def test_release12_system_stats_volume_network_close_app_power_and_clipboard(self) -> None:
+        # 1. get_system_stats reads synthetic power_supply + thermal + real cpu/ram/disk
+        with tempfile.TemporaryDirectory() as ps_dir, tempfile.TemporaryDirectory() as th_dir:
+            bat = Path(ps_dir) / "BAT0"
+            bat.mkdir()
+            (bat / "capacity").write_text("84\n", encoding="utf-8")
+            (bat / "status").write_text("Discharging\n", encoding="utf-8")
+            tz = Path(th_dir) / "thermal_zone0"
+            tz.mkdir()
+            (tz / "temp").write_text("47500\n", encoding="utf-8")
+            self.state.power_supply_dir = Path(ps_dir)
+            self.state.thermal_dir = Path(th_dir)
+
+            c_stats, stats = self._request(
+                "/v1/execute",
+                method="POST",
+                body={"tool": "get_system_stats", "args": {}},
+                token=self.token,
+            )
+        self.assertEqual(c_stats, 200)
+        self.assertTrue(stats["ok"])
+        self.assertEqual(stats["battery_percent"], 84)
+        self.assertEqual(stats["thermal_celsius"], 47.5)
+        self.assertGreater(stats["cpu_count"], 0)
+        self.assertGreater(stats["ram_total_mb"], 0)
+
+        # 2. set_volume & mute_audio + validation
+        with mock.patch("ultron_linux_agent.shutil.which", side_effect=lambda n: "/usr/bin/wpctl" if n == "wpctl" else None):
+            with mock.patch.object(self.state, "run_cmd", return_value=(0, "", "")) as run_mock:
+                c_vol, d_vol = self._request(
+                    "/v1/execute",
+                    method="POST",
+                    body={"tool": "set_volume", "args": {"level": 65}},
+                    token=self.token,
+                )
+                c_mute, d_mute = self._request(
+                    "/v1/execute",
+                    method="POST",
+                    body={"tool": "mute_audio", "args": {"muted": True}},
+                    token=self.token,
+                )
+        self.assertEqual(c_vol, 200)
+        self.assertEqual(d_vol["volume_percent"], 65)
+        self.assertEqual(c_mute, 200)
+        self.assertTrue(d_mute["muted"])
+        self.assertEqual(run_mock.call_args_list[0][0][0], ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "65%"])
+        self.assertEqual(run_mock.call_args_list[1][0][0], ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1"])
+
+        c_bad_vol, _ = self._request(
+            "/v1/execute",
+            method="POST",
+            body={"tool": "set_volume", "args": {"level": 150}},
+            token=self.token,
+        )
+        self.assertEqual(c_bad_vol, 400)
+
+        # 3. get_network_status, toggle_wifi, toggle_bluetooth
+        with mock.patch("ultron_linux_agent.shutil.which", side_effect=lambda n: f"/usr/bin/{n}" if n in ("nmcli", "rfkill") else None):
+            with mock.patch.object(
+                self.state,
+                "run_cmd",
+                side_effect=[
+                    (0, "wlp0s20f3:wifi:connected:HomeWiFi\n", ""),
+                    (0, "enabled\n", ""),
+                    (0, "0: hci0: Bluetooth\n\tSoft blocked: no\n", ""),
+                    (0, "", ""),
+                    (0, "", ""),
+                ],
+            ):
+                c_net, d_net = self._request("/v1/execute", method="POST", body={"tool": "get_network_status", "args": {}}, token=self.token)
+                c_wifi, d_wifi = self._request("/v1/execute", method="POST", body={"tool": "toggle_wifi", "args": {"enabled": False}}, token=self.token)
+                c_bt, d_bt = self._request("/v1/execute", method="POST", body={"tool": "toggle_bluetooth", "args": {"enabled": True}}, token=self.token)
+        self.assertEqual(c_net, 200)
+        self.assertEqual(d_net["wifi"], "enabled")
+        self.assertEqual(d_net["bluetooth"], "on")
+        self.assertEqual(c_wifi, 200)
+        self.assertFalse(d_wifi["wifi_enabled"])
+        self.assertEqual(c_bt, 200)
+        self.assertTrue(d_bt["bluetooth_enabled"])
+
+        # 4. close_app rejects protected processes & shell chars, succeeds safely on user apps
+        c_prot, d_prot = self._request(
+            "/v1/execute",
+            method="POST",
+            body={"tool": "close_app", "args": {"app": "systemd"}},
+            token=self.token,
+        )
+        self.assertEqual(c_prot, 400)
+        self.assertIn("protected", d_prot["error"].lower())
+
+        with mock.patch("ultron_linux_agent.shutil.which", side_effect=lambda n: "/usr/bin/pkill" if n == "pkill" else None):
+            with mock.patch.object(self.state, "run_cmd", return_value=(0, "", "")):
+                c_close, d_close = self._request(
+                    "/v1/execute",
+                    method="POST",
+                    body={"tool": "close_app", "args": {"app": "firefox"}},
+                    token=self.token,
+                )
+        self.assertEqual(c_close, 200)
+        self.assertEqual(d_close["app"], "firefox")
+
+        # 5. system_power validation + execution mock
+        c_bad_pwr, _ = self._request(
+            "/v1/execute",
+            method="POST",
+            body={"tool": "system_power", "args": {"action": "halt_and_catch_fire"}},
+            token=self.token,
+        )
+        self.assertEqual(c_bad_pwr, 400)
+
+        with mock.patch("ultron_linux_agent.shutil.which", side_effect=lambda n: f"/usr/bin/{n}" if n in ("loginctl", "systemctl") else None):
+            with mock.patch.object(self.state, "run_cmd", return_value=(0, "", "")):
+                c_lock, d_lock = self._request("/v1/execute", method="POST", body={"tool": "system_power", "args": {"action": "lock"}}, token=self.token)
+                c_susp, d_susp = self._request("/v1/execute", method="POST", body={"tool": "system_power", "args": {"action": "suspend"}}, token=self.token)
+        self.assertEqual(c_lock, 200)
+        self.assertEqual(d_lock["action"], "lock")
+        self.assertEqual(c_susp, 200)
+        self.assertEqual(d_susp["action"], "suspend")
+
+        # 6. clipboard_read / clipboard_write aliases
+        with mock.patch("ultron_linux_agent.shutil.which", side_effect=lambda n: "/usr/bin/wl-paste" if n == "wl-paste" else "/usr/bin/wl-copy" if n == "wl-copy" else None):
+            with mock.patch.object(self.state, "run_cmd", side_effect=[(0, "", ""), (0, "copied hello", "")]):
+                c_cw, d_cw = self._request("/v1/execute", method="POST", body={"tool": "clipboard_write", "args": {"text": "copied hello"}}, token=self.token)
+                c_cr, d_cr = self._request("/v1/execute", method="POST", body={"tool": "clipboard_read", "args": {}}, token=self.token)
+        self.assertEqual(c_cw, 200)
+        self.assertTrue(d_cw["ok"])
+        self.assertEqual(c_cr, 200)
+        self.assertEqual(d_cr["text"], "copied hello")
+
 
 if __name__ == "__main__":
     unittest.main()

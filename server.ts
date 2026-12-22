@@ -3,6 +3,7 @@ import { createRequire } from 'module';
 import { pathToFileURL } from 'url';
 import express, { type Request, type Response } from 'express';
 import { createCompanionRuntime } from './server/companionRouter.ts';
+import { createSkydiveRouter } from './server/skydiveRouter.ts';
 import {
   DEFAULT_RESEARCH_TIMEOUT_MS,
   analyzeCodeOrError,
@@ -14,7 +15,7 @@ import {
   runGroundedWebResearch,
   type CompanionLanguage,
 } from './server/gemini.ts';
-import { classifyIntent } from './server/intentRouter.ts';
+import { classifyIntent, detectAutonomousScreenContext } from './server/intentRouter.ts';
 import {
   AuditLogger,
   SessionAuthManager,
@@ -2074,6 +2075,12 @@ async function startServer() {
       return `I understood your question, but no live AI model is currently connected (GEMINI_API_KEY is not set on the server and Ollama is unreachable at ${baseUrl}). Configure GEMINI_API_KEY or start local Ollama to enable full conversational replies.`;
     };
 
+    const screenFrameFromBody =
+      typeof req.body?.screen_frame === 'string' && req.body.screen_frame.startsWith('data:image/')
+        ? req.body.screen_frame
+        : undefined;
+    const autoCtx = detectAutonomousScreenContext(lastUser);
+
     // Path 0: Hands-free voice confirmation / cancellation for pending riskTier="approval" actions
     const voiceApproval = await companion.resolvePendingApprovalByVoice(lastUser, emitStage);
     if (voiceApproval.matched) {
@@ -2086,9 +2093,50 @@ async function startServer() {
         };
       }
     }
-    // Path 1: CLARIFICATION_REQUIRED (bare/referential commands — never run blindly)
+    // Path 1: CLARIFICATION_REQUIRED (if screen/agent is live and deictic, observe first up to 3 safe steps)
     else if (intent.intent === 'ambiguous') {
-      reply = intent.clarificationPrompt || 'Could you clarify which app, target, or action you mean?';
+      const preScreen = companion.getScreenStatus();
+      const canInspectLive =
+        autoCtx.triggered &&
+        (companion.isLocalAgentConnected() ||
+          Boolean(screenFrameFromBody) ||
+          preScreen.hasFreshFrame ||
+          preScreen.hasOcr ||
+          preScreen.hasAccessibility);
+
+      if (canInspectLive) {
+        writeEvent({ type: 'effort', level: 'normal' });
+        writeEvent({
+          type: 'status',
+          stage: 'executing_action',
+          label: 'Inspecting live screen context',
+          detail: 'Gathering active window, OCR, and visible controls before answering.',
+        });
+        const loopRes = await companion.runAutonomousScreenLoop({
+          prompt: lastUser,
+          language: intent.language,
+          imageDataUrl: screenFrameFromBody,
+          maxSteps: 3,
+        });
+        if (loopRes.observed.annotations.length > 0) {
+          writeEvent({ type: 'annotations', annotations: loopRes.observed.annotations });
+        }
+        if (loopRes.observed.hasContext && loopRes.observed.controls.length > 0) {
+          const labels = loopRes.observed.controls.slice(0, 4).map((c) => c.label).join(', ');
+          reply = `I highlighted ${loopRes.observed.controls.length} visible control(s)${loopRes.observed.activeWindow ? ` in ${loopRes.observed.activeWindow}` : ''}: ${labels}. Tell me which one to click by name.`;
+          toolUsed = {
+            name: 'observe_screen_context',
+            args: { maxSteps: loopRes.maxSteps },
+            result: `Highlighted ${loopRes.observed.controls.length} control(s)`,
+          };
+        } else if (loopRes.observed.hasContext) {
+          reply = `${loopRes.observed.summary} ${intent.clarificationPrompt || 'Which control should I target?'}`;
+        } else {
+          reply = intent.clarificationPrompt || 'Could you clarify which app, target, or action you mean?';
+        }
+      } else {
+        reply = intent.clarificationPrompt || 'Could you clarify which app, target, or action you mean?';
+      }
     }
     // Path 2: WEB_RESEARCH (grounded Google Search via Gemini; 8s timeout, honest unavailable if unconfigured/rate-limited)
     else if (intent.intent === 'web_research') {
@@ -2251,22 +2299,61 @@ async function startServer() {
         }
       }
     }
-    // Path 6: SCREEN_UNDERSTANDING (EN / Tamil / Tanglish)
+    // Path 6: SCREEN_UNDERSTANDING (EN / Tamil / Tanglish — triggers live observation when authorized/connected)
     else if (intent.intent === 'screen_understanding') {
-      const screen = companion.getScreenStatus();
+      let observed: Awaited<ReturnType<typeof companion.observeScreenContext>> | null = null;
       const agentConnected = companion.isLocalAgentConnected();
-      const hasContext = screen.hasFreshFrame || screen.hasOcr || screen.hasAccessibility;
+      if (agentConnected || screenFrameFromBody) {
+        writeEvent({
+          type: 'status',
+          stage: 'executing_action',
+          label: 'Inspecting live screen context',
+          detail: 'Reading active window, accessibility tree, and screen text.',
+        });
+        observed = await companion.observeScreenContext({
+          prompt: lastUser,
+          language: intent.language,
+          imageDataUrl: screenFrameFromBody,
+          includeVision: Boolean(screenFrameFromBody) || companion.getScreenStatus().geminiVisionAuthorized,
+        });
+        if (observed.annotations.length > 0) {
+          writeEvent({ type: 'annotations', annotations: observed.annotations });
+        }
+      }
+
+      const screen = companion.getScreenStatus();
+      const hasContext =
+        Boolean(observed?.hasContext) || screen.hasFreshFrame || screen.hasOcr || screen.hasAccessibility;
+      const canUseAiWithScreen =
+        hasContext &&
+        (screen.geminiVisionAuthorized || Boolean(screenFrameFromBody) || (agentConnected && (screen.hasOcr || screen.hasAccessibility || Boolean(observed?.activeWindow))));
 
       if (!screen.geminiVisionAuthorized && !hasContext) {
         reply = agentConnected
           ? 'Screen inspection is paused or no frame has been captured yet, and Gemini Vision is currently disabled. Grant screen permission and trigger a capture in Companion → Screen Awareness to let me read what is on your screen.'
           : 'I cannot see your Linux desktop right now because no screen frame has been shared and the local Linux agent is disconnected. Share a window/screen in Companion → Screen Awareness (with Gemini Vision opt-in if you want cloud analysis), or pair your local Linux agent for AT-SPI and OCR inspection.';
-      } else if (hasContext && (screen.hasOcr || screen.hasAccessibility) && screen.geminiVisionAuthorized) {
+      } else if (canUseAiWithScreen) {
         writeEvent({ type: 'effort', level: 'normal' });
+        const contextNote = observed?.visionSummary
+          ? `[Live Screen Summary${observed.activeWindow ? ` · ${observed.activeWindow}` : ''}: ${observed.visionSummary}]`
+          : observed?.activeWindow
+            ? `[Active Window: ${observed.activeWindow}]`
+            : '';
+        const historyWithScreen = contextNote
+          ? [
+              ...(normalizedHistory.length > 0 ? normalizedHistory.slice(0, -1) : []),
+              { role: 'user' as const, content: `${contextNote}\n\n${lastUser}` },
+            ]
+          : normalizedHistory.length > 0
+            ? normalizedHistory
+            : [{ role: 'user' as const, content: lastUser }];
+
         const outcome = await companion.streamConversation({
-          messages: normalizedHistory.length > 0 ? normalizedHistory : [{ role: 'user', content: lastUser }],
+          messages: historyWithScreen,
           language: intent.language,
           includeScreenContext: true,
+          allowLocalContext: agentConnected || Boolean(screenFrameFromBody),
+          activeWindowHint: observed?.activeWindow ?? null,
           signal: reqAbort.signal,
           onDelta: (delta) => {
             streamedLive = true;
@@ -2275,8 +2362,12 @@ async function startServer() {
           },
         });
         if (!streamedLive && !outcome.interrupted) {
-          const p = await companion.getActiveAiProvider();
-          reply = `Screen context is available, but ${providerStatusNotice(intent.language, p.ollamaBaseUrl)}`;
+          if (observed?.visionSummary || observed?.ocrText || observed?.activeWindow) {
+            reply = observed.visionSummary || observed.summary;
+          } else {
+            const p = await companion.getActiveAiProvider();
+            reply = `Screen context is available, but ${providerStatusNotice(intent.language, p.ollamaBaseUrl)}`;
+          }
         }
       } else if (hasContext && !screen.geminiVisionAuthorized) {
         const preview = screen.hasOcr ? ` Local OCR text is available (${screen.ocrText.length} chars).` : '';
@@ -2353,12 +2444,26 @@ async function startServer() {
       } else {
         // Real conversational AI reply via Gemini or Ollama (preserving multi-turn history)
         writeEvent({ type: 'effort', level: lastUser.length > 100 ? 'hard' : 'normal' });
+        let autoObserved: Awaited<ReturnType<typeof companion.observeScreenContext>> | null = null;
+        if (autoCtx.triggered && (companion.isLocalAgentConnected() || screenFrameFromBody)) {
+          autoObserved = await companion.observeScreenContext({
+            prompt: lastUser,
+            language: intent.language,
+            imageDataUrl: screenFrameFromBody,
+            includeVision: Boolean(screenFrameFromBody) || companion.getScreenStatus().geminiVisionAuthorized,
+          });
+          if (autoObserved.annotations.length > 0) {
+            writeEvent({ type: 'annotations', annotations: autoObserved.annotations });
+          }
+        }
         const startedAt = Date.now();
         try {
           const outcome = await companion.streamConversation({
             messages: normalizedHistory.length > 0 ? normalizedHistory : [{ role: 'user', content: lastUser }],
             language: intent.language,
-            includeScreenContext: false,
+            includeScreenContext: Boolean(autoObserved?.hasContext),
+            allowLocalContext: Boolean(autoObserved?.hasContext),
+            activeWindowHint: autoObserved?.activeWindow ?? null,
             signal: reqAbort.signal,
             onDelta: (delta) => {
               streamedLive = true;
@@ -2520,6 +2625,15 @@ async function startServer() {
 
   // Ultron Ultimate Companion API (Gemini intelligence, safety approvals, local Linux agent bridge)
   app.use('/v1/companion', companion.router);
+
+  // Skydive Mode API (On-Demand Floating Voice Overlay)
+  const skydiveRuntime = createSkydiveRouter({
+    companion,
+    auditLogger,
+    getUserId,
+    recordUltronAction,
+  });
+  app.use('/api/skydive', skydiveRuntime.router);
 
   // Ultron Autonomous Engineering System (bridges via stdin/stdout JSON-RPC to src/ultron/engineering/)
   const engineeringRuntime = createEngineeringRuntime({

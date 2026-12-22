@@ -398,23 +398,37 @@ test("End-to-end voice commands execute real Wayland ydotool dispatch through pa
     { encoding: "utf-8", mode: 0o755 },
   );
 
+  for (const stubName of ["gnome-screenshot", "grim", "spectacle", "tesseract"]) {
+    fs.writeFileSync(
+      path.join(tmpDir, stubName),
+      "#!/usr/bin/env sh\nexit 1\n",
+      { encoding: "utf-8", mode: 0o755 },
+    );
+  }
+
   const agentPort = await getFreePort();
   const agentToken = "ultron-ydotool-e2e-token-123456";
   const agentUrl = `http://127.0.0.1:${agentPort}`;
 
+  const cleanEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    PATH: `${tmpDir}:${process.env.PATH || ""}`,
+    XDG_SESSION_TYPE: "wayland",
+    ULTRON_AGENT_HOST: "127.0.0.1",
+    ULTRON_AGENT_PORT: String(agentPort),
+    ULTRON_AGENT_TOKEN: agentToken,
+    ULTRON_YDOTOOL_SOCKET: fakeSock,
+    ULTRON_EPHEMERAL_TOKEN: "1",
+    FAKE_YD_LOG: logFile,
+  };
+  delete cleanEnv.DISPLAY;
+  delete cleanEnv.WAYLAND_DISPLAY;
+  delete cleanEnv.DBUS_SESSION_BUS_ADDRESS;
+  delete cleanEnv.AT_SPI_BUS_ADDRESS;
+
   const agentProc = spawn("python3", ["local_agent/ultron_linux_agent.py"], {
     cwd: process.cwd(),
-    env: {
-      ...process.env,
-      PATH: `${tmpDir}:${process.env.PATH || ""}`,
-      XDG_SESSION_TYPE: "wayland",
-      ULTRON_AGENT_HOST: "127.0.0.1",
-      ULTRON_AGENT_PORT: String(agentPort),
-      ULTRON_AGENT_TOKEN: agentToken,
-      ULTRON_YDOTOOL_SOCKET: fakeSock,
-      ULTRON_EPHEMERAL_TOKEN: "1",
-      FAKE_YD_LOG: logFile,
-    },
+    env: cleanEnv,
     stdio: "pipe",
   });
 

@@ -83,27 +83,72 @@ function isScreenUnderstandingQuery(text: string, lower: string): boolean {
   if (
     /ஸ்கிரீன்.*(என்ன|படி|பிழை|காட்டு|விளக்கு|சொல்லு)/.test(text) ||
     /திரையில்.*(என்ன|படி|பிழை|காட்டு|விளக்கு|சொல்லு)/.test(text) ||
-    /பிழை.*(படி|காட்டு|விளக்கு)/.test(text)
+    /பிழை.*(படி|காட்டு|விளக்கு)/.test(text) ||
+    /^(?:இது\s+என்ன(?:\s+பிழை)?|இதை\s+(?:சரி\s*(?:செய்|பண்ணு)|விளக்கு|படி|பார்))/.test(text)
   ) {
     return true;
   }
 
   // Tanglish screen queries
   if (
-    /\bscreen\s*la\s+(?:enna|ennavo|ethavadhu|error|text)\b/i.test(lower) ||
-    /\b(?:screen|window)\s+(?:paaru|paarunga|padi|padinga|sollu|sollunga|explain\s+pannu|read\s+pannu)\b/i.test(lower)
+    /\bscreen[\s-]*la\s+(?:enna|ennavo|ethavadhu|error|text|irukku)\b/i.test(lower) ||
+    /\b(?:screen|window)\s+(?:paaru|paarunga|padi|padinga|sollu|sollunga|explain\s+pannu|read\s+pannu)\b/i.test(lower) ||
+    /\b(?:idhu\s+enna(?:\s+error)?|idha\s+(?:paaru|paarunga|fix\s+pannu|explain\s+pannu|sollu|padi))\b/i.test(lower)
   ) {
     return true;
   }
 
-  // English screen queries
+  // English screen & deictic error queries
   return (
     /\bwhat(?:'s|\s+is|\s+are)?\s+(?:currently\s+)?(?:on|shown\s+on|visible\s+on|displayed\s+on)\s+(?:my\s+|the\s+)?(?:screen|display|desktop|window)\b/i.test(lower) ||
+    /\b(?:what(?:'s|\s+is)\s+this\s+error|explain\s+this\s+error|fix\s+this(?:\s+error)?|what(?:'s|\s+is)\s+wrong\s+(?:here|on\s+(?:my\s+|the\s+)?screen))\b/i.test(lower) ||
     /\b(?:read|describe|explain|summarize|analyze|analyse|inspect|check|look\s+at|show\s+me)\s+(?:the\s+|my\s+|this\s+|current\s+)?(?:errors?\s+on\s+(?:my\s+|the\s+)?)?(?:screen|display|desktop|window|page)\b/i.test(lower) ||
     /\b(?:read|list|explain|find|fix)\s+(?:the\s+|any\s+)?errors?\s+(?:on|in)\s+(?:my\s+|the\s+|this\s+)?(?:screen|window|terminal|editor|ide)\b/i.test(lower) ||
     /\bwhat\s+(?:errors?|messages?|dialogs?|apps?|windows?)\s+(?:are|is)\s+(?:on|visible\s+on|open\s+on)\s+(?:my\s+|the\s+)?(?:screen|desktop)\b/i.test(lower) ||
     /\bcan\s+you\s+see\s+(?:my\s+)?screen\b/i.test(lower)
   );
+}
+
+export interface AutonomousScreenContextMatch {
+  triggered: boolean;
+  reason: string;
+  isActionableClick: boolean;
+  language: DetectedLanguage;
+}
+
+/**
+ * Detects whether a user utterance refers to visible screen context, deictic
+ * errors ("what's this error", "fix this", "idhu enna"), or generic clicks on
+ * screen elements ("click the button") that benefit from fresh screen grounding.
+ */
+export function detectAutonomousScreenContext(rawInput: string): AutonomousScreenContextMatch {
+  const text = rawInput.trim().replace(/[.?!]+$/, "").trim();
+  const lower = text.toLowerCase();
+  const language = detectLanguage(rawInput);
+
+  if (!text) {
+    return { triggered: false, reason: "empty", isActionableClick: false, language };
+  }
+
+  if (isScreenUnderstandingQuery(text, lower)) {
+    return {
+      triggered: true,
+      reason: "screen_or_deictic_error_query",
+      isActionableClick: false,
+      language,
+    };
+  }
+
+  if (/^(?:please\s+)?(?:click|tap|press|double[\s-]?click|right[\s-]?click)\s+(?:the\s+|this\s+|that\s+)?(?:button|link|icon|menu|tab|item|box|error|one)\b/i.test(lower)) {
+    return {
+      triggered: true,
+      reason: "deictic_click_target",
+      isActionableClick: true,
+      language,
+    };
+  }
+
+  return { triggered: false, reason: "none", isActionableClick: false, language };
 }
 
 function isWebResearchQuery(text: string, lower: string): boolean {

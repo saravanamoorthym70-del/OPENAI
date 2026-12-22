@@ -12,6 +12,7 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "Ultron",
         "width": 1280,
         "height": 800,
@@ -21,6 +22,22 @@
         "fullscreen": false,
         "decorations": true,
         "transparent": false
+      },
+      {
+        "label": "skydive",
+        "title": "Ultron Skydive",
+        "url": "/?mode=skydive",
+        "width": 420,
+        "height": 180,
+        "minWidth": 380,
+        "minHeight": 160,
+        "resizable": true,
+        "fullscreen": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "visible": false,
+        "skipTaskbar": true
       }
     ],
     "security": {

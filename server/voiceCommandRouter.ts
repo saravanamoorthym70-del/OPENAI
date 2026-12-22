@@ -188,21 +188,127 @@ export function parseDesktopVoiceCommand(rawInput: string): ParsedDesktopVoiceCo
     }
   }
 
-  // 2. Lock Screen (high-risk -> always requires explicit confirmation)
+  // 2. Lock Screen & System Power (high-risk -> always requires explicit confirmation)
   if (
     /\b(lock\s+(?:the\s+|my\s+)?(?:screen|computer|laptop|desktop|session|pc)|screen\s+lock)\b/i.test(lower) ||
     /ஸ்கிரீன்\s*லாக்/.test(text)
   ) {
     return makeParsed("lock_screen", {}, "Lock the Linux desktop session", true);
   }
+  if (/^(?:please\s+)?(?:power\s+lock|system\s+power\s+lock)$/i.test(lower)) {
+    return makeParsed("system_power", { action: "lock" }, "Lock desktop session (system power)", true);
+  }
+  if (
+    /\b(suspend|sleep)\s+(?:the\s+|my\s+)?(?:laptop|computer|system|pc|desktop|machine)\b/i.test(lower) ||
+    /^(?:please\s+)?(?:suspend|sleep\s+now)$/i.test(lower) ||
+    /\b(?:laptop|system|pc)\s+suspend\s+(?:pannu|pannunga)\b/i.test(lower) ||
+    /சஸ்பெண்ட்\s*(?:செய்|பண்ணு)/.test(text)
+  ) {
+    return makeParsed("system_power", { action: "suspend" }, "Suspend the Linux host", true);
+  }
+  if (
+    /\b(reboot|restart)\s+(?:the\s+|my\s+)?(?:laptop|computer|system|pc|desktop|machine)\b/i.test(lower) ||
+    /^(?:please\s+)?(?:reboot|restart\s+now)$/i.test(lower) ||
+    /\b(?:laptop|system|pc)?\s*(?:reboot|restart)\s+(?:pannu|pannunga)\b/i.test(lower) ||
+    /(?:ரீபூட்|ரீஸ்டார்ட்)\s*(?:செய்|பண்ணு)/.test(text)
+  ) {
+    return makeParsed("system_power", { action: "reboot" }, "Reboot the Linux host", true);
+  }
+  if (
+    /\b(shut\s*down|power\s*off)\s+(?:the\s+|my\s+)?(?:laptop|computer|system|pc|desktop|machine)\b/i.test(lower) ||
+    /^(?:please\s+)?(?:shut\s*down|power\s*off)(?:\s+now)?$/i.test(lower) ||
+    /\b(?:laptop|system|pc)?\s*(?:shut\s*down|power\s*off)\s+(?:pannu|pannunga)\b/i.test(lower) ||
+    /(?:ஷட்டவுன்|ஆஃப்\s*செய்)/.test(text)
+  ) {
+    return makeParsed("system_power", { action: "shutdown" }, "Shut down the Linux host", true);
+  }
 
-  // 3. Volume Control (increase/decrease/mute)
-  if (/\b(volume|audio|sound)\b/i.test(lower) || /\b(mute|unmute)\b/i.test(lower)) {
-    if (/\b(mute|unmute|silence\s+audio)\b/i.test(lower)) {
+  // 2b. System Stats (CPU, RAM, disk, battery, thermal -> riskTier: auto)
+  if (
+    /\b(?:battery\s+(?:level|percent|percentage|status|usage|evalo|evlo|evvalavu)|check\s+battery|how\s+much\s+battery)\b/i.test(lower) ||
+    /\b(?:system\s+stats?|cpu\s+(?:and\s+)?(?:ram|memory|battery|disk|temp|temperature|load|usage)|(?:check|show|get|what(?:'s|\s+is))\s+(?:my\s+|the\s+)?(?:cpu|ram|memory|disk|battery|temperature|thermal)(?:\s+(?:and|&)\s+(?:cpu|ram|memory|disk|battery|temperature|thermal))*\s*(?:usage|load|level|status|space|stats?|percent(?:age)?)?)\b/i.test(lower) ||
+    /\b(?:memory\s+usage|disk\s+(?:space|usage)|thermal\s+stats?)\b/i.test(lower) ||
+    /\b(?:system\s+stats?|battery|cpu|ram)\s+(?:sollu|sollunga|kaatu|check\s+pannu)\b/i.test(lower) ||
+    /பேட்டரி\s*(?:எவ்வளவு|நிலை|சதவீதம்)/.test(text) ||
+    /(?:சிஸ்டம்|கணினி)\s*(?:நிலை|ஸ்டாட்ஸ்)/.test(text)
+  ) {
+    return makeParsed("get_system_stats", {}, "Read Linux CPU, RAM, disk, battery, and thermal stats");
+  }
+
+  // 2c. Network Status & Wi-Fi / Bluetooth Radio Controls
+  if (
+    /\b(?:network|wi-?fi|bluetooth)\s+(?:status|check|state|details)\b/i.test(lower) ||
+    /\b(?:check|show|get)\s+(?:my\s+|the\s+)?(?:network|wi-?fi|internet\s+connection|bluetooth)\b/i.test(lower) ||
+    /\b(?:wi-?fi|bluetooth|network)\s+(?:on\s+irukka|status\s+sollu|epdi\s+irukku)\b/i.test(lower) ||
+    /(?:நெட்வொர்க்|வைஃபை|ப்ளூடூத்)\s*(?:நிலை|ஸ்டேட்டஸ்)/.test(text)
+  ) {
+    return makeParsed("get_network_status", {}, "Read Linux Wi-Fi, Bluetooth, and network status");
+  }
+  if (/\b(?:wi-?fi|wifi)\b/i.test(lower) || /வைஃபை/.test(text)) {
+    const turnOff =
+      /\b(?:off|disable|disconnect|stop)\b/i.test(lower) || /ஆஃப்|நிறுத்து/.test(text);
+    const turnOn =
+      /\b(?:on|enable|connect|start)\b/i.test(lower) || /ஆன்|இயக்கு/.test(text);
+    if (/\btoggle\b/i.test(lower)) {
+      return makeParsed("toggle_wifi", {}, "Toggle Linux Wi-Fi radio", true);
+    }
+    if (turnOff && !turnOn) {
+      return makeParsed("toggle_wifi", { enabled: false }, "Turn off Linux Wi-Fi radio", true);
+    }
+    if (turnOn && !turnOff) {
+      return makeParsed("toggle_wifi", { enabled: true }, "Turn on Linux Wi-Fi radio", true);
+    }
+  }
+  if (/\bbluetooth\b/i.test(lower) || /ப்ளூடூத்/.test(text)) {
+    const turnOff =
+      /\b(?:off|disable|disconnect|stop)\b/i.test(lower) || /ஆஃப்|நிறுத்து/.test(text);
+    const turnOn =
+      /\b(?:on|enable|connect|start)\b/i.test(lower) || /ஆன்|இயக்கு/.test(text);
+    if (/\btoggle\b/i.test(lower)) {
+      return makeParsed("toggle_bluetooth", {}, "Toggle Linux Bluetooth radio", true);
+    }
+    if (turnOff && !turnOn) {
+      return makeParsed("toggle_bluetooth", { enabled: false }, "Turn off Linux Bluetooth radio", true);
+    }
+    if (turnOn && !turnOff) {
+      return makeParsed("toggle_bluetooth", { enabled: true }, "Turn on Linux Bluetooth radio", true);
+    }
+  }
+
+  // 3. Volume & Audio Mute Control
+  if (
+    /\b(volume|audio|sound)\b/i.test(lower) ||
+    /\b(mute|unmute)\b/i.test(lower) ||
+    /சத்தம்|ஒலி/.test(text)
+  ) {
+    if (/\b(?:unmute|mute\s+off)\b/i.test(lower) || /ஒலி\s*இயக்கு/.test(text)) {
+      return makeParsed("mute_audio", { muted: false }, "Unmute desktop audio");
+    }
+    if (/^(?:please\s+)?mute\s+audio$/i.test(lower)) {
       return makeParsed("control_media", { action: "mute" }, "Toggle desktop audio mute");
     }
-    const volUp = /\b(increase|raise|turn\s+up|up|higher|louder|boost|athigam)\b/i.test(lower);
-    const volDown = /\b(decrease|lower|reduce|turn\s+down|down|quieter|softer|kammi)\b/i.test(lower);
+    if (
+      /\b(?:mute\s+(?:the\s+)?(?:system\s+)?(?:sound|volume)|(?:sound|volume|audio)\s+mute\s+(?:pannu|pannunga))\b/i.test(lower) ||
+      /^(?:please\s+)?mute$/i.test(lower) ||
+      /ஒலி\s*நிறுத்து/.test(text)
+    ) {
+      return makeParsed("mute_audio", { muted: true }, "Mute desktop audio");
+    }
+    if (/\b(mute|silence\s+audio)\b/i.test(lower)) {
+      return makeParsed("control_media", { action: "mute" }, "Toggle desktop audio mute");
+    }
+    const volUp =
+      /\b(increase|raise|turn\s+up|up|higher|louder|boost|athigam|jaasthi|koottu)\b/i.test(lower) ||
+      /கூட்டு|அதிக/.test(text);
+    const volDown =
+      /\b(decrease|lower|reduce|turn\s+down|down|quieter|softer|kammi|kurai)\b/i.test(lower) ||
+      /குறை/.test(text);
+    // Relative change unless explicitly phrased as "to <pct>"
+    const toTarget = lower.match(/\bto\s+(-?\d+(?:\.\d+)?)\s*%?/);
+    if (toTarget && !/\bby\b/i.test(lower)) {
+      const level = Number(toTarget[1]);
+      return makeParsed("set_volume", { level }, `Set system volume to ${level}%`);
+    }
     if (volUp || volDown) {
       const action = volUp ? "volume_up" : "volume_down";
       const amtMatch = lower.match(/(?:by\s+)?(\d{1,2})\s*%?/);
@@ -212,6 +318,14 @@ export function parseDesktopVoiceCommand(rawInput: string): ParsedDesktopVoiceCo
         { action, amount },
         `${volUp ? "Increase" : "Decrease"} system volume by ${amount}%`,
       );
+    }
+    // Absolute volume: "volume 50", "set volume 70%", "sound 40 vai", "சத்தம் 50"
+    const absVolMatch =
+      lower.match(/(?:\b(?:volume|audio|sound)\b)\s*(?:to|at|=)?\s*(-?\d+(?:\.\d+)?)\s*%?/i) ||
+      text.match(/(?:சத்தம்|ஒலி)\s*(-?\d+(?:\.\d+)?)\s*%?/);
+    if (absVolMatch?.[1]) {
+      const level = Number(absVolMatch[1]);
+      return makeParsed("set_volume", { level }, `Set system volume to ${level}%`);
     }
   }
 
@@ -536,6 +650,33 @@ export function parseDesktopVoiceCommand(rawInput: string): ParsedDesktopVoiceCo
     // Single safe identifier like "open gimp" or "launch alacritty"
     if (/^[a-z0-9][a-z0-9._-]{1,32}$/.test(rawApp)) {
       return makeParsed("open_application", { app: rawApp }, `Launch Linux application "${rawApp}"`);
+    }
+  }
+
+  // 11. Close Application (mandatory confirmation -> riskTier: approval)
+  if (/பயர்பாக்ஸ்\s*மூடு/.test(text)) {
+    return makeParsed("close_app", { app: "firefox" }, 'Close Linux application "firefox"', true);
+  }
+  const tanglishCloseMatch = text.match(
+    /^(?:please\s+)?([a-zA-Z0-9 ._-]{2,32}?)\s+(?:close|quit|kill)\s+(?:pannu|pannunga|sei|seinga)$/i,
+  );
+  if (tanglishCloseMatch?.[1] && !/\b(?:file|document)\b/i.test(tanglishCloseMatch[1])) {
+    const rawApp = tanglishCloseMatch[1].trim().toLowerCase();
+    const mapped = APP_ALIASES[rawApp] || rawApp;
+    if (/^[a-z0-9][a-z0-9._-]{1,32}$/.test(mapped)) {
+      return makeParsed("close_app", { app: mapped }, `Close Linux application "${mapped}"`, true);
+    }
+  }
+  const closeAppMatch = text.match(
+    /^(?:please\s+)?(?:force[\s-]+close|close|quit|kill)\s+(?:the\s+)?(?:app(?:lication)?\s+)?(.+)$/i,
+  );
+  if (closeAppMatch?.[1]) {
+    const rawApp = closeAppMatch[1].trim().toLowerCase();
+    if (rawApp !== "it" && rawApp !== "this" && rawApp !== "window" && rawApp !== "tab") {
+      const mapped = APP_ALIASES[rawApp] || rawApp;
+      if (/^[a-z0-9][a-z0-9._-]{1,32}$/.test(mapped)) {
+        return makeParsed("close_app", { app: mapped }, `Close Linux application "${mapped}"`, true);
+      }
     }
   }
 

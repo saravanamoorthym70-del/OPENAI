@@ -467,7 +467,123 @@ export const ALLOWLISTED_TOOLS: Record<string, ToolDefinition> = {
     reversible: false,
     timeoutMs: 10000,
   },
+  // --- Release 12 Jarvis Mode Hardware & System Controls ---
+  get_system_stats: {
+    name: "get_system_stats",
+    label: "Get System Stats",
+    description: "Read local CPU load, RAM, disk, battery percentage, charging status, and thermal sensors.",
+    riskLevel: "low",
+    category: "system",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 4000,
+  },
+  set_volume: {
+    name: "set_volume",
+    label: "Set Audio Volume",
+    description: "Set desktop audio output volume to a target percentage (0-100%) via wpctl or pactl.",
+    riskLevel: "medium",
+    category: "media",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 4000,
+  },
+  mute_audio: {
+    name: "mute_audio",
+    label: "Mute / Unmute Audio",
+    description: "Mute, unmute, or toggle desktop audio sink mute via wpctl or pactl.",
+    riskLevel: "medium",
+    category: "media",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 4000,
+  },
+  get_network_status: {
+    name: "get_network_status",
+    label: "Get Network & Radio Status",
+    description: "Inspect Wi-Fi, Bluetooth, and active NetworkManager connections.",
+    riskLevel: "low",
+    category: "system",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 4000,
+  },
+  toggle_wifi: {
+    name: "toggle_wifi",
+    label: "Toggle Wi-Fi Radio",
+    description: "Enable or disable the host Wi-Fi radio via nmcli/rfkill (requires confirmation).",
+    riskLevel: "high",
+    category: "restricted",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 5000,
+  },
+  toggle_bluetooth: {
+    name: "toggle_bluetooth",
+    label: "Toggle Bluetooth Radio",
+    description: "Enable or disable the host Bluetooth radio via rfkill/bluetoothctl (requires confirmation).",
+    riskLevel: "high",
+    category: "restricted",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 5000,
+  },
+  close_app: {
+    name: "close_app",
+    label: "Close Application",
+    description: "Gracefully close a running desktop window or application (requires confirmation).",
+    riskLevel: "high",
+    category: "restricted",
+    requiresLocalAgent: true,
+    reversible: false,
+    timeoutMs: 6000,
+  },
+  system_power: {
+    name: "system_power",
+    label: "System Power Control",
+    description: "Lock, suspend, reboot, or shut down the Linux host (mandatory confirmation).",
+    riskLevel: "high",
+    category: "restricted",
+    requiresLocalAgent: true,
+    reversible: false,
+    timeoutMs: 6000,
+  },
+  clipboard_read: {
+    name: "clipboard_read",
+    label: "Read Clipboard",
+    description: "Read current plain-text clipboard content via wl-paste or xclip.",
+    riskLevel: "low",
+    category: "clipboard",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 4000,
+  },
+  clipboard_write: {
+    name: "clipboard_write",
+    label: "Write Clipboard",
+    description: "Write plain text to the system clipboard via wl-copy or xclip.",
+    riskLevel: "medium",
+    category: "clipboard",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 4000,
+  },
 };
+
+const PROTECTED_APP_CLOSES = new Set([
+  "systemd",
+  "init",
+  "gnome-shell",
+  "dbus-daemon",
+  "sshd",
+  "ydotoold",
+  "ultron_linux_agent",
+  "python3",
+  "python",
+  "bash",
+  "sh",
+  "zsh",
+]);
 
 const DANGEROUS_SHELL_RE = /[;&|`$<>\\]/;
 const PROTECTED_PATH_PREFIXES = ["/etc", "/usr", "/bin", "/sbin", "/boot", "/dev", "/proc", "/sys", "/var", "/root"];
@@ -576,7 +692,10 @@ export function validateToolArguments(toolName: string, rawArgs: unknown): Valid
     case "inspect_accessibility":
     case "list_windows":
     case "read_clipboard":
+    case "clipboard_read":
     case "get_brightness":
+    case "get_system_stats":
+    case "get_network_status":
     case "lock_screen":
       return { ok: true, args: {} };
 
@@ -673,9 +792,10 @@ export function validateToolArguments(toolName: string, rawArgs: unknown): Valid
       return { ok: true, args: { app: input.app.trim() } };
     }
 
-    case "write_clipboard": {
+    case "write_clipboard":
+    case "clipboard_write": {
       if (!isSafeText(input.text, 0, 16000)) {
-        return { ok: false, args: {}, error: "write_clipboard.text must be plain text under 16,000 chars." };
+        return { ok: false, args: {}, error: `${toolName}.text must be plain text under 16,000 chars.` };
       }
       return { ok: true, args: { text: input.text } };
     }
@@ -935,6 +1055,51 @@ export function validateToolArguments(toolName: string, rawArgs: unknown): Valid
       return { ok: true, args: { summary: input.summary.trim() } };
     }
 
+    case "set_volume": {
+      if (!isFiniteInRange(input.level, 0, 100)) {
+        return { ok: false, args: {}, error: "set_volume.level must be between 0 and 100." };
+      }
+      return { ok: true, args: { level: Math.round(input.level) } };
+    }
+
+    case "mute_audio": {
+      if (input.muted !== undefined && typeof input.muted !== "boolean") {
+        return { ok: false, args: {}, error: "mute_audio.muted must be a boolean if provided." };
+      }
+      return input.muted === undefined ? { ok: true, args: {} } : { ok: true, args: { muted: input.muted } };
+    }
+
+    case "toggle_wifi":
+    case "toggle_bluetooth": {
+      if (input.enabled !== undefined && typeof input.enabled !== "boolean") {
+        return { ok: false, args: {}, error: `${toolName}.enabled must be a boolean if provided.` };
+      }
+      return input.enabled === undefined ? { ok: true, args: {} } : { ok: true, args: { enabled: input.enabled } };
+    }
+
+    case "close_app": {
+      if (
+        typeof input.app !== "string" ||
+        !/^[a-zA-Z0-9._ -]{1,80}$/.test(input.app.trim()) ||
+        DANGEROUS_SHELL_RE.test(input.app)
+      ) {
+        return { ok: false, args: {}, error: "close_app.app contains invalid characters." };
+      }
+      const normalized = input.app.trim().toLowerCase();
+      if (PROTECTED_APP_CLOSES.has(normalized)) {
+        return { ok: false, args: {}, error: `Refusing to close protected process "${normalized}".` };
+      }
+      return { ok: true, args: { app: input.app.trim() } };
+    }
+
+    case "system_power": {
+      const action = typeof input.action === "string" ? input.action.trim().toLowerCase() : "";
+      if (action !== "lock" && action !== "suspend" && action !== "reboot" && action !== "shutdown") {
+        return { ok: false, args: {}, error: "system_power.action must be one of: lock, suspend, reboot, shutdown." };
+      }
+      return { ok: true, args: { action } };
+    }
+
     default:
       return { ok: false, args: {}, error: `No validator defined for tool "${toolName}".` };
   }
@@ -1166,7 +1331,10 @@ const READ_TOOLS = new Set([
   "find_visible_element",
   "list_windows",
   "get_brightness",
+  "get_system_stats",
+  "get_network_status",
   "read_clipboard",
+  "clipboard_read",
   "read_ocr",
   "find_recent_documents",
   "read_file",
@@ -1189,6 +1357,10 @@ const SEND_TOOLS = new Set(["send_message", "send_email"]);
 const DELETE_TOOLS = new Set(["delete_file"]);
 const SYSTEM_HIGH_RISK_TOOLS = new Set([
   "lock_screen",
+  "system_power",
+  "toggle_wifi",
+  "toggle_bluetooth",
+  "close_app",
   "install_package",
   "modify_system_file",
   "shell_execute",
