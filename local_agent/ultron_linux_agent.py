@@ -36,6 +36,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+try:
+    from wake_word import WakeWordEngine
+except ImportError:  # pragma: no cover - direct script execution from repo root
+    from local_agent.wake_word import WakeWordEngine
+
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 47821
 MAX_BODY_BYTES = 1_048_576  # 1 MiB
@@ -84,6 +89,57 @@ ALLOWED_TOOLS = {
     "move_file",
     "rename_file",
     "delete_file",
+    # Release 12 Jarvis Mode hardware & system controls
+    "get_system_stats",
+    "set_volume",
+    "mute_audio",
+    "get_network_status",
+    "toggle_wifi",
+    "toggle_bluetooth",
+    "close_app",
+    "system_power",
+    "clipboard_read",
+    "clipboard_write",
+}
+
+PROTECTED_PROCESS_NAMES = {
+    "systemd",
+    "init",
+    "gnome-shell",
+    "dbus-daemon",
+    "sshd",
+    "ydotoold",
+    "ultron_linux_agent",
+    "python3",
+    "python",
+    "bash",
+    "sh",
+    "zsh",
+}
+
+CLOSE_APP_ALIASES: dict[str, str] = {
+    "browser": "firefox",
+    "web browser": "firefox",
+    "firefox": "firefox",
+    "chrome": "chrome",
+    "google chrome": "chrome",
+    "google-chrome": "chrome",
+    "chromium": "chromium",
+    "vs code": "code",
+    "vscode": "code",
+    "visual studio code": "code",
+    "code": "code",
+    "terminal": "gnome-terminal",
+    "console": "gnome-terminal",
+    "gnome-terminal": "gnome-terminal",
+    "files": "nautilus",
+    "nautilus": "nautilus",
+    "calculator": "gnome-calculator",
+    "settings": "gnome-control-center",
+    "editor": "gedit",
+    "gedit": "gedit",
+    "spotify": "spotify",
+    "vlc": "vlc",
 }
 
 ACTION_SPEED_PROFILES: dict[str, dict[str, Any]] = {
@@ -206,11 +262,15 @@ class AgentState:
         extra_origins: set[str] | None = None,
         backlight_dir: Path | None = None,
         ydotool_socket: str | None = None,
+        power_supply_dir: Path | None = None,
+        thermal_dir: Path | None = None,
     ) -> None:
         self.token = token
         self.home_dir = (home_dir or Path.home()).resolve()
         self.extra_origins = extra_origins or set()
         self.backlight_dir = backlight_dir if backlight_dir is not None else Path("/sys/class/backlight")
+        self.power_supply_dir = power_supply_dir if power_supply_dir is not None else Path("/sys/class/power_supply")
+        self.thermal_dir = thermal_dir if thermal_dir is not None else Path("/sys/class/thermal")
         self.ydotool_socket = self._resolve_ydotool_socket(ydotool_socket)
         self.action_speed = self._resolve_action_speed()
         self.lock = threading.Lock()
@@ -223,6 +283,7 @@ class AgentState:
         self.cached_accessibility_nodes: list[dict[str, Any]] = []
         self.cached_ocr_text: str = ""
         self.held_keys_released_count = 0
+        self.wake_word = WakeWordEngine()
 
     def _resolve_action_speed(self) -> str:
         raw = os.environ.get("ULTRON_ACTION_SPEED", "balanced").strip().lower()
@@ -393,12 +454,14 @@ class AgentState:
             except Exception:
                 pass
         released_inputs = self._release_stuck_inputs()
+        wake_status = self.wake_word.reset_to_off(reason)
         return {
             "ok": True,
             "verified": True,
             "generation": gen,
             "terminated_processes": terminated,
             "inputs_released": released_inputs,
+            "wake_word": wake_status,
             "reason": redact_secrets(reason),
         }
 
@@ -457,6 +520,11 @@ class AgentState:
                 "pactl",
                 "brightnessctl",
                 "loginctl",
+                "systemctl",
+                "nmcli",
+                "rfkill",
+                "bluetoothctl",
+                "pkill",
                 "wmctrl",
                 "gdbus",
                 "xdg-open",
@@ -508,6 +576,7 @@ class AgentState:
             "lock_ready": bins["loginctl"],
             "action_speed": self._resolve_action_speed(),
             "action_speed_profile": self._action_speed_profile(),
+            "wake_word": self.wake_word.get_status(),
             "allowlisted_operations": sorted(ALLOWED_TOOLS),
         }
 
@@ -1361,7 +1430,7 @@ class AgentState:
             title = str(args.get("title", "")).strip()
             return self._focus_window(title)
 
-        if tool == "read_clipboard":
+        if tool in ("read_clipboard", "clipboard_read"):
             if shutil.which("wl-paste"):
                 rc, out, err = self.run_cmd(["wl-paste", "--no-newline"], timeout=3.0)
             elif shutil.which("xclip"):
@@ -1374,7 +1443,7 @@ class AgentState:
                 raise RuntimeError(err.strip() or "Clipboard read failed.")
             return {"ok": True, "verified": True, "text": redact_secrets(out), "message": "Read clipboard content."}
 
-        if tool == "write_clipboard":
+        if tool in ("write_clipboard", "clipboard_write"):
             text = str(args.get("text", ""))
             if len(text) > 16000 or "\x00" in text:
                 raise ValueError("Clipboard text is too large or invalid.")
@@ -1389,6 +1458,88 @@ class AgentState:
             if rc != 0:
                 raise RuntimeError(err.strip() or "Clipboard write failed.")
             return {"ok": True, "verified": True, "message": "Updated system clipboard."}
+
+        if tool == "get_system_stats":
+            return self._get_system_stats()
+
+        if tool == "set_volume":
+            level = args.get("level")
+            if isinstance(level, bool) or not isinstance(level, (int, float)) or not (0 <= level <= 100):
+                raise ValueError("set_volume.level must be between 0 and 100.")
+            pct = int(round(level))
+            if shutil.which("wpctl"):
+                cmd = ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{pct}%"]
+                backend = "wpctl"
+            elif shutil.which("pactl"):
+                cmd = ["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{pct}%"]
+                backend = "pactl"
+            else:
+                raise RuntimeError("wpctl or pactl is required for audio volume control.")
+            rc, _, err = self.run_cmd(cmd, timeout=3.0)
+            if rc != 0:
+                raise RuntimeError(err.strip() or f"Failed to set audio volume via {backend}.")
+            return {
+                "ok": True,
+                "verified": True,
+                "status": "completed",
+                "backend": backend,
+                "volume_percent": pct,
+                "message": f"Set system volume to {pct}% via {backend}.",
+            }
+
+        if tool == "mute_audio":
+            muted = args.get("muted")
+            if muted is not None and not isinstance(muted, bool):
+                raise ValueError("mute_audio.muted must be a boolean if provided.")
+            if shutil.which("wpctl"):
+                val = "toggle" if muted is None else ("1" if muted else "0")
+                cmd = ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", val]
+                backend = "wpctl"
+            elif shutil.which("pactl"):
+                val = "toggle" if muted is None else ("1" if muted else "0")
+                cmd = ["pactl", "set-sink-mute", "@DEFAULT_SINK@", val]
+                backend = "pactl"
+            else:
+                raise RuntimeError("wpctl or pactl is required for audio mute control.")
+            rc, _, err = self.run_cmd(cmd, timeout=3.0)
+            if rc != 0:
+                raise RuntimeError(err.strip() or f"Failed to change mute state via {backend}.")
+            label = "toggled mute" if muted is None else ("muted" if muted else "unmuted")
+            return {
+                "ok": True,
+                "verified": True,
+                "status": "completed",
+                "backend": backend,
+                "muted": muted,
+                "message": f"Audio {label} via {backend}.",
+            }
+
+        if tool == "get_network_status":
+            return self._get_network_status()
+
+        if tool == "toggle_wifi":
+            enabled = args.get("enabled")
+            if enabled is not None and not isinstance(enabled, bool):
+                raise ValueError("toggle_wifi.enabled must be a boolean if provided.")
+            return self._toggle_wifi(enabled)
+
+        if tool == "toggle_bluetooth":
+            enabled = args.get("enabled")
+            if enabled is not None and not isinstance(enabled, bool):
+                raise ValueError("toggle_bluetooth.enabled must be a boolean if provided.")
+            return self._toggle_bluetooth(enabled)
+
+        if tool == "close_app":
+            app_name = str(args.get("app", "")).strip()
+            if not SAFE_APP_RE.match(app_name) or DANGEROUS_CHARS_RE.search(app_name):
+                raise ValueError("close_app.app contains disallowed characters.")
+            return self._close_app(app_name)
+
+        if tool == "system_power":
+            action = str(args.get("action", "")).strip().lower()
+            if action not in ("lock", "suspend", "reboot", "shutdown"):
+                raise ValueError("system_power.action must be one of: lock, suspend, reboot, shutdown.")
+            return self._system_power(action)
 
         if tool == "get_brightness":
             state = self._read_brightness_state()
@@ -1906,6 +2057,345 @@ class AgentState:
 
         raise ValueError(f"Unhandled allowlisted tool '{tool}'.")
 
+    def _get_system_stats(self) -> dict[str, Any]:
+        cpu_count = os.cpu_count() or 1
+        load_1m = 0.0
+        load_5m = 0.0
+        load_15m = 0.0
+        try:
+            parts = Path("/proc/loadavg").read_text(encoding="utf-8").split()
+            load_1m = round(float(parts[0]), 2)
+            load_5m = round(float(parts[1]), 2)
+            load_15m = round(float(parts[2]), 2)
+        except Exception:
+            pass
+        cpu_load_percent = round(min(100.0, (load_1m / max(1, cpu_count)) * 100.0), 1)
+
+        ram_total_mb = 0
+        ram_used_mb = 0
+        ram_percent = 0.0
+        try:
+            meminfo: dict[str, int] = {}
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    num = v.strip().split()[0]
+                    if num.isdigit():
+                        meminfo[k.strip()] = int(num)
+            total_kb = meminfo.get("MemTotal", 0)
+            avail_kb = meminfo.get("MemAvailable", meminfo.get("MemFree", 0))
+            used_kb = max(0, total_kb - avail_kb)
+            ram_total_mb = total_kb // 1024
+            ram_used_mb = used_kb // 1024
+            if total_kb > 0:
+                ram_percent = round((used_kb / float(total_kb)) * 100.0, 1)
+        except Exception:
+            pass
+
+        disk_total_gb = 0.0
+        disk_used_gb = 0.0
+        disk_free_gb = 0.0
+        disk_percent = 0.0
+        try:
+            vfs = os.statvfs(str(self.home_dir))
+            total_bytes = vfs.f_frsize * vfs.f_blocks
+            free_bytes = vfs.f_frsize * vfs.f_bavail
+            used_bytes = max(0, total_bytes - (vfs.f_frsize * vfs.f_bfree))
+            gib = 1024.0 ** 3
+            disk_total_gb = round(total_bytes / gib, 1)
+            disk_used_gb = round(used_bytes / gib, 1)
+            disk_free_gb = round(free_bytes / gib, 1)
+            if total_bytes > 0:
+                disk_percent = round((used_bytes / float(total_bytes)) * 100.0, 1)
+        except Exception:
+            pass
+
+        battery_percent: int | None = None
+        battery_status: str | None = None
+        charging: bool | None = None
+        try:
+            if self.power_supply_dir.is_dir():
+                for entry in sorted(self.power_supply_dir.iterdir(), key=lambda p: p.name):
+                    if not entry.name.startswith("BAT") or not entry.is_dir():
+                        continue
+                    cap_file = entry / "capacity"
+                    st_file = entry / "status"
+                    if cap_file.exists():
+                        raw_cap = cap_file.read_text(encoding="utf-8").strip()
+                        if raw_cap.isdigit():
+                            battery_percent = max(0, min(100, int(raw_cap)))
+                    if st_file.exists():
+                        battery_status = st_file.read_text(encoding="utf-8").strip()
+                        charging = battery_status.lower() in ("charging", "full")
+                    break
+        except Exception:
+            pass
+
+        thermal_celsius: float | None = None
+        try:
+            if self.thermal_dir.is_dir():
+                temps: list[float] = []
+                for zone in sorted(self.thermal_dir.iterdir(), key=lambda p: p.name):
+                    if not zone.name.startswith("thermal_zone") or not zone.is_dir():
+                        continue
+                    tf = zone / "temp"
+                    if tf.exists():
+                        raw_t = tf.read_text(encoding="utf-8").strip()
+                        if raw_t.lstrip("-").isdigit():
+                            val = int(raw_t)
+                            c = val / 1000.0 if abs(val) > 200 else float(val)
+                            if -20.0 <= c <= 140.0:
+                                temps.append(round(c, 1))
+                if temps:
+                    thermal_celsius = max(temps)
+        except Exception:
+            pass
+
+        parts_msg = [
+            f"CPU load {load_1m} ({cpu_count} cores, ~{cpu_load_percent}%)",
+            f"RAM {ram_used_mb}/{ram_total_mb} MiB ({ram_percent}%)",
+            f"Disk {disk_free_gb} GiB free ({disk_percent}% used)",
+        ]
+        if battery_percent is not None:
+            parts_msg.append(f"Battery {battery_percent}% ({battery_status or 'unknown'})")
+        if thermal_celsius is not None:
+            parts_msg.append(f"Temp {thermal_celsius}°C")
+
+        return {
+            "ok": True,
+            "verified": True,
+            "cpu_count": cpu_count,
+            "load_1m": load_1m,
+            "load_5m": load_5m,
+            "load_15m": load_15m,
+            "cpu_load_percent": cpu_load_percent,
+            "ram_total_mb": ram_total_mb,
+            "ram_used_mb": ram_used_mb,
+            "ram_percent": ram_percent,
+            "disk_total_gb": disk_total_gb,
+            "disk_used_gb": disk_used_gb,
+            "disk_free_gb": disk_free_gb,
+            "disk_percent": disk_percent,
+            "battery_percent": battery_percent,
+            "battery_status": battery_status,
+            "charging": charging,
+            "thermal_celsius": thermal_celsius,
+            "message": " · ".join(parts_msg),
+        }
+
+    def _get_network_status(self) -> dict[str, Any]:
+        has_nmcli = bool(shutil.which("nmcli"))
+        has_rfkill = bool(shutil.which("rfkill"))
+        if not has_nmcli and not has_rfkill:
+            raise RuntimeError("Install NetworkManager (nmcli) or rfkill to inspect network and wireless radios.")
+
+        devices: list[dict[str, str]] = []
+        wifi_radio: str | None = None
+        if has_nmcli:
+            rc, out, _ = self.run_cmd(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "dev"], timeout=4.0)
+            if rc == 0:
+                for line in out.splitlines():
+                    cols = line.split(":", 3)
+                    if len(cols) >= 3:
+                        devices.append(
+                            {
+                                "device": cols[0],
+                                "type": cols[1],
+                                "state": cols[2],
+                                "connection": cols[3] if len(cols) > 3 else "",
+                            }
+                        )
+            rc_w, out_w, _ = self.run_cmd(["nmcli", "radio", "wifi"], timeout=3.0)
+            if rc_w == 0 and out_w.strip():
+                wifi_radio = out_w.strip().lower()
+
+        bluetooth_state: str | None = None
+        if has_rfkill:
+            rc_rf, out_rf, _ = self.run_cmd(["rfkill", "list", "bluetooth"], timeout=3.0)
+            if rc_rf == 0 and out_rf:
+                blocked = "soft blocked: yes" in out_rf.lower() or "hard blocked: yes" in out_rf.lower()
+                bluetooth_state = "off" if blocked else "on"
+
+        active_conns = [f"{d['device']} ({d['connection'] or d['state']})" for d in devices if d["state"].lower() == "connected"]
+        summary_bits = [f"Wi-Fi: {wifi_radio or 'unknown'}"]
+        if bluetooth_state is not None:
+            summary_bits.append(f"Bluetooth: {bluetooth_state}")
+        if active_conns:
+            summary_bits.append(f"Active: {', '.join(active_conns)}")
+
+        return {
+            "ok": True,
+            "verified": True,
+            "wifi": wifi_radio or "unknown",
+            "bluetooth": bluetooth_state or "unknown",
+            "devices": devices,
+            "message": " · ".join(summary_bits),
+        }
+
+    def _toggle_wifi(self, enabled: bool | None = None) -> dict[str, Any]:
+        target_on = enabled
+        if shutil.which("nmcli"):
+            if target_on is None:
+                rc, out, _ = self.run_cmd(["nmcli", "radio", "wifi"], timeout=3.0)
+                cur = out.strip().lower() if rc == 0 else "enabled"
+                target_on = cur != "enabled"
+            arg = "on" if target_on else "off"
+            rc, _, err = self.run_cmd(["nmcli", "radio", "wifi", arg], timeout=4.0)
+            if rc != 0:
+                raise RuntimeError(err.strip() or f"nmcli radio wifi {arg} failed.")
+            return {
+                "ok": True,
+                "verified": True,
+                "backend": "nmcli",
+                "wifi_enabled": target_on,
+                "message": f"Wi-Fi turned {'on' if target_on else 'off'} via nmcli.",
+            }
+        if shutil.which("rfkill"):
+            if target_on is None:
+                rc, out, _ = self.run_cmd(["rfkill", "list", "wifi"], timeout=3.0)
+                blocked = rc == 0 and ("soft blocked: yes" in out.lower())
+                target_on = blocked
+            verb = "unblock" if target_on else "block"
+            rc, _, err = self.run_cmd(["rfkill", verb, "wifi"], timeout=3.0)
+            if rc != 0:
+                raise RuntimeError(err.strip() or f"rfkill {verb} wifi failed.")
+            return {
+                "ok": True,
+                "verified": True,
+                "backend": "rfkill",
+                "wifi_enabled": target_on,
+                "message": f"Wi-Fi turned {'on' if target_on else 'off'} via rfkill.",
+            }
+        raise RuntimeError("Install nmcli or rfkill to toggle Wi-Fi.")
+
+    def _toggle_bluetooth(self, enabled: bool | None = None) -> dict[str, Any]:
+        target_on = enabled
+        if shutil.which("rfkill"):
+            if target_on is None:
+                rc, out, _ = self.run_cmd(["rfkill", "list", "bluetooth"], timeout=3.0)
+                blocked = rc == 0 and ("soft blocked: yes" in out.lower())
+                target_on = blocked
+            verb = "unblock" if target_on else "block"
+            rc, _, err = self.run_cmd(["rfkill", verb, "bluetooth"], timeout=3.0)
+            if rc == 0:
+                return {
+                    "ok": True,
+                    "verified": True,
+                    "backend": "rfkill",
+                    "bluetooth_enabled": target_on,
+                    "message": f"Bluetooth turned {'on' if target_on else 'off'} via rfkill.",
+                }
+        if shutil.which("bluetoothctl"):
+            if target_on is None:
+                rc, out, _ = self.run_cmd(["bluetoothctl", "show"], timeout=3.0)
+                powered = rc == 0 and ("powered: yes" in out.lower())
+                target_on = not powered
+            arg = "on" if target_on else "off"
+            rc, _, err = self.run_cmd(["bluetoothctl", "power", arg], timeout=4.0)
+            if rc != 0:
+                raise RuntimeError(err.strip() or f"bluetoothctl power {arg} failed.")
+            return {
+                "ok": True,
+                "verified": True,
+                "backend": "bluetoothctl",
+                "bluetooth_enabled": target_on,
+                "message": f"Bluetooth turned {'on' if target_on else 'off'} via bluetoothctl.",
+            }
+        raise RuntimeError("Install rfkill or bluetoothctl (bluez) to toggle Bluetooth.")
+
+    def _close_app(self, app_name: str) -> dict[str, Any]:
+        norm = app_name.strip().lower()
+        target = CLOSE_APP_ALIASES.get(norm, norm)
+        if target in PROTECTED_PROCESS_NAMES or norm in PROTECTED_PROCESS_NAMES:
+            raise ValueError(f"Refusing to close protected system process '{target}'.")
+
+        session = self._detect_session_type()
+        if (session == "wayland" or not shutil.which("wmctrl")) and shutil.which("gdbus"):
+            terms = self._window_match_terms(app_name)
+            if target not in terms:
+                terms.append(target)
+            terms_json = json.dumps(terms)
+            js = (
+                f"(() => {{ const terms = {terms_json}; "
+                "for (const a of global.get_window_actors()) { "
+                "const w = a.meta_window; "
+                "const t = (w.get_title() || '').toLowerCase(); "
+                "const c = (w.get_wm_class() || '').toLowerCase(); "
+                "if (terms.some(q => t.includes(q) || c.includes(q))) { "
+                "w.delete(global.get_current_time()); "
+                "return JSON.stringify({ closed: true, title: w.get_title() || '', wm_class: w.get_wm_class() || '' }); "
+                "} } return JSON.stringify({ closed: false }); })()"
+            )
+            ok, payload, _ = self._gnome_shell_eval(js)
+            if ok:
+                try:
+                    parsed = json.loads(payload)
+                    if isinstance(parsed, dict) and parsed.get("closed"):
+                        return {
+                            "ok": True,
+                            "verified": True,
+                            "backend": "gnome-shell-dbus",
+                            "app": target,
+                            "message": f"Closed window '{parsed.get('title') or target}' gracefully.",
+                        }
+                except json.JSONDecodeError:
+                    pass
+
+        if shutil.which("wmctrl"):
+            rc, _, _ = self.run_cmd(["wmctrl", "-c", app_name], timeout=4.0)
+            if rc == 0:
+                return {
+                    "ok": True,
+                    "verified": True,
+                    "backend": "wmctrl",
+                    "app": target,
+                    "message": f"Closed window matching '{app_name}' via wmctrl.",
+                }
+
+        if shutil.which("pkill"):
+            rc, _, err = self.run_cmd(["pkill", "-TERM", "-x", target], timeout=3.0)
+            if rc == 0:
+                return {
+                    "ok": True,
+                    "verified": True,
+                    "backend": "pkill",
+                    "app": target,
+                    "message": f"Sent SIGTERM to '{target}'.",
+                }
+            raise RuntimeError(err.strip() or f"No running process found matching '{target}'.")
+
+        raise RuntimeError(f"Could not close '{app_name}' (wmctrl/gdbus/pkill unavailable).")
+
+    def _system_power(self, action: str) -> dict[str, Any]:
+        if action == "lock":
+            if not shutil.which("loginctl"):
+                raise RuntimeError("loginctl is not available to lock this Linux session.")
+            rc, _, err = self.run_cmd(["loginctl", "lock-session"], timeout=4.0)
+            if rc != 0:
+                raise RuntimeError(err.strip() or "Could not lock desktop session.")
+            return {"ok": True, "verified": True, "action": "lock", "message": "Locked desktop session via loginctl."}
+
+        subcmd_map = {
+            "suspend": "suspend",
+            "reboot": "reboot",
+            "shutdown": "poweroff",
+        }
+        subcmd = subcmd_map.get(action)
+        if not subcmd:
+            raise ValueError(f"Unsupported system_power action '{action}'.")
+        if not shutil.which("systemctl"):
+            raise RuntimeError("systemctl is not available for system power management.")
+        rc, _, err = self.run_cmd(["systemctl", subcmd], timeout=5.0)
+        if rc != 0:
+            raise RuntimeError(err.strip() or f"systemctl {subcmd} failed.")
+        return {
+            "ok": True,
+            "verified": True,
+            "action": action,
+            "backend": "systemctl",
+            "message": f"Initiated system power action '{action}' via systemctl {subcmd}.",
+        }
+
 
 def make_handler(state: AgentState) -> type[BaseHTTPRequestHandler]:
     class UltronAgentHandler(BaseHTTPRequestHandler):
@@ -1979,6 +2469,7 @@ def make_handler(state: AgentState) -> type[BaseHTTPRequestHandler]:
                         "ydotool_socket": state.ydotool_socket,
                         "ydotool_socket_ready": bool(sock_status["ready"]),
                         "ydotool_socket_status": sock_status,
+                        "wake_word": state.wake_word.get_status(),
                         "generation": state.cancel_generation,
                         "timestamp": int(time.time()),
                     },
@@ -1987,6 +2478,9 @@ def make_handler(state: AgentState) -> type[BaseHTTPRequestHandler]:
                 return
             if self.path == "/v1/capabilities":
                 self._send_cors_and_json(HTTPStatus.OK, state.probe_capabilities(), origin)
+                return
+            if self.path == "/v1/wake-word/status":
+                self._send_cors_and_json(HTTPStatus.OK, state.wake_word.get_status(), origin)
                 return
             self._send_cors_and_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown endpoint."}, origin)
 
@@ -2002,6 +2496,20 @@ def make_handler(state: AgentState) -> type[BaseHTTPRequestHandler]:
 
             if self.path == "/v1/stop":
                 result = state.stop_all(str(body.get("reason", "User Stop")))
+                self._send_cors_and_json(HTTPStatus.OK, result, origin)
+                return
+
+            if self.path == "/v1/wake-word/toggle":
+                enabled = bool(body.get("enabled", False))
+                result = state.wake_word.set_enabled(enabled)
+                self._send_cors_and_json(HTTPStatus.OK, result, origin)
+                return
+
+            if self.path == "/v1/wake-word/trigger":
+                phrase = str(body.get("phrase", "Hey Ultron")).strip() or "Hey Ultron"
+                ttl_raw = body.get("ttl_seconds", 30.0)
+                ttl = float(ttl_raw) if isinstance(ttl_raw, (int, float)) else 30.0
+                result = state.wake_word.trigger_detected(phrase=phrase, ttl_seconds=ttl)
                 self._send_cors_and_json(HTTPStatus.OK, result, origin)
                 return
 

@@ -177,6 +177,11 @@ interface AppState {
   // System panel
   systemPanelOpen: boolean;
 
+  // Skydive floating overlay mode
+  skydiveActive: boolean;
+  setSkydiveActive: (active: boolean) => void;
+  toggleSkydive: () => void;
+
   // Opt-in sharing
   optInEnabled: boolean;
   optInDisplayName: string;
@@ -294,6 +299,7 @@ export const useAppStore = create<AppState>((set, get) => {
     commandPaletteOpen: false,
     sidebarOpen: true,
     systemPanelOpen: true,
+    skydiveActive: false,
 
     optInEnabled: localStorage.getItem(OPTIN_KEY) === 'true',
     optInDisplayName: localStorage.getItem(OPTIN_NAME_KEY) || '',
@@ -558,6 +564,8 @@ export const useAppStore = create<AppState>((set, get) => {
     setSidebarOpen: (open: boolean) => set({ sidebarOpen: open }),
     toggleSystemPanel: () => set((s) => ({ systemPanelOpen: !s.systemPanelOpen })),
     setSystemPanelOpen: (open: boolean) => set({ systemPanelOpen: open }),
+    setSkydiveActive: (active: boolean) => set({ skydiveActive: active }),
+    toggleSkydive: () => set((s) => ({ skydiveActive: !s.skydiveActive })),
 
     // ── Agents ─────────────────────────────────────────────────────
 

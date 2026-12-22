@@ -14,7 +14,9 @@ npx tsx --test \
   server/phase56.test.ts \
   server/intentRouter.test.ts \
   server/phase78.test.ts \
-  server/phase910.test.ts
+  server/phase910.test.ts \
+  server/release12.test.ts \
+  server/skydiveRouter.test.ts
 
 echo "=== [2/5] Frontend Typecheck ==="
 npm run lint
@@ -24,8 +26,8 @@ npm run build
 
 echo "=== [4/5] Python Syntax & Agent Tests (py_compile + unittest) ==="
 if command -v python3 >/dev/null 2>&1; then
-  python3 -m py_compile local_agent/ultron_linux_agent.py local_agent/test_agent.py
-  echo "py_compile passed for local_agent/*.py"
+  python3 -m py_compile local_agent/ultron_linux_agent.py local_agent/wake_word.py local_agent/test_agent.py src/ultron/server/skydive_routes.py
+  echo "py_compile passed for local_agent/*.py and src/ultron/server/skydive_routes.py"
   PYTHONPATH=local_agent python3 -m unittest local_agent/test_agent.py
 else
   echo "WARN: python3 not found; skipping py_compile and python unittest"

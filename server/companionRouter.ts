@@ -49,6 +49,11 @@ import {
   type ParsedDesktopVoiceCommand,
   type VoiceApprovalDecision,
 } from "./voiceCommandRouter.ts";
+import {
+  controlsPercentToOverlayAnnotations,
+  DEFAULT_OVERLAY_DURATION_MS,
+  type OverlayAnnotation,
+} from "../frontend/src/lib/overlayAnnotations.ts";
 
 export interface VoiceCommandStageEvent {
   stage: ExecutionStage;
@@ -101,6 +106,8 @@ export interface CompanionRuntime {
     messages: CompanionChatMessage[];
     language: CompanionLanguage;
     includeScreenContext?: boolean;
+    allowLocalContext?: boolean;
+    activeWindowHint?: string | null;
     signal?: AbortSignal;
     onDelta: (delta: string) => void;
   }) => Promise<{ provider: "gemini" | "nvidia" | "omniroute" | "ollama" | "unconfigured"; model: string; interrupted?: boolean }>;
@@ -118,6 +125,21 @@ export interface CompanionRuntime {
     timeoutMs?: number;
     signal?: AbortSignal;
   }) => Promise<WebResearchResult>;
+  getWakeWordStatus: () => Promise<Record<string, unknown>>;
+  observeScreenContext: (params: {
+    prompt: string;
+    language?: CompanionLanguage;
+    imageDataUrl?: string;
+    includeVision?: boolean;
+    generation?: number;
+  }) => Promise<ObserveScreenContextResult>;
+  runAutonomousScreenLoop: (params: {
+    prompt: string;
+    language?: CompanionLanguage;
+    imageDataUrl?: string;
+    plannedStep?: { tool: string; args: Record<string, unknown>; summary?: string };
+    maxSteps?: number;
+  }) => Promise<AutonomousScreenLoopResult>;
   triggerGlobalStop: (reason: string) => Promise<{
     ok: boolean;
     generation: number;
@@ -125,6 +147,53 @@ export interface CompanionRuntime {
     cancelledApprovals: number;
     agentNotified: boolean;
   }>;
+  getPendingApprovals: () => ApprovalRecord[];
+  decideApprovalById: (
+    approvalId: string,
+    decision: "approve" | "reject",
+    expectedHash?: string,
+  ) => Promise<{
+    ok: boolean;
+    status: string;
+    executed: boolean;
+    detail: string;
+    tool?: string;
+    args?: Record<string, unknown>;
+    label?: string;
+  }>;
+  getActiveWindowTitle: () => Promise<string | null>;
+}
+
+export interface ObserveScreenContextResult {
+  ok: boolean;
+  hasContext: boolean;
+  activeWindow: string | null;
+  ocrText: string;
+  accessibilitySummary: string;
+  visionSummary: string | null;
+  controls: Array<{ label: string; description: string; x?: number; y?: number }>;
+  annotations: OverlayAnnotation[];
+  summary: string;
+}
+
+export interface AutonomousLoopStepRecord {
+  step: number;
+  phase: "observe" | "act" | "verify";
+  ok: boolean;
+  tool?: string;
+  detail: string;
+}
+
+export interface AutonomousScreenLoopResult {
+  ok: boolean;
+  maxSteps: number;
+  stoppedAtStep: number;
+  pausedForApproval: boolean;
+  approvalId?: string;
+  reason?: string;
+  verified: boolean;
+  observed: ObserveScreenContextResult;
+  steps: AutonomousLoopStepRecord[];
 }
 
 export interface VoiceApprovalResolutionReport {
@@ -222,6 +291,9 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
   const activeControllers = new Set<AbortController>();
   const activityHistory: CompanionActivityEntry[] = [];
   let localAgent: LocalAgentConfig | null = null;
+  let wakeWordEnabled = false;
+  let wakeWordLastTriggerAt: number | null = null;
+  let wakeWordLastPhrase: string | null = null;
 
   const pushActivity = (entry: Omit<CompanionActivityEntry, "id" | "ts">) => {
     activityHistory.unshift({
@@ -390,6 +462,7 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
 
     const cancelledApprovals = approvalStore.cancelAllPending(reason);
     sessionManager.cancelAll(reason);
+    wakeWordEnabled = false;
 
     let agentNotified = false;
     if (localAgent) {
@@ -1630,6 +1703,90 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
     });
   });
 
+  const getWakeWordStatus = async (): Promise<Record<string, unknown>> => {
+    if (localAgent) {
+      const probe = await callLocalAgent(localAgent, "/v1/wake-word/status", { timeoutMs: 1500 });
+      if (probe.ok && probe.data) {
+        return probe.data;
+      }
+    }
+    return {
+      ok: true,
+      enabled: wakeWordEnabled,
+      state: wakeWordEnabled ? "unavailable" : "off",
+      backend: "none",
+      browser_fallback: true,
+      phrases: ["hey ultron", "ultron"],
+      last_trigger_at: wakeWordLastTriggerAt,
+      last_phrase: wakeWordLastPhrase,
+      reason: wakeWordEnabled
+        ? "Using browser Web Speech keyword spotting fallback for Hey Ultron / Ultron."
+        : "Wake-word listener is off.",
+    };
+  };
+
+  router.get("/wake-word/status", async (_req: Request, res: Response) => {
+    res.json(await getWakeWordStatus());
+  });
+
+  router.post("/wake-word/toggle", async (req: Request, res: Response) => {
+    const enabled = Boolean(req.body?.enabled);
+    wakeWordEnabled = enabled;
+    if (!enabled) {
+      wakeWordLastTriggerAt = null;
+    }
+    if (localAgent) {
+      const resp = await callLocalAgent(localAgent, "/v1/wake-word/toggle", {
+        method: "POST",
+        body: { enabled },
+        timeoutMs: 1800,
+      });
+      if (resp.ok && resp.data) {
+        pushActivity({
+          kind: "session",
+          summary: `Wake-word listener ${enabled ? "enabled" : "disabled"} (state=${String(resp.data.state || "unknown")})`,
+          status: "ok",
+        });
+        return res.json(resp.data);
+      }
+    }
+    pushActivity({
+      kind: "session",
+      summary: `Wake-word listener ${enabled ? "enabled (browser fallback)" : "disabled"}`,
+      status: "ok",
+    });
+    res.json(await getWakeWordStatus());
+  });
+
+  router.post("/wake-word/trigger", async (req: Request, res: Response) => {
+    const phrase = typeof req.body?.phrase === "string" && req.body.phrase.trim() ? req.body.phrase.trim().slice(0, 60) : "Hey Ultron";
+    const ttlSeconds = typeof req.body?.ttl_seconds === "number" ? Math.max(1, Math.min(300, req.body.ttl_seconds)) : 30;
+    wakeWordEnabled = true;
+    wakeWordLastTriggerAt = Math.floor(Date.now() / 1000);
+    wakeWordLastPhrase = phrase;
+    if (localAgent) {
+      const resp = await callLocalAgent(localAgent, "/v1/wake-word/trigger", {
+        method: "POST",
+        body: { phrase, ttl_seconds: ttlSeconds },
+        timeoutMs: 1800,
+      });
+      if (resp.ok && resp.data) {
+        return res.json(resp.data);
+      }
+    }
+    res.json({
+      ok: true,
+      enabled: true,
+      state: "awake",
+      backend: "none",
+      browser_fallback: true,
+      last_trigger_at: wakeWordLastTriggerAt,
+      last_phrase: wakeWordLastPhrase,
+      awake_remaining_sec: ttlSeconds,
+      reason: "Wake phrase detected; follow-up listening window active.",
+    });
+  });
+
   // -------------------------------------------------------------------------
   // Priority Global Stop & Interruption
   // -------------------------------------------------------------------------
@@ -2538,8 +2695,13 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
 
     const screenStatus = getScreenStatus();
     const allowScreen =
-      Boolean(params.includeScreenContext) && screenStatus.geminiVisionAuthorized;
-    const ocrText = allowScreen && screenStatus.hasOcr ? screenStatus.ocrText : undefined;
+      Boolean(params.includeScreenContext) &&
+      (screenStatus.geminiVisionAuthorized || Boolean(params.allowLocalContext));
+    const ocrParts = [
+      params.activeWindowHint ? `Active window: ${params.activeWindowHint}` : "",
+      allowScreen && screenStatus.hasOcr ? screenStatus.ocrText : "",
+    ].filter(Boolean);
+    const ocrText = ocrParts.length > 0 ? ocrParts.join("\n\n") : undefined;
     const accessibilitySummary =
       allowScreen && screenStatus.hasAccessibility ? screenStatus.accessibilitySummary : undefined;
 
@@ -2895,6 +3057,263 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
     return result;
   };
 
+  const observeScreenContext: CompanionRuntime["observeScreenContext"] = async (params) => {
+    const gen = params.generation ?? deps.getInterruptGeneration();
+    let activeWindow: string | null = null;
+    let capturedImageDataUrl = params.imageDataUrl;
+    let visionSummary: string | null = null;
+    let controls: Array<{ label: string; description: string; x?: number; y?: number }> = [];
+    let annotations: OverlayAnnotation[] = [];
+
+    if (localAgent && !capturedImageDataUrl) {
+      const winOutcome = await executeOnLocalAgent("list_windows", {}, gen);
+      const rawWindows = Array.isArray(winOutcome.result?.windows)
+        ? (winOutcome.result.windows as unknown[])
+        : [];
+      const focusedLine = rawWindows
+        .map((w) => String(w || ""))
+        .find((w) => w.includes("[focused]"));
+      if (focusedLine) {
+        activeWindow = focusedLine.replace(/\s*\[focused\]\s*$/, "").trim();
+      } else if (rawWindows.length > 0) {
+        activeWindow = String(rawWindows[0] || "").trim() || null;
+      }
+
+      const capOutcome = await executeOnLocalAgent("capture_screen", { mode: "full", maxWidth: 1024 }, gen);
+      if (typeof capOutcome.result?.imageDataUrl === "string") {
+        capturedImageDataUrl = capOutcome.result.imageDataUrl;
+      }
+      await executeOnLocalAgent("inspect_accessibility_tree", {}, gen);
+      if (sessionManager.visual.getAccessibilityNodes().length === 0) {
+        await executeOnLocalAgent("read_ocr", { lang: "eng+tam" }, gen);
+      }
+    }
+
+    const screenNow = getScreenStatus();
+    const allowVision =
+      Boolean(capturedImageDataUrl) &&
+      isGeminiConfigured() &&
+      (Boolean(params.imageDataUrl) || screenNow.geminiVisionAuthorized || params.includeVision === true);
+
+    if (allowVision && capturedImageDataUrl) {
+      try {
+        const analysis = await analyzeScreenFrame({
+          imageDataUrl: capturedImageDataUrl,
+          ocrText: screenNow.ocrText || undefined,
+          accessibilitySummary: screenNow.accessibilitySummary || undefined,
+          prompt: params.prompt,
+          language: params.language ?? "en-IN",
+        });
+        visionSummary = analysis.summary || null;
+        if (!activeWindow && analysis.visibleApp) {
+          activeWindow = analysis.visibleApp;
+        }
+        controls = analysis.controls.map((c) => ({
+          label: c.label,
+          description: c.description,
+          x: c.x,
+          y: c.y,
+        }));
+        if (controls.length > 0) {
+          sessionManager.visual.updateVisionControls(
+            controls.map((c) => ({
+              label: c.label,
+              description: c.description,
+              tier: "ocr_visual",
+              x: c.x,
+              y: c.y,
+            })),
+          );
+          annotations = controlsPercentToOverlayAnnotations(controls, {
+            durationMs: DEFAULT_OVERLAY_DURATION_MS,
+          });
+        }
+      } catch {
+        // Vision fallback is best-effort; preserve local OCR + A11y context
+      }
+    } else if (sessionManager.visual.getVisionControls().length > 0) {
+      controls = sessionManager.visual.getVisionControls().map((c) => ({
+        label: c.label,
+        description: c.description,
+        x: c.x,
+        y: c.y,
+      }));
+      annotations = controlsPercentToOverlayAnnotations(controls, {
+        durationMs: DEFAULT_OVERLAY_DURATION_MS,
+      });
+    }
+
+    const updatedScreen = getScreenStatus();
+    const hasContext =
+      Boolean(activeWindow) ||
+      Boolean(visionSummary) ||
+      updatedScreen.hasFreshFrame ||
+      updatedScreen.hasOcr ||
+      updatedScreen.hasAccessibility ||
+      controls.length > 0;
+
+    const summaryParts = [
+      activeWindow ? `Active window: ${activeWindow}` : "",
+      visionSummary ? `Vision: ${visionSummary}` : "",
+      updatedScreen.hasOcr ? `OCR (${updatedScreen.ocrText.length} chars): ${updatedScreen.ocrText.slice(0, 260)}` : "",
+      controls.length > 0 ? `Controls: ${controls.slice(0, 5).map((c) => c.label).join(", ")}` : "",
+    ].filter(Boolean);
+
+    return {
+      ok: hasContext,
+      hasContext,
+      activeWindow,
+      ocrText: updatedScreen.ocrText,
+      accessibilitySummary: updatedScreen.accessibilitySummary,
+      visionSummary,
+      controls,
+      annotations,
+      summary: summaryParts.join(" | ") || "No live screen context available.",
+    };
+  };
+
+  const runAutonomousScreenLoop: CompanionRuntime["runAutonomousScreenLoop"] = async (params) => {
+    const maxSteps = Math.min(3, Math.max(1, Math.round(params.maxSteps ?? 3)));
+    const gen = deps.getInterruptGeneration();
+    const steps: AutonomousLoopStepRecord[] = [];
+
+    // Step 1: Observe
+    const observed = await observeScreenContext({
+      prompt: params.prompt,
+      language: params.language,
+      imageDataUrl: params.imageDataUrl,
+      includeVision: Boolean(params.imageDataUrl),
+      generation: gen,
+    });
+    steps.push({
+      step: 1,
+      phase: "observe",
+      ok: observed.hasContext,
+      tool: "capture_screen",
+      detail: observed.summary,
+    });
+
+    if (!params.plannedStep || maxSteps < 2) {
+      return {
+        ok: observed.hasContext,
+        maxSteps,
+        stoppedAtStep: 1,
+        pausedForApproval: false,
+        verified: observed.hasContext,
+        observed,
+        steps,
+      };
+    }
+
+    // Step 2: Act (strict Tier-1 safety gate — pause immediately if approval is required)
+    const validation = validateToolArguments(params.plannedStep.tool, params.plannedStep.args);
+    if (!validation.ok) {
+      steps.push({
+        step: 2,
+        phase: "act",
+        ok: false,
+        tool: params.plannedStep.tool,
+        detail: validation.error || "Invalid tool arguments.",
+      });
+      return {
+        ok: false,
+        maxSteps,
+        stoppedAtStep: 2,
+        pausedForApproval: false,
+        reason: validation.error || "Invalid tool arguments.",
+        verified: false,
+        observed,
+        steps,
+      };
+    }
+
+    const policy = classifyActionRiskTier(params.plannedStep.tool, validation.args);
+    const def = ALLOWLISTED_TOOLS[params.plannedStep.tool];
+    const requiresApproval = policy.requiresApproval || (def ? def.riskLevel !== "low" : true);
+
+    if (requiresApproval) {
+      const approval = approvalStore.create({
+        tool: params.plannedStep.tool,
+        args: validation.args,
+        summary: params.plannedStep.summary || `${def?.label || params.plannedStep.tool} (${policy.category})`,
+        generation: gen,
+      });
+      steps.push({
+        step: 2,
+        phase: "act",
+        ok: false,
+        tool: params.plannedStep.tool,
+        detail: `Paused for Tier-1 approval (${approval.id}): ${policy.reason}`,
+      });
+      pushActivity({
+        kind: "approval",
+        summary: `Autonomous loop paused at step 2/${maxSteps} awaiting approval for ${params.plannedStep.tool}`,
+        status: "pending",
+        riskLevel: approval.riskLevel,
+      });
+      return {
+        ok: false,
+        maxSteps,
+        stoppedAtStep: 2,
+        pausedForApproval: true,
+        approvalId: approval.id,
+        reason: policy.reason,
+        verified: false,
+        observed,
+        steps,
+      };
+    }
+
+    const actOutcome = await executeOnLocalAgent(params.plannedStep.tool, validation.args, gen);
+    steps.push({
+      step: 2,
+      phase: "act",
+      ok: actOutcome.executed,
+      tool: params.plannedStep.tool,
+      detail: actOutcome.detail,
+    });
+
+    if (!actOutcome.executed || maxSteps < 3) {
+      return {
+        ok: actOutcome.executed,
+        maxSteps,
+        stoppedAtStep: 2,
+        pausedForApproval: false,
+        verified: actOutcome.verified,
+        observed,
+        steps,
+      };
+    }
+
+    // Step 3: Re-verify
+    let verifyOk = actOutcome.verified;
+    let verifyDetail = actOutcome.detail;
+    if (localAgent) {
+      const recheck = await executeOnLocalAgent("capture_screen", { mode: "full", maxWidth: 1024 }, gen);
+      verifyOk = recheck.executed;
+      verifyDetail = recheck.executed
+        ? "Re-captured screen frame to verify post-action state."
+        : recheck.detail;
+    }
+    steps.push({
+      step: 3,
+      phase: "verify",
+      ok: verifyOk,
+      tool: localAgent ? "capture_screen" : undefined,
+      detail: verifyDetail,
+    });
+
+    return {
+      ok: verifyOk,
+      maxSteps,
+      stoppedAtStep: 3,
+      pausedForApproval: false,
+      verified: verifyOk,
+      observed,
+      steps,
+    };
+  };
+
   return {
     router,
     isLocalAgentConnected: () => Boolean(localAgent),
@@ -2911,7 +3330,33 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
     executeVoiceDesktopCommand,
     resolvePendingApprovalByVoice,
     runWebResearch,
+    getWakeWordStatus,
+    observeScreenContext,
+    runAutonomousScreenLoop,
     triggerGlobalStop,
+    getPendingApprovals: () => approvalStore.list().filter((a) => a.status === "pending"),
+    decideApprovalById: async (approvalId, decision, expectedHash) => {
+      const out = await decideApproval(approvalId, decision, expectedHash);
+      return {
+        ok: out.httpStatus === 200,
+        status: out.status,
+        executed: out.executed,
+        detail: out.detail,
+        tool: out.tool,
+        args: out.args,
+        label: out.label,
+      };
+    },
+    getActiveWindowTitle: async () => {
+      if (!localAgent) return null;
+      const winOutcome = await executeOnLocalAgent("list_windows", {}, deps.getInterruptGeneration());
+      const rawWindows = Array.isArray(winOutcome.result?.windows)
+        ? (winOutcome.result.windows as unknown[])
+        : [];
+      const focused = rawWindows.map((w) => String(w || "")).find((w) => w.includes("[focused]"));
+      if (focused) return focused.replace(/\s*\[focused\]\s*$/, "").trim();
+      return rawWindows.length > 0 ? String(rawWindows[0] || "").trim() || null : null;
+    },
   };
 }
 

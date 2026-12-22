@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type React from 'react';
 import { useNavigate } from 'react-router';
-import { History, Mic, MicOff, MonitorPlay, Send, Settings2, Square, X } from 'lucide-react';
+import { History, Mic, MicOff, MonitorPlay, PictureInPicture2, Send, Settings2, Square, X } from 'lucide-react';
 import { analyzeUltronScreen, authHeaders, fetchTtsHealth, fetchUltronInterruptGeneration, fetchUltronProviderStatus, interruptUltronReply, synthesizeSpeech, transcribeAudio, transcribeGroqAudio, type UltronProviderStatus } from '../lib/api';
+import { useAppStore } from '../lib/store';
 import { drawSphere, fire, makeMesh } from '../lib/neuralSphere';
 import { NeuralOrb } from '../lib/neuralOrb';
 import { RecentUtteranceGate, SpeechResultAccumulator } from '../lib/speech-results';
@@ -13,6 +14,7 @@ import { computeSafeSpeechRate, isFastSynthVoice } from '../lib/tts';
 import { OrbParams, demoFrame, resolveOrbState, splitStatusFrames, type Effort, type ExecutionStage, type OrbEvent, type OrbState, type ResearchSourceRef } from '../lib/orbStates';
 import { ScreenOverlay } from '../components/ScreenOverlay';
 import { DEFAULT_OVERLAY_DURATION_MS, type OverlayAnnotation } from '../lib/overlayAnnotations';
+import { matchesWakePhrase, playWakeChime, resolveWakeWordState, stripWakePhrase, type WakeWordState } from '../lib/wakeWord';
 
 /**
  * Ultron voice mode — a holographic HUD around a reactive core.
@@ -279,6 +281,11 @@ export function UltronPage() {
   const [bounty, setBounty] = useState<Bounty>({ active: null });
   const [providerStatus, setProviderStatus] = useState<UltronProviderStatus | null>(null);
   const [speechBackend, setSpeechBackend] = useState<{ available: boolean; backend?: string; reason?: string } | null>(null);
+  const [wakeAgentStatus, setWakeAgentStatus] = useState<{ state: WakeWordState; engineAvailable: boolean; reason?: string }>({
+    state: 'off',
+    engineAvailable: false,
+  });
+  const agentTriggerAtRef = useRef<number | null>(null);
   const serverTtsAvailableRef = useRef<boolean | null>(null);
   const [micDevices, setMicDevices] = useState<MediaDeviceInfo[]>([]);
   const [micStatus, setMicStatus] = useState('Permission not requested');
@@ -420,10 +427,32 @@ export function UltronPage() {
         }
       })
       .catch(() => { if (!stopped) serverTtsAvailableRef.current = false; });
+    const loadWakeStatus = () => fetch('/v1/companion/wake-word/status', { headers: authHeaders() })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (stopped || !d) return;
+        const engineAvailable = Boolean(d.backend && d.backend !== 'none' && d.state !== 'unavailable');
+        const state: WakeWordState =
+          d.state === 'listening_wake' || d.state === 'awake' || d.state === 'unavailable' ? d.state : 'off';
+        setWakeAgentStatus({ state, engineAvailable, reason: typeof d.reason === 'string' ? d.reason : undefined });
+        if (typeof d.last_trigger_at === 'number' && d.last_trigger_at !== agentTriggerAtRef.current) {
+          const prev = agentTriggerAtRef.current;
+          agentTriggerAtRef.current = d.last_trigger_at;
+          if (prev !== null && d.state === 'awake') {
+            playWakeChime();
+            orbBeatRef.current('wakeAt');
+            awakeRef.current = Date.now() + FOLLOW_UP_MS;
+            setAwakeUntil(awakeRef.current);
+            if (!streamRef.current) void startMicRef.current();
+          }
+        }
+      })
+      .catch(() => undefined);
     void load();
     void loadSpeech();
     void loadTts();
-    const timer = window.setInterval(() => { load(); loadSpeech(); loadTts(); }, 15000);
+    void loadWakeStatus();
+    const timer = window.setInterval(() => { load(); loadSpeech(); loadTts(); loadWakeStatus(); }, 15000);
     return () => { stopped = true; window.clearInterval(timer); };
   }, []);
 
@@ -475,6 +504,8 @@ export function UltronPage() {
   const orbBeat = useCallback((beat: 'wakeAt' | 'doneAt' | 'errorAt') => {
     orbRef.current[beat] = performance.now();
   }, []);
+  const orbBeatRef = useRef(orbBeat);
+  orbBeatRef.current = orbBeat;
 
   const ctxRef = useRef<AudioContext | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -1127,14 +1158,36 @@ export function UltronPage() {
       // answering, we fall back to plain streaming chat below.
       let desktopFailed = false;
       let streamError: string | null = null;
+      let attachedScreenFrame: string | undefined;
+      if (screenStreamRef.current && screenAnalysisEnabled && screenVideoRef.current && screenVideoRef.current.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+        try {
+          const video = screenVideoRef.current;
+          const c = document.createElement('canvas');
+          const scale = Math.min(1, 960 / Math.max(video.videoWidth, video.videoHeight));
+          c.width = Math.max(1, Math.round(video.videoWidth * scale));
+          c.height = Math.max(1, Math.round(video.videoHeight * scale));
+          c.getContext('2d', { alpha: false })?.drawImage(video, 0, 0, c.width, c.height);
+          attachedScreenFrame = c.toDataURL('image/jpeg', 0.62);
+        } catch {
+          attachedScreenFrame = undefined;
+        }
+      }
       {
         let brainFailed = false;
         try {
           const r = await fetch('/v1/ultron/reply/stream', {
             method: 'POST',
             headers: authHeaders({ 'Content-Type': 'application/json' }),
-            // events: status frames (effort, tool use, verified execution stages, active sub-agent) for the orb & transcript
-            body: JSON.stringify({ conversation_id: 'voice', project_id: memProject.trim().toLowerCase() || 'global', messages, events: true, fast_mode: s.latencyMode === 'fast', provider_mode: s.aiMode }),
+            // events: status frames (effort, tool use, verified execution stages, active sub-agent, annotations) for the orb & transcript
+            body: JSON.stringify({
+              conversation_id: 'voice',
+              project_id: memProject.trim().toLowerCase() || 'global',
+              messages,
+              events: true,
+              fast_mode: s.latencyMode === 'fast',
+              provider_mode: s.aiMode,
+              ...(attachedScreenFrame ? { screen_frame: attachedScreenFrame } : {}),
+            }),
             signal: abort.signal,
           });
           if (!r.ok || !r.body) {
@@ -1181,6 +1234,10 @@ export function UltronPage() {
                     ? [...l.slice(0, -1), { ...last, sources: safeSources }]
                     : l;
                 });
+              }
+            } else if (ev.type === 'annotations') {
+              if (Array.isArray(ev.annotations) && ev.annotations.length > 0) {
+                setOverlayAnnotations(ev.annotations);
               }
             } else if (ev.type === 'error') {
               brainFailed = true;
@@ -1394,14 +1451,24 @@ export function UltronPage() {
         // Whisper hallucinates short filler on near-silence; ignore it.
         if (said.length < 2 || /^(thank you\.?|you\.?|bye\.?|\.+)$/i.test(said)) return ignore('sounded like noise');
         if (settingsRef.current.wakeWord) {
-          // ponytail: fuzzy list of how speech-to-text tends to mishear "Ultron".
-          const WAKE = /\b(ultron|ultrons|ultran|altron|alltron|all tron|ul tron|ultra on)\b/i;
-          // Only the first question needs the wake word; follow-ups within
-          // FOLLOW_UP_MS of Ultron finishing a reply are heard directly.
           const awake = Date.now() < awakeRef.current;
-          if (!awake && !WAKE.test(said)) return ignore('no “Ultron” wake word — turn it off in Settings to talk freely');
-          if (!awake) orbBeat('wakeAt');
-          said = said.replace(new RegExp(`^.*?${WAKE.source}[,.!?]?\\s*`, 'i'), '') || 'Yes?';
+          const wakeMatched = matchesWakePhrase(said);
+          if (!awake && !wakeMatched) {
+            return ignore('no “Hey Ultron” / “Ultron” wake word — turn it off in Settings to talk freely');
+          }
+          if (!awake && wakeMatched) {
+            playWakeChime();
+            orbBeat('wakeAt');
+            awakeRef.current = Date.now() + FOLLOW_UP_MS;
+            setAwakeUntil(awakeRef.current);
+          }
+          const afterWake = wakeMatched ? stripWakePhrase(said) : said;
+          if (!afterWake) {
+            say({ role: 'system', text: 'Awake and listening…' });
+            resume();
+            return;
+          }
+          said = afterWake;
         }
       }
 
@@ -1486,6 +1553,8 @@ export function UltronPage() {
       say({ role: 'system', text: `Microphone unavailable: ${message}` });
     }
   }, [orbBeat, resume, say]);
+  const startMicRef = useRef(startMic);
+  startMicRef.current = startMic;
 
   /** Core / Space: start listening, stop listening, or interrupt a reply. */
   const onCore = useCallback(() => {
@@ -1520,6 +1589,15 @@ export function UltronPage() {
           const now = Date.now();
           if (now - escapeAtRef.current < 1000) {
             escapeAtRef.current = 0;
+            awakeRef.current = 0;
+            setAwakeUntil(0);
+            update({ wakeWord: false });
+            setWakeAgentStatus((prev) => ({ ...prev, state: 'off' }));
+            void fetch('/v1/companion/wake-word/toggle', {
+              method: 'POST',
+              headers: authHeaders({ 'Content-Type': 'application/json' }),
+              body: JSON.stringify({ enabled: false }),
+            }).catch(() => undefined);
             interrupt();
             commandQueueRef.current?.clear();
             void interruptUltronReply('voice', true).catch(() => undefined);
@@ -1527,7 +1605,7 @@ export function UltronPage() {
             stopScreenShare();
             clearOverlays();
             go('idle');
-            say({ role: 'system', text: 'Emergency stop (Esc×2): cancelled active streams and agent commands.' });
+            say({ role: 'system', text: 'Emergency stop (Esc×2): cancelled active streams, agent commands, and wake word.' });
           } else {
             escapeAtRef.current = now;
             if (phaseRef.current === 'thinking' || phaseRef.current === 'speaking') {
@@ -1751,13 +1829,32 @@ export function UltronPage() {
   // ------------------------------------------------------------------- view
   const accent = ACCENTS[settings.accent].c;
   const listening = !!streamRef.current && phase !== 'idle';
+  const browserSpeechSupported =
+    typeof window !== 'undefined' &&
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    Boolean((window as any).SpeechRecognition || (window as any).webkitSpeechRecognition);
+  const wakeWordState: WakeWordState = resolveWakeWordState({
+    enabled: settings.wakeWord,
+    awakeUntil,
+    now: now.getTime(),
+    phase,
+    browserSpeechSupported,
+    agentEngineAvailable: wakeAgentStatus.engineAvailable,
+  });
+  const wakeWordLabel: Record<WakeWordState, string> = {
+    off: 'Off',
+    listening_wake: 'Listening for “Hey Ultron”',
+    awake: 'Awake',
+    unavailable: 'Unavailable',
+  };
+
   const statusText = {
-    idle: 'Standby',
+    idle: wakeWordState === 'listening_wake' ? 'Standby · Wake word' : 'Standby',
     listening:
-      settings.wakeWord && now.getTime() >= awakeUntil
-        ? 'Listening for “Ultron”'
-        : settings.wakeWord
-          ? `Listening · follow-up ${Math.max(0, Math.ceil((awakeUntil - now.getTime()) / 1000))}s`
+      wakeWordState === 'listening_wake'
+        ? 'Listening for “Hey Ultron”'
+        : wakeWordState === 'awake'
+          ? `Awake · follow-up ${Math.max(0, Math.ceil((awakeUntil - now.getTime()) / 1000))}s`
           : 'Listening',
     thinking: 'Processing',
     speaking: 'Speaking',
@@ -1800,6 +1897,14 @@ export function UltronPage() {
           </button>
           <button className="jv-icon" onClick={() => setShowSettings(true)} aria-label="Settings">
             <Settings2 size={18} />
+          </button>
+          <button
+            className="jv-icon"
+            onClick={() => useAppStore.getState().toggleSkydive()}
+            aria-label="Toggle Skydive floating overlay (Ctrl+Shift+U)"
+            title="Skydive Mode (Ctrl+Shift+U)"
+          >
+            <PictureInPicture2 size={18} />
           </button>
           <button
             className={`jv-icon ${screenStream ? 'jv-screen-on' : ''}`}
@@ -1996,6 +2101,8 @@ export function UltronPage() {
             </dd>
             <dt>Screen</dt>
             <dd>{screenStream ? screenAnalysisEnabled ? 'Live · Groq Vision' : 'Live preview · local' : 'Not shared'}</dd>
+            <dt>Wake word</dt>
+            <dd data-testid="wake-word-status">{wakeWordLabel[wakeWordState]}</dd>
           </dl>
           {bounty.active && (
             <>
@@ -2246,9 +2353,40 @@ export function UltronPage() {
             </label>
 
             <label className="jv-check">
-              <input type="checkbox" checked={settings.wakeWord} onChange={(e) => update({ wakeWord: e.target.checked })} />
-              Say “Ultron” to start (follow-ups within 30 s don’t need it)
+              <input
+                type="checkbox"
+                checked={settings.wakeWord}
+                onChange={(e) => {
+                  const enabled = e.target.checked;
+                  update({ wakeWord: enabled });
+                  if (!enabled) {
+                    awakeRef.current = 0;
+                    setAwakeUntil(0);
+                  } else if (!streamRef.current && browserSpeechSupported) {
+                    void startMic();
+                  }
+                  void fetch('/v1/companion/wake-word/toggle', {
+                    method: 'POST',
+                    headers: authHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({ enabled }),
+                  })
+                    .then((r) => (r.ok ? r.json() : null))
+                    .then((d) => {
+                      if (!d) return;
+                      const engineAvailable = Boolean(d.backend && d.backend !== 'none' && d.state !== 'unavailable');
+                      const state: WakeWordState =
+                        d.state === 'listening_wake' || d.state === 'awake' || d.state === 'unavailable' ? d.state : 'off';
+                      setWakeAgentStatus({ state, engineAvailable, reason: typeof d.reason === 'string' ? d.reason : undefined });
+                    })
+                    .catch(() => undefined);
+                }}
+              />
+              Say “Hey Ultron” to wake ({wakeWordLabel[wakeWordState]} · 30 s follow-up)
             </label>
+            <p className="jv-settings-note">
+              Wake state: <b>{wakeWordLabel[wakeWordState]}</b>
+              {wakeWordState === 'unavailable' ? ' — Browser Web Speech and Python wake deps unavailable; tap Space or the orb to talk.' : ''}
+            </p>
 
             <label className="jv-check">
               <input type="checkbox" checked={settings.pointerTakeover} onChange={(e) => update({ pointerTakeover: e.target.checked })} />
