@@ -278,6 +278,49 @@ export function parseDesktopVoiceCommand(rawInput: string): ParsedDesktopVoiceCo
     return makeParsed("press_key", { keys: ["Alt", "Tab"] }, "Switch active desktop window (Alt+Tab)");
   }
 
+  // 7a. Wayland / X11 Window Listing & Focus (EN / Tamil / Tanglish -> riskTier: auto)
+  if (
+    /^(?:please\s+)?(?:list|show|what\s+are(?:\s+the)?)\s+(?:all\s+)?(?:open\s+)?windows(?:\s+open)?$/i.test(lower) ||
+    /^what\s+windows\s+are\s+open$/i.test(lower) ||
+    /^(?:please\s+)?(?:open\s+)?windows?\s*(?:list\s+)?(?:kaatu|kaatunga|sollu|sollunga)$/i.test(lower) ||
+    /^enna\s+windows?\s+open\s+(?:irukku|aa\s+irukku)$/i.test(lower) ||
+    /(?:திறந்த\s*)?(?:விண்டோக்கள்|விண்டோ)\s*(?:பட்டியல்|காட்டு)/.test(text)
+  ) {
+    return makeParsed("list_windows", {}, "List currently open desktop windows");
+  }
+
+  const tamilFocusMatch = text.match(
+    /^["']?(.+?)["']?\s*(?:விண்டோவுக்கு|விண்டோவை)?\s*(?:மாற்று|மாற்றுங்கள்|போக்கஸ்\s*செய்|கவனம்\s*செலுத்து)$/,
+  );
+  if (tamilFocusMatch?.[1]?.trim()) {
+    const title = tamilFocusMatch[1].trim();
+    return makeParsed("focus_window", { title }, `Focus desktop window matching "${title}"`);
+  }
+
+  const tanglishFocusMatch =
+    text.match(
+      /^(?:please\s+)?["']?(.+?)["']?(?:-|\s)+(?:ku|ukku|kku)\s+(?:maathu|maathunga|switch\s+pannu|switch\s+pannunga|po|ponga)(?:\s+window)?$/i,
+    ) ||
+    text.match(/^(?:please\s+)?["']?(.+?)["']?\s+(?:window\s+)?focus\s+(?:pannu|pannunga|sei|seinga)$/i);
+  if (
+    tanglishFocusMatch?.[1]?.trim() &&
+    !/\b(?:mouse|cursor|pointer|center|middle)\b/i.test(tanglishFocusMatch[1])
+  ) {
+    const title = tanglishFocusMatch[1].trim();
+    return makeParsed("focus_window", { title }, `Focus desktop window matching "${title}"`);
+  }
+
+  const enFocusMatch = text.match(
+    /^(?:please\s+)?(?:focus(?:\s+on)?|switch\s+(?:window\s+)?to|bring\s+(?:up|forward)|go\s+to(?:\s+the)?|activate)\s+(?:the\s+)?(?:app(?:lication)?\s+|window\s+)?["']?(.+?)["']?(?:\s+window)?$/i,
+  );
+  if (
+    enFocusMatch?.[1]?.trim() &&
+    !/\b(?:mouse|cursor|pointer|clipboard|address\s+bar)\b/i.test(enFocusMatch[1])
+  ) {
+    const title = enFocusMatch[1].trim();
+    return makeParsed("focus_window", { title }, `Focus desktop window matching "${title}"`);
+  }
+
   // 7b. Mouse Movement (EN / Tamil / Tanglish): absolute, center, and relative
   if (
     /\b(?:move|put|place)\s+(?:the\s+|my\s+)?(?:mouse|cursor|pointer)\s+(?:to\s+)?(?:the\s+)?(?:center|middle)(?:\s+of\s+(?:the\s+)?screen)?\b/i.test(lower) ||

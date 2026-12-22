@@ -22,12 +22,13 @@ npm run lint
 echo "=== [3/5] Production Build ==="
 npm run build
 
-echo "=== [4/5] Python Syntax Check (py_compile) ==="
+echo "=== [4/5] Python Syntax & Agent Tests (py_compile + unittest) ==="
 if command -v python3 >/dev/null 2>&1; then
   python3 -m py_compile local_agent/ultron_linux_agent.py local_agent/test_agent.py
   echo "py_compile passed for local_agent/*.py"
+  PYTHONPATH=local_agent python3 -m unittest local_agent/test_agent.py
 else
-  echo "WARN: python3 not found; skipping py_compile"
+  echo "WARN: python3 not found; skipping py_compile and python unittest"
 fi
 
 echo "=== [5/5] Env & Secret Hygiene Scan ==="

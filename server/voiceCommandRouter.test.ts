@@ -653,3 +653,63 @@ test("parseDesktopVoiceCommand handles Tamil, Tanglish, and relative mouse movem
   assert.equal(parseDesktopVoiceCommand("Screen la enna irukku?"), null);
   assert.equal(parseDesktopVoiceCommand("ஸ்கிரீன்ல என்ன இருக்கு?"), null);
 });
+
+test("Release 11: list_windows and focus_window parse EN, Tamil, and Tanglish intents with riskTier auto", () => {
+  // List windows (EN / Tanglish / Tamil)
+  for (const phrase of [
+    "List open windows",
+    "Show open windows",
+    "What windows are open?",
+    "Open windows kaatu",
+    "Enna windows open irukku?",
+    "திறந்த விண்டோக்கள் காட்டு",
+  ]) {
+    const parsed = parseDesktopVoiceCommand(phrase);
+    assert.ok(parsed, `Expected list_windows match for: ${phrase}`);
+    assert.equal(parsed.tool, "list_windows");
+    assert.equal(parsed.riskTier, "auto");
+    assert.equal(parsed.requiresConfirmation, false);
+  }
+
+  // Bare "switch window" preserves Alt+Tab fallback
+  const bareSwitch = parseDesktopVoiceCommand("Switch window");
+  assert.ok(bareSwitch);
+  assert.equal(bareSwitch.tool, "press_key");
+  assert.deepEqual(bareSwitch.args.keys, ["Alt", "Tab"]);
+
+  // Focus window (EN / Tanglish / Tamil)
+  const enFocus = parseDesktopVoiceCommand("focus VS Code");
+  assert.ok(enFocus);
+  assert.equal(enFocus.tool, "focus_window");
+  assert.equal(enFocus.args.title, "VS Code");
+  assert.equal(enFocus.riskTier, "auto");
+  assert.equal(enFocus.requiresConfirmation, false);
+
+  const enSwitch = parseDesktopVoiceCommand("switch to Chrome");
+  assert.ok(enSwitch);
+  assert.equal(enSwitch.tool, "focus_window");
+  assert.equal(enSwitch.args.title, "Chrome");
+  assert.equal(enSwitch.riskTier, "auto");
+  assert.equal(enSwitch.requiresConfirmation, false);
+
+  const tlFocus = parseDesktopVoiceCommand("Chrome-ku maathu");
+  assert.ok(tlFocus);
+  assert.equal(tlFocus.tool, "focus_window");
+  assert.equal(tlFocus.args.title, "Chrome");
+  assert.equal(tlFocus.riskTier, "auto");
+  assert.equal(tlFocus.requiresConfirmation, false);
+
+  const tlFocus2 = parseDesktopVoiceCommand("Firefox window focus pannu");
+  assert.ok(tlFocus2);
+  assert.equal(tlFocus2.tool, "focus_window");
+  assert.equal(tlFocus2.args.title, "Firefox");
+  assert.equal(tlFocus2.riskTier, "auto");
+
+  const taFocus = parseDesktopVoiceCommand("குரோம் விண்டோவுக்கு மாற்று");
+  assert.ok(taFocus);
+  assert.equal(taFocus.tool, "focus_window");
+  assert.equal(taFocus.args.title, "குரோம்");
+  assert.equal(taFocus.riskTier, "auto");
+  assert.equal(taFocus.requiresConfirmation, false);
+});
+

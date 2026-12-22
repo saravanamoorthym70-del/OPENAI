@@ -458,6 +458,7 @@ class AgentState:
                 "brightnessctl",
                 "loginctl",
                 "wmctrl",
+                "gdbus",
                 "xdg-open",
                 "gtk-launch",
                 "gio",
@@ -479,9 +480,15 @@ class AgentState:
         backlight_devices = self._list_sysfs_backlights()
         socket_status = self._inspect_ydotool_socket()
         ydotool_socket_ready = bool(socket_status["ready"])
+        detected_session = self._detect_session_type()
+        window_backend = (
+            "gnome-shell-dbus"
+            if detected_session == "wayland" and bins["gdbus"]
+            else ("wmctrl" if bins["wmctrl"] else "unavailable")
+        )
         return {
             "platform": platform.system().lower(),
-            "desktop_session": session_type,
+            "desktop_session": detected_session,
             "desktop_environment": desktop,
             "tools_installed": bins,
             "ydotool_socket": self.ydotool_socket,
@@ -493,7 +500,8 @@ class AgentState:
             "ocr_languages": ocr_languages,
             "tamil_ocr_ready": "tam" in ocr_languages,
             "screen_capture_ready": bins["gnome-screenshot"] or bins["grim"] or bins["spectacle"],
-            "input_control_ready": bins["ydotool"] or (bins["xdotool"] and session_type != "wayland"),
+            "input_control_ready": bins["ydotool"] or (bins["xdotool"] and detected_session != "wayland"),
+            "window_control_backend": window_backend,
             "clipboard_ready": (bins["wl-copy"] and bins["wl-paste"]) or bins["xclip"] or bins["xsel"],
             "brightness_ready": bool(backlight_devices) or bins["brightnessctl"] or bool(shutil.which("gdbus")),
             "media_ready": bins["playerctl"] or bins["wpctl"] or bins["pactl"],
@@ -502,6 +510,197 @@ class AgentState:
             "action_speed_profile": self._action_speed_profile(),
             "allowlisted_operations": sorted(ALLOWED_TOOLS),
         }
+
+    def _detect_session_type(self) -> str:
+        session = os.environ.get("XDG_SESSION_TYPE", "").strip().lower()
+        if session in ("wayland", "x11"):
+            return session
+        if os.environ.get("WAYLAND_DISPLAY", "").strip():
+            return "wayland"
+        if os.environ.get("DISPLAY", "").strip():
+            return "x11"
+        return session or "unknown"
+
+    def _gnome_shell_eval(self, js_code: str) -> tuple[bool, str, str]:
+        """Call org.gnome.Shell.Eval via gdbus without a shell; handles GNOME Wayland restrictions."""
+        if not shutil.which("gdbus"):
+            return False, "", "gdbus is not installed."
+        rc, out, err = self.run_cmd(
+            [
+                "gdbus",
+                "call",
+                "--session",
+                "--dest",
+                "org.gnome.Shell",
+                "--object-path",
+                "/org/gnome/Shell",
+                "--method",
+                "org.gnome.Shell.Eval",
+                js_code,
+            ],
+            timeout=3.5,
+        )
+        if rc != 0:
+            return False, "", err.strip() or f"gdbus failed with exit code {rc}"
+        stripped = out.strip()
+        m = re.match(r"^\((true|false),\s*(['\"])(.*)\2\)$", stripped, re.DOTALL)
+        if not m:
+            return False, "", stripped or "Unexpected GNOME Shell D-Bus response."
+        ok_flag = m.group(1) == "true"
+        quote_char = m.group(2)
+        payload = m.group(3)
+        payload = payload.replace(f"\\{quote_char}", quote_char).replace("\\\\", "\\")
+        if not ok_flag:
+            return False, payload, "GNOME Shell Eval disabled by compositor security policy."
+        return True, payload, ""
+
+    def _window_match_terms(self, title: str) -> list[str]:
+        raw = title.strip().lower()
+        terms = [raw]
+        synonyms: dict[str, tuple[str, ...]] = {
+            "vs code": ("visual studio code", "code"),
+            "vscode": ("visual studio code", "vs code", "code"),
+            "chrome": ("google chrome", "google-chrome", "chromium"),
+            "google chrome": ("chrome", "google-chrome"),
+            "firefox": ("mozilla firefox", "firefox"),
+            "terminal": ("gnome-terminal", "terminal"),
+            "files": ("nautilus", "files"),
+        }
+        for extra in synonyms.get(raw, ()):
+            if extra not in terms:
+                terms.append(extra)
+        return terms
+
+    def _list_windows(self) -> dict[str, Any]:
+        session = self._detect_session_type()
+        gnome_error = ""
+
+        if session == "wayland" or shutil.which("gdbus"):
+            if session == "wayland" or not shutil.which("wmctrl"):
+                js = (
+                    "JSON.stringify(global.get_window_actors().map(a => { "
+                    "const w = a.meta_window; "
+                    "return { id: String(w.get_id()), title: w.get_title() || '', "
+                    "wm_class: w.get_wm_class() || '', focused: Boolean(w.has_focus()) }; }))"
+                )
+                ok, payload, err = self._gnome_shell_eval(js)
+                if ok:
+                    try:
+                        parsed = json.loads(payload)
+                        if isinstance(parsed, list):
+                            windows = [
+                                (
+                                    f"{w.get('title') or w.get('wm_class') or 'Untitled'}"
+                                    + (" [focused]" if w.get("focused") else "")
+                                )
+                                for w in parsed
+                                if isinstance(w, dict)
+                            ]
+                            return {
+                                "ok": True,
+                                "verified": True,
+                                "session": session,
+                                "backend": "gnome-shell-dbus",
+                                "windows": windows,
+                                "window_details": parsed,
+                                "message": f"Found {len(windows)} window(s) via GNOME Shell.",
+                            }
+                    except json.JSONDecodeError:
+                        gnome_error = "GNOME Shell returned malformed window metadata."
+                else:
+                    gnome_error = err
+
+        if shutil.which("wmctrl"):
+            rc, out, err = self.run_cmd(["wmctrl", "-l"], timeout=4.0)
+            if rc == 0:
+                windows = [line.strip() for line in out.splitlines() if line.strip()]
+                return {
+                    "ok": True,
+                    "verified": True,
+                    "session": session,
+                    "backend": "wmctrl",
+                    "windows": windows,
+                    "message": f"Found {len(windows)} window(s) via wmctrl.",
+                }
+            wmctrl_err = err.strip() or "wmctrl failed."
+            if gnome_error:
+                raise RuntimeError(
+                    f"GNOME Wayland restricted window introspection ({gnome_error}) and wmctrl fallback failed ({wmctrl_err})."
+                )
+            raise RuntimeError(wmctrl_err)
+
+        if session == "wayland":
+            raise RuntimeError(
+                f"Window listing on GNOME Wayland is restricted ({gnome_error or 'org.gnome.Shell.Eval unavailable'}) and wmctrl is not installed for XWayland."
+            )
+        raise RuntimeError("Listing windows requires gdbus (GNOME) or wmctrl (X11/XWayland).")
+
+    def _focus_window(self, title: str) -> dict[str, Any]:
+        if not title or len(title) > 200 or "\x00" in title:
+            raise ValueError("focus_window.title is invalid.")
+
+        session = self._detect_session_type()
+        terms = self._window_match_terms(title)
+        gnome_error = ""
+
+        if session == "wayland" or not shutil.which("wmctrl"):
+            if shutil.which("gdbus"):
+                terms_json = json.dumps(terms)
+                js = (
+                    f"(() => {{ const terms = {terms_json}; "
+                    "const actors = global.get_window_actors(); "
+                    "for (const a of actors) { "
+                    "const w = a.meta_window; "
+                    "const t = (w.get_title() || '').toLowerCase(); "
+                    "const c = (w.get_wm_class() || '').toLowerCase(); "
+                    "if (terms.some(q => t.includes(q) || c.includes(q))) { "
+                    "w.activate(global.get_current_time()); "
+                    "return JSON.stringify({ found: true, title: w.get_title() || '', wm_class: w.get_wm_class() || '' }); "
+                    "} } return JSON.stringify({ found: false }); })()"
+                )
+                ok, payload, err = self._gnome_shell_eval(js)
+                if ok:
+                    try:
+                        res = json.loads(payload)
+                        if isinstance(res, dict) and res.get("found"):
+                            matched_name = res.get("title") or res.get("wm_class") or title
+                            return {
+                                "ok": True,
+                                "verified": True,
+                                "session": session,
+                                "backend": "gnome-shell-dbus",
+                                "window": res,
+                                "message": f"Focused window '{matched_name}' via GNOME Shell.",
+                            }
+                        raise RuntimeError(f"No open GNOME window matching '{title}' was found.")
+                    except json.JSONDecodeError:
+                        gnome_error = "GNOME Shell returned malformed activation response."
+                else:
+                    gnome_error = err
+
+        if shutil.which("wmctrl"):
+            for candidate in terms:
+                rc, _, err = self.run_cmd(["wmctrl", "-a", candidate], timeout=4.0)
+                if rc == 0:
+                    return {
+                        "ok": True,
+                        "verified": True,
+                        "session": session,
+                        "backend": "wmctrl",
+                        "message": f"Focused window matching '{title}' via wmctrl.",
+                    }
+            wmctrl_err = err.strip() if "err" in locals() and err.strip() else f"Could not focus window '{title}'."
+            if gnome_error:
+                raise RuntimeError(
+                    f"GNOME Wayland restricted window focus ({gnome_error}) and wmctrl could not activate '{title}' ({wmctrl_err})."
+                )
+            raise RuntimeError(wmctrl_err)
+
+        if session == "wayland":
+            raise RuntimeError(
+                f"Cannot focus '{title}' on GNOME Wayland: {gnome_error or 'org.gnome.Shell.Eval is disabled'} and wmctrl is unavailable."
+            )
+        raise RuntimeError("Window focusing requires gdbus (GNOME) or wmctrl (X11/XWayland).")
 
     def _list_sysfs_backlights(self) -> list[dict[str, Any]]:
         """Discover Linux backlight devices under /sys/class/backlight (or injected test sysfs root)."""
@@ -1156,24 +1355,11 @@ class AgentState:
             )
 
         if tool == "list_windows":
-            if shutil.which("wmctrl"):
-                rc, out, err = self.run_cmd(["wmctrl", "-l"], timeout=4.0)
-                if rc == 0:
-                    windows = [line.strip() for line in out.splitlines() if line.strip()]
-                    return {"ok": True, "verified": True, "windows": windows, "message": f"Found {len(windows)} window(s)."}
-                raise RuntimeError(err.strip() or "wmctrl failed.")
-            raise RuntimeError("Listing windows requires wmctrl (or GNOME Shell AT-SPI accessibility).")
+            return self._list_windows()
 
         if tool == "focus_window":
             title = str(args.get("title", "")).strip()
-            if not title or len(title) > 200 or "\x00" in title:
-                raise ValueError("focus_window.title is invalid.")
-            if shutil.which("wmctrl"):
-                rc, _, err = self.run_cmd(["wmctrl", "-a", title], timeout=4.0)
-                if rc != 0:
-                    raise RuntimeError(err.strip() or f"Could not focus window '{title}'.")
-                return {"ok": True, "verified": True, "message": f"Focused window matching '{title}'."}
-            raise RuntimeError("Window focusing requires wmctrl on X11/XWayland.")
+            return self._focus_window(title)
 
         if tool == "read_clipboard":
             if shutil.which("wl-paste"):
