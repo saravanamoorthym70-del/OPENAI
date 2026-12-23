@@ -81,17 +81,53 @@ export class SpeechResultAccumulator {
   }
 }
 
-/** Filters exact recognizer replays across a short browser-session restart. */
+export interface SplitSpeechTranscript {
+  finalTranscript: string;
+  interimTranscript: string;
+}
+
+/**
+ * Cleanly separates finalized and interim Web Speech API results iterating
+ * strictly from `resultIndex`, never appending interim chunks into the final buffer.
+ */
+export function splitSpeechResults(
+  resultIndex: number,
+  results: ArrayLike<{ 0?: { transcript?: string }; isFinal?: boolean }>,
+): SplitSpeechTranscript {
+  const finalParts: string[] = [];
+  const interimParts: string[] = [];
+  const start = Math.max(0, resultIndex || 0);
+  for (let i = start; i < results.length; i += 1) {
+    const slot = results[i];
+    const text = (slot?.[0]?.transcript || '').replace(/\s+/g, ' ').trim();
+    if (!text) continue;
+    if (slot?.isFinal) finalParts.push(text);
+    else interimParts.push(text);
+  }
+  return {
+    finalTranscript: finalParts.join(' ').replace(/\s+/g, ' ').trim(),
+    interimTranscript: interimParts.join(' ').replace(/\s+/g, ' ').trim(),
+  };
+}
+
+/** Filters exact recognizer replays and overlapping suffix repeats across a short window (default 1500ms). */
 export class RecentUtteranceGate {
   private lastText = '';
   private lastAt = -Infinity;
 
-  constructor(private readonly windowMs = 900) {}
+  constructor(private readonly windowMs = 1500) {}
 
   accept(text: string, now = Date.now()): boolean {
     const normalized = text.normalize('NFKC').toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
     if (!normalized) return false;
-    if (normalized === this.lastText && now - this.lastAt >= 0 && now - this.lastAt < this.windowMs) return false;
+    const withinWindow = now - this.lastAt >= 0 && now - this.lastAt < this.windowMs;
+    if (withinWindow) {
+      if (normalized === this.lastText) return false;
+      // Suppress overlapping suffix repeats (e.g. "refresh page" immediately followed by "page")
+      if (this.lastText.length > normalized.length && this.lastText.endsWith(` ${normalized}`)) {
+        return false;
+      }
+    }
     this.lastText = normalized;
     this.lastAt = now;
     return true;

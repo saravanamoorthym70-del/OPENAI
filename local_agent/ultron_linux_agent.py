@@ -26,6 +26,7 @@ import platform
 import re
 import secrets
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -48,6 +49,16 @@ try:
     from wayland_portal_bridge import WaylandPortalBridge, detect_portal_capabilities
 except ImportError:  # pragma: no cover - direct script execution from repo root
     from local_agent.wayland_portal_bridge import WaylandPortalBridge, detect_portal_capabilities
+
+try:
+    from web_controller import WebController, validate_web_url
+except ImportError:  # pragma: no cover - direct script execution from repo root
+    from local_agent.web_controller import WebController, validate_web_url
+
+try:
+    from background_workers import BackgroundWorkerManager
+except ImportError:  # pragma: no cover - direct script execution from repo root
+    from local_agent.background_workers import BackgroundWorkerManager
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 47821
@@ -120,6 +131,9 @@ ALLOWED_TOOLS = {
     "get_installed_apps",
     "run_terminal_command",
     "run_command",
+    # Permission-gated download & package installation
+    "download_file",
+    "install_package",
 }
 
 PROTECTED_PROCESS_NAMES = {
@@ -510,6 +524,8 @@ class AgentState:
         self._last_agent_pointer_ts = 0.0
         self._queued_hid_actions: deque[str] = deque(maxlen=32)
         self.portal_bridge = WaylandPortalBridge(on_revoke_fallback=self._revoke_hid_fallback)
+        self.web_controller = WebController()
+        self.workers = BackgroundWorkerManager(home_dir=self.home_dir)
 
     def _revoke_hid_fallback(self, _reason: str = "Portal revoke") -> None:
         with self.lock:
@@ -1184,6 +1200,7 @@ class AgentState:
         released_inputs = self._release_stuck_inputs()
         portal_revocation = self.portal_bridge.revoke_session(reason, invoke_fallback=False)
         wake_status = self.wake_word.reset_to_off(reason)
+        worker_stop = self.workers.stop()
         return {
             "ok": True,
             "verified": True,
@@ -1196,6 +1213,7 @@ class AgentState:
             "portal_revoked": bool(portal_revocation.get("portal_revoked", True)),
             "portal": portal_revocation,
             "wake_word": wake_status,
+            "workers_stopped": worker_stop.get("stopped", []),
             "reason": redact_secrets(reason),
         }
 
@@ -1542,8 +1560,165 @@ class AgentState:
         devices.sort(key=lambda d: (0 if "intel" in d["name"] or "amdgpu" in d["name"] else 1, d["name"]))
         return devices
 
-    def _read_brightness_state(self) -> dict[str, Any]:
+    def _read_gnome_dbus_brightness(self) -> dict[str, Any] | None:
+        """Read screen brightness via GNOME SettingsDaemon D-Bus (gdbus or dbus-next)."""
+        if shutil.which("gdbus"):
+            rc, out, _ = self.run_cmd(
+                [
+                    "gdbus",
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.gnome.SettingsDaemon.Power",
+                    "--object-path",
+                    "/org/gnome/SettingsDaemon/Power",
+                    "--method",
+                    "org.freedesktop.DBus.Properties.Get",
+                    "org.gnome.SettingsDaemon.Power.Screen",
+                    "Brightness",
+                ],
+                timeout=3.0,
+            )
+            if rc == 0:
+                m = re.search(r"(?:int32|uint32|int64|double)\s+(-?\d+)", out) or re.search(r"(-?\d+)\s*>", out) or re.search(r"(-?\d+)", out)
+                if m and int(m.group(1)) >= 0:
+                    return {
+                        "ok": True,
+                        "backend": "gnome-gdbus",
+                        "device": "gnome-screen",
+                        "percent": max(0, min(100, int(m.group(1)))),
+                        "writable": True,
+                    }
+        if importlib.util.find_spec("dbus_next") is not None and os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+            try:
+                import asyncio
+                from dbus_next.aio import MessageBus  # type: ignore
+
+                async def _get_pct() -> int | None:
+                    bus = await MessageBus().connect()
+                    try:
+                        intro = await bus.introspect(
+                            "org.gnome.SettingsDaemon.Power",
+                            "/org/gnome/SettingsDaemon/Power",
+                        )
+                        proxy = bus.get_proxy_object(
+                            "org.gnome.SettingsDaemon.Power",
+                            "/org/gnome/SettingsDaemon/Power",
+                            intro,
+                        )
+                        iface = proxy.get_interface("org.gnome.SettingsDaemon.Power.Screen")
+                        val = await iface.get_brightness()
+                        return int(val)
+                    finally:
+                        bus.disconnect()
+
+                val = asyncio.run(_get_pct())
+                if val is not None and val >= 0:
+                    return {
+                        "ok": True,
+                        "backend": "gnome-dbus-next",
+                        "device": "gnome-screen",
+                        "percent": max(0, min(100, int(val))),
+                        "writable": True,
+                    }
+            except Exception:
+                return None
+        return None
+
+    def _set_gnome_dbus_brightness(self, target_percent: int) -> tuple[bool, str, str]:
+        """Set screen brightness via GNOME SettingsDaemon D-Bus (gdbus or dbus-next). Returns (ok, backend, err)."""
+        last_err = ""
+        if shutil.which("gdbus"):
+            rc, _, err = self.run_cmd(
+                [
+                    "gdbus",
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.gnome.SettingsDaemon.Power",
+                    "--object-path",
+                    "/org/gnome/SettingsDaemon/Power",
+                    "--method",
+                    "org.freedesktop.DBus.Properties.Set",
+                    "org.gnome.SettingsDaemon.Power.Screen",
+                    "Brightness",
+                    f"<int32 {int(target_percent)}>",
+                ],
+                timeout=3.0,
+            )
+            if rc == 0:
+                return True, "gnome-gdbus", ""
+            last_err = err.strip() or f"gdbus exited with code {rc}"
+
+        if importlib.util.find_spec("dbus_next") is not None and os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+            try:
+                import asyncio
+                from dbus_next.aio import MessageBus  # type: ignore
+
+                async def _set_pct() -> None:
+                    bus = await MessageBus().connect()
+                    try:
+                        intro = await bus.introspect(
+                            "org.gnome.SettingsDaemon.Power",
+                            "/org/gnome/SettingsDaemon/Power",
+                        )
+                        proxy = bus.get_proxy_object(
+                            "org.gnome.SettingsDaemon.Power",
+                            "/org/gnome/SettingsDaemon/Power",
+                            intro,
+                        )
+                        iface = proxy.get_interface("org.gnome.SettingsDaemon.Power.Screen")
+                        await iface.set_brightness(int(target_percent))
+                    finally:
+                        bus.disconnect()
+
+                asyncio.run(_set_pct())
+                return True, "gnome-dbus-next", ""
+            except Exception as exc:
+                last_err = f"{last_err}; dbus-next: {exc}".strip("; ")
+        return False, "gnome-gdbus", last_err or "GNOME SettingsDaemon D-Bus unavailable"
+
+    def _read_brightnessctl_state(self) -> dict[str, Any] | None:
+        if not shutil.which("brightnessctl"):
+            return None
+        rc, out, err = self.run_cmd(["brightnessctl", "-m"], timeout=3.0)
+        if rc == 0 and out.strip():
+            parts = out.strip().splitlines()[0].split(",")
+            if len(parts) >= 5:
+                dev_name = parts[0].strip()
+                pct_str = parts[3].strip().rstrip("%")
+                if pct_str.isdigit():
+                    return {
+                        "ok": True,
+                        "backend": "brightnessctl",
+                        "device": dev_name,
+                        "percent": max(0, min(100, int(pct_str))),
+                        "raw": int(parts[2]) if parts[2].isdigit() else None,
+                        "max_raw": int(parts[4]) if parts[4].isdigit() else None,
+                        "writable": True,
+                    }
+        if "permission denied" in err.lower():
+            return {
+                "ok": False,
+                "status": "permission_required",
+                "backend": "brightnessctl",
+                "error": "Permission denied accessing backlight device via brightnessctl.",
+            }
+        return None
+
+    def _read_brightness_state(self, *, prefer_backend: str | None = None) -> dict[str, Any]:
         """Read current brightness percentage from Linux sysfs, brightnessctl, or GNOME SettingsDaemon."""
+        is_system_backlight = self.backlight_dir == Path("/sys/class/backlight")
+
+        if prefer_backend == "brightnessctl" and is_system_backlight:
+            bctl = self._read_brightnessctl_state()
+            if bctl and bctl.get("ok"):
+                return bctl
+        if prefer_backend in ("gnome-gdbus", "gnome-dbus-next") and is_system_backlight:
+            gnome = self._read_gnome_dbus_brightness()
+            if gnome and gnome.get("ok"):
+                return gnome
+
         sysfs_devs = self._list_sysfs_backlights()
         if sysfs_devs:
             dev = sysfs_devs[0]
@@ -1564,77 +1739,40 @@ class AgentState:
                     "device_meta": dev,
                 }
             except PermissionError as exc:
-                return {
-                    "ok": False,
-                    "status": "permission_required",
-                    "device": dev["name"],
-                    "backend": "sysfs",
-                    "error": f"Permission denied reading backlight device '{dev['name']}': {exc}",
-                }
+                if not is_system_backlight:
+                    return {
+                        "ok": False,
+                        "status": "permission_required",
+                        "device": dev["name"],
+                        "backend": "sysfs",
+                        "error": f"Permission denied reading backlight device '{dev['name']}': {exc}",
+                    }
             except Exception as exc:
-                return {
-                    "ok": False,
-                    "status": "failed",
-                    "device": dev["name"],
-                    "backend": "sysfs",
-                    "error": f"Failed reading backlight device '{dev['name']}': {exc}",
-                }
+                if not is_system_backlight:
+                    return {
+                        "ok": False,
+                        "status": "failed",
+                        "device": dev["name"],
+                        "backend": "sysfs",
+                        "error": f"Failed reading backlight device '{dev['name']}': {exc}",
+                    }
 
         # Fallback 2: brightnessctl (only when using default system sysfs path)
-        if self.backlight_dir == Path("/sys/class/backlight") and shutil.which("brightnessctl"):
-            rc, out, err = self.run_cmd(["brightnessctl", "-m"], timeout=3.0)
-            if rc == 0 and out.strip():
-                parts = out.strip().splitlines()[0].split(",")
-                if len(parts) >= 5:
-                    dev_name = parts[0].strip()
-                    pct_str = parts[3].strip().rstrip("%")
-                    if pct_str.isdigit():
-                        return {
-                            "ok": True,
-                            "backend": "brightnessctl",
-                            "device": dev_name,
-                            "percent": int(pct_str),
-                            "raw": int(parts[2]) if parts[2].isdigit() else None,
-                            "max_raw": int(parts[4]) if parts[4].isdigit() else None,
-                            "writable": True,
-                        }
-            lower_err = err.lower()
-            if "permission denied" in lower_err:
-                return {
-                    "ok": False,
-                    "status": "permission_required",
-                    "backend": "brightnessctl",
-                    "error": "Permission denied accessing backlight device. Add your user to the 'video' group (sudo usermod -aG video $USER) or install a backlight udev rule, then log back in.",
-                }
+        if is_system_backlight:
+            bctl = self._read_brightnessctl_state()
+            if bctl and bctl.get("ok"):
+                return bctl
 
         # Fallback 3: GNOME SettingsDaemon Power D-Bus (Wayland GNOME laptop displays)
-        if self.backlight_dir == Path("/sys/class/backlight") and shutil.which("gdbus"):
-            rc, out, _ = self.run_cmd(
-                [
-                    "gdbus",
-                    "call",
-                    "--session",
-                    "--dest",
-                    "org.gnome.SettingsDaemon.Power",
-                    "--object-path",
-                    "/org/gnome/SettingsDaemon/Power",
-                    "--method",
-                    "org.freedesktop.DBus.Properties.Get",
-                    "org.gnome.SettingsDaemon.Power.Screen",
-                    "Brightness",
-                ],
-                timeout=3.0,
-            )
-            if rc == 0:
-                m = re.search(r"(-?\d+)", out)
-                if m and int(m.group(1)) >= 0:
-                    return {
-                        "ok": True,
-                        "backend": "gnome-gdbus",
-                        "device": "gnome-screen",
-                        "percent": int(m.group(1)),
-                        "writable": True,
-                    }
+        if is_system_backlight:
+            gnome = self._read_gnome_dbus_brightness()
+            if gnome and gnome.get("ok"):
+                return gnome
+
+        if is_system_backlight:
+            bctl = self._read_brightnessctl_state()
+            if bctl and not bctl.get("ok"):
+                return bctl
 
         return {
             "ok": False,
@@ -1650,7 +1788,8 @@ class AgentState:
         relative_direction: str | None = None,
         relative_amount: int | None = None,
     ) -> dict[str, Any]:
-        """Detect device, read before %, compute target, apply safely without shell, re-read & verify."""
+        """Try non-root brightness backends in order: brightnessctl -> GNOME D-Bus -> sysfs write; then verify."""
+        is_system_backlight = self.backlight_dir == Path("/sys/class/backlight")
         before = self._read_brightness_state()
         if not before.get("ok"):
             return {
@@ -1665,178 +1804,88 @@ class AgentState:
 
         before_pct = int(before["percent"])
         device_name = str(before.get("device") or "backlight")
-        backend = str(before.get("backend") or "sysfs")
 
         if relative_direction is not None and relative_amount is not None:
             delta = relative_amount if relative_direction == "increase" else -relative_amount
             computed_target = max(5, min(100, before_pct + delta))
+            bctl_arg = f"+{relative_amount}%" if relative_direction == "increase" else f"{relative_amount}%-"
         elif target_percent is not None:
             computed_target = max(5, min(100, int(round(target_percent))))
             delta = computed_target - before_pct
+            bctl_arg = f"{computed_target}%"
         else:
             raise ValueError("Either target_percent or relative_direction + relative_amount is required.")
 
-        # Apply change through the verified non-shell Linux interface
-        applied_backend = backend
-        if backend == "sysfs":
-            dev = before["device_meta"]
-            max_raw = int(before["max_raw"])
-            new_raw = max(1, min(max_raw, int(round((computed_target / 100.0) * max_raw))))
-            # Prefer brightnessctl on real host sysfs if direct sysfs write isn't permitted
-            if (
-                not dev["writable"]
-                and self.backlight_dir == Path("/sys/class/backlight")
-                and shutil.which("brightnessctl")
-            ):
-                rc, _, err = self.run_cmd(["brightnessctl", "-d", device_name, "set", f"{computed_target}%"], timeout=3.0)
+        applied_backend: str | None = None
+        attempt_errors: list[str] = []
+        saw_permission_error = False
+
+        # Method 1: brightnessctl (non-root when video/logind ACLs or udev are present, shell=False)
+        if is_system_backlight and shutil.which("brightnessctl"):
+            rc, _, err = self.run_cmd(["brightnessctl", "set", bctl_arg], timeout=3.0)
+            if rc == 0:
                 applied_backend = "brightnessctl"
-                if rc != 0:
-                    lower_err = err.lower()
-                    if "permission denied" in lower_err or "eacces" in lower_err:
-                        return {
-                            "ok": False,
-                            "verified": False,
-                            "status": "permission_required",
-                            "device": device_name,
-                            "backend": "brightnessctl",
-                            "before_percent": before_pct,
-                            "target_percent": computed_target,
-                            "error": (
-                                f"Permission denied writing brightness on '{device_name}'. "
-                                "Fix without root shell: add your user to the 'video' group "
-                                "(sudo usermod -aG video $USER) or install a backlight udev rule, then log out and back in."
-                            ),
-                            "message": f"Permission denied adjusting brightness on '{device_name}'.",
-                        }
-                    return {
-                        "ok": False,
-                        "verified": False,
-                        "status": "failed",
-                        "device": device_name,
-                        "backend": "brightnessctl",
-                        "before_percent": before_pct,
-                        "target_percent": computed_target,
-                        "error": err.strip() or f"brightnessctl failed on '{device_name}'.",
-                        "message": err.strip() or f"brightnessctl failed on '{device_name}'.",
-                    }
             else:
+                msg = err.strip() or f"brightnessctl exited with code {rc}"
+                attempt_errors.append(f"brightnessctl: {msg}")
+                if "permission denied" in msg.lower() or "eacces" in msg.lower():
+                    saw_permission_error = True
+
+        # Method 2: GNOME SettingsDaemon Power D-Bus (works natively on Ubuntu GNOME Wayland without video group)
+        if applied_backend is None and is_system_backlight:
+            gnome_ok, gnome_backend, gnome_err = self._set_gnome_dbus_brightness(computed_target)
+            if gnome_ok:
+                applied_backend = gnome_backend
+            elif gnome_err and "unavailable" not in gnome_err.lower():
+                attempt_errors.append(f"{gnome_backend}: {gnome_err}")
+                if "permission denied" in gnome_err.lower() or "access denied" in gnome_err.lower():
+                    saw_permission_error = True
+
+        # Method 3: Direct write to /sys/class/backlight/<device>/brightness
+        if applied_backend is None:
+            sysfs_dev = before.get("device_meta")
+            if sysfs_dev is None:
+                devs = self._list_sysfs_backlights()
+                sysfs_dev = devs[0] if devs else None
+            if sysfs_dev is not None:
                 try:
-                    dev["brightness_file"].write_text(f"{new_raw}\n", encoding="utf-8")
-                    # In real Linux kernels actual_brightness mirrors brightness automatically;
-                    # if actual_brightness is a separate regular file only on a test fixture where
-                    # the test didn't freeze it, keep it untouched so verification tests can detect mismatch!
+                    max_raw = int(sysfs_dev["max_file"].read_text(encoding="utf-8").strip())
+                    new_raw = max(1, min(max_raw, int(round((computed_target / 100.0) * max_raw))))
+                    sysfs_dev["brightness_file"].write_text(f"{new_raw}\n", encoding="utf-8")
+                    device_name = str(sysfs_dev["name"])
+                    applied_backend = "sysfs"
                 except PermissionError:
-                    # Try GNOME SettingsDaemon D-Bus on real desktop before returning permission_required
-                    if self.backlight_dir == Path("/sys/class/backlight") and shutil.which("gdbus"):
-                        rc, _, err = self.run_cmd(
-                            [
-                                "gdbus",
-                                "call",
-                                "--session",
-                                "--dest",
-                                "org.gnome.SettingsDaemon.Power",
-                                "--object-path",
-                                "/org/gnome/SettingsDaemon/Power",
-                                "--method",
-                                "org.freedesktop.DBus.Properties.Set",
-                                "org.gnome.SettingsDaemon.Power.Screen",
-                                "Brightness",
-                                f"<int32 {computed_target}>",
-                            ],
-                            timeout=3.0,
-                        )
-                        if rc == 0:
-                            applied_backend = "gnome-gdbus"
-                        else:
-                            return {
-                                "ok": False,
-                                "verified": False,
-                                "status": "permission_required",
-                                "device": device_name,
-                                "backend": "sysfs",
-                                "before_percent": before_pct,
-                                "target_percent": computed_target,
-                                "error": (
-                                    f"Permission denied writing '{dev['brightness_file']}' and GNOME D-Bus failed ({err.strip() or 'unavailable'}). "
-                                    "Add your user to the 'video' group (sudo usermod -aG video $USER) or add a udev rule granting video group write access to /sys/class/backlight/*/brightness."
-                                ),
-                                "message": f"Permission denied writing brightness on '{device_name}'.",
-                            }
-                    else:
-                        return {
-                            "ok": False,
-                            "verified": False,
-                            "status": "permission_required",
-                            "device": device_name,
-                            "backend": "sysfs",
-                            "before_percent": before_pct,
-                            "target_percent": computed_target,
-                            "error": (
-                                f"Permission denied writing '{dev['brightness_file']}'. "
-                                "Grant your user write access to the backlight device (for example: sudo usermod -aG video $USER with a backlight udev rule) and re-login."
-                            ),
-                            "message": f"Permission denied writing brightness on '{device_name}'.",
-                        }
+                    saw_permission_error = True
+                    device_name = str(sysfs_dev["name"])
+                    attempt_errors.append(f"sysfs: Permission denied writing '{sysfs_dev['brightness_file']}'")
                 except OSError as exc:
-                    return {
-                        "ok": False,
-                        "verified": False,
-                        "status": "failed",
-                        "device": device_name,
-                        "backend": "sysfs",
-                        "before_percent": before_pct,
-                        "target_percent": computed_target,
-                        "error": f"OS error writing brightness to '{device_name}': {exc}",
-                        "message": f"Failed writing brightness to '{device_name}': {exc}",
-                    }
-        elif backend == "brightnessctl":
-            rc, _, err = self.run_cmd(["brightnessctl", "set", f"{computed_target}%"], timeout=3.0)
-            if rc != 0:
-                status = "permission_required" if "permission denied" in err.lower() else "failed"
-                return {
-                    "ok": False,
-                    "verified": False,
-                    "status": status,
-                    "device": device_name,
-                    "backend": "brightnessctl",
-                    "before_percent": before_pct,
-                    "target_percent": computed_target,
-                    "error": err.strip() or "brightnessctl set failed.",
-                    "message": err.strip() or "brightnessctl set failed.",
-                }
-        elif backend == "gnome-gdbus":
-            rc, _, err = self.run_cmd(
-                [
-                    "gdbus",
-                    "call",
-                    "--session",
-                    "--dest",
-                    "org.gnome.SettingsDaemon.Power",
-                    "--object-path",
-                    "/org/gnome/SettingsDaemon/Power",
-                    "--method",
-                    "org.freedesktop.DBus.Properties.Set",
-                    "org.gnome.SettingsDaemon.Power.Screen",
-                    "Brightness",
-                    f"<int32 {computed_target}>",
-                ],
-                timeout=3.0,
+                    device_name = str(sysfs_dev["name"])
+                    attempt_errors.append(f"sysfs: {exc}")
+
+        if applied_backend is None:
+            detail = "; ".join(attempt_errors) if attempt_errors else "No writable brightness backend available."
+            status = "permission_required" if saw_permission_error else "failed"
+            remediation = (
+                " Fix without root shell: install brightnessctl (sudo apt install brightnessctl), "
+                "add your user to the 'video' group (sudo usermod -aG video $USER), "
+                "or install a backlight udev rule, then log out and back in."
+                if saw_permission_error
+                else ""
             )
-            if rc != 0:
-                return {
-                    "ok": False,
-                    "verified": False,
-                    "status": "failed",
-                    "device": device_name,
-                    "backend": "gnome-gdbus",
-                    "before_percent": before_pct,
-                    "target_percent": computed_target,
-                    "error": err.strip() or "GNOME SettingsDaemon brightness update failed.",
-                    "message": err.strip() or "GNOME SettingsDaemon brightness update failed.",
-                }
+            return {
+                "ok": False,
+                "verified": False,
+                "status": status,
+                "device": device_name,
+                "backend": "none",
+                "before_percent": before_pct,
+                "target_percent": computed_target,
+                "error": f"Permission denied writing brightness on '{device_name}' ({detail}).{remediation}" if saw_permission_error else f"Failed to adjust brightness on '{device_name}': {detail}",
+                "message": f"Permission denied adjusting brightness on '{device_name}'." if saw_permission_error else f"Failed to adjust brightness on '{device_name}'.",
+            }
 
         # Re-read brightness to genuinely verify the hardware/device updated
-        after = self._read_brightness_state()
+        after = self._read_brightness_state(prefer_backend=applied_backend)
         if not after.get("ok"):
             return {
                 "ok": False,
@@ -3540,6 +3589,121 @@ class AgentState:
                 "message": f"Executed '{bin_name}' (exit {rc}).",
             }
 
+        if tool == "download_file":
+            raw_url = str(args.get("url") or "").strip()
+            safe_url = validate_web_url(raw_url)
+            downloads_dir = (self.home_dir / "Downloads").resolve()
+            downloads_dir.mkdir(parents=True, exist_ok=True)
+            requested_name = str(args.get("filename") or "").strip()
+            if not requested_name:
+                parsed_path = urlparse(safe_url).path
+                requested_name = Path(parsed_path).name or "download.bin"
+            clean_name = Path(requested_name).name
+            if not clean_name or clean_name in (".", "..") or any(c in clean_name for c in ("/", "\\", "\x00", "\r", "\n")):
+                raise ValueError("Invalid download filename.")
+            if _is_protected_secret_name(clean_name):
+                raise PermissionError(f"LEVEL 3 RESTRICTED: Refusing to save protected filename '{clean_name}'.")
+            dest_path = (downloads_dir / clean_name).resolve()
+            downloads_prefix = str(downloads_dir) + os.sep
+            if not str(dest_path).startswith(downloads_prefix):
+                raise PermissionError("Download path must remain inside ~/Downloads/.")
+            if dest_path.is_symlink():
+                raise PermissionError("Refusing to overwrite a symbolic link inside ~/Downloads/.")
+            ensure_unprotected_path(dest_path, self.home_dir)
+
+            max_bytes = 50 * 1024 * 1024  # 50 MiB safety cap
+            hasher = hashlib.sha256()
+            total_bytes = 0
+            req = UrlRequest(safe_url, headers={"User-Agent": "OpenUltron-Agent/2.0"})
+            tmp_path = dest_path.with_suffix(dest_path.suffix + ".ultron_tmp")
+            try:
+                with urlopen(req, timeout=30.0) as resp, open(tmp_path, "wb") as out_f:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        total_bytes += len(chunk)
+                        if total_bytes > max_bytes:
+                            raise ValueError("Download exceeds 50 MiB safety limit.")
+                        hasher.update(chunk)
+                        out_f.write(chunk)
+                os.replace(tmp_path, dest_path)
+            except Exception:
+                if tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
+                raise
+
+            digest = hasher.hexdigest()
+            return {
+                "ok": True,
+                "verified": True,
+                "path": str(dest_path),
+                "filename": clean_name,
+                "bytes": total_bytes,
+                "sha256": digest,
+                "url": safe_url,
+                "message": f"Downloaded '{clean_name}' ({total_bytes} bytes, sha256:{digest[:12]}...) to ~/Downloads/.",
+            }
+
+        if tool == "install_package":
+            manager = str(args.get("manager") or "").strip().lower()
+            package = str(args.get("package") or "").strip()
+            if manager not in ("pip", "npm", "apt"):
+                raise ValueError("install_package.manager must be one of: pip, npm, apt.")
+            pkg_re = {
+                "pip": re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-\[\],=<>!~]*$"),
+                "npm": re.compile(r"^(?:@[a-z0-9._-]+/)?[a-z0-9][a-z0-9._\-]*(?:@[A-Za-z0-9._\-^+~]+)?$"),
+                "apt": re.compile(r"^[a-z0-9][a-z0-9.+\-]*$"),
+            }[manager]
+            if not package or len(package) > 128 or package.startswith("-") or not pkg_re.match(package):
+                raise ValueError(f"Invalid {manager} package name '{package}'.")
+            if re.search(r"[;&|`$()<>\\'\"\s\r\n]", package):
+                raise ValueError("Package name contains disallowed shell characters.")
+
+            if manager == "pip":
+                argv = ["python3", "-m", "pip", "install", "--user", package]
+            elif manager == "npm":
+                npm_bin = shutil.which("npm")
+                if not npm_bin:
+                    raise FileNotFoundError("npm is not installed or not on PATH.")
+                argv = [npm_bin, "install", package]
+            else:
+                apt_bin = shutil.which("apt-get") or shutil.which("apt")
+                if not apt_bin:
+                    raise FileNotFoundError("apt is not available on this system.")
+                argv = [apt_bin, "install", "-y", package]
+
+            cwd_arg = str(self.home_dir)
+            if isinstance(args.get("cwd"), str) and args["cwd"].strip():
+                cwd_resolved = self._resolve_home_path(args["cwd"].strip())
+                ensure_unprotected_path(cwd_resolved, self.home_dir)
+                if cwd_resolved.is_dir():
+                    cwd_arg = str(cwd_resolved)
+
+            rc, out, err = self.run_cmd(argv, timeout=120.0, cwd=cwd_arg)
+            if rc != 0:
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "manager": manager,
+                    "package": package,
+                    "returncode": rc,
+                    "stdout": redact_secrets((out or "")[:8_000]),
+                    "stderr": redact_secrets((err or "")[:8_000]),
+                    "error": redact_secrets((err or out or f"{manager} install failed (exit {rc})").strip()[:500]),
+                    "message": f"Failed to install {manager} package '{package}' (exit {rc}).",
+                }
+            return {
+                "ok": True,
+                "verified": True,
+                "manager": manager,
+                "package": package,
+                "returncode": 0,
+                "stdout": redact_secrets((out or "")[:8_000]),
+                "stderr": redact_secrets((err or "")[:4_000]),
+                "message": f"Installed {manager} package '{package}' cleanly.",
+            }
+
         raise ValueError(f"Unhandled allowlisted tool '{tool}'.")
 
     def _get_system_stats(self) -> dict[str, Any]:
@@ -3982,6 +4146,22 @@ def make_handler(state: AgentState) -> type[BaseHTTPRequestHandler]:
                     origin,
                 )
                 return
+            if path == "/v1/web/inspect":
+                result = state.web_controller.inspect_page()
+                code = HTTPStatus.OK if result.get("ok") else HTTPStatus.SERVICE_UNAVAILABLE
+                self._send_cors_and_json(code, result, origin)
+                return
+            if path == "/v1/workers/status":
+                self._send_cors_and_json(HTTPStatus.OK, state.workers.get_status(), origin)
+                return
+            if path == "/v1/workers/events":
+                events = state.workers.drain_events()
+                self._send_cors_and_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "events": events, "count": len(events)},
+                    origin,
+                )
+                return
             if path == "/v1/pacing":
                 mode = state._resolve_action_speed()
                 self._send_cors_and_json(
@@ -4146,6 +4326,65 @@ def make_handler(state: AgentState) -> type[BaseHTTPRequestHandler]:
                 self._send_cors_and_json(HTTPStatus.OK, result, origin)
                 return
 
+            if path == "/v1/web/action":
+                try:
+                    result = state.web_controller.handle_action(body)
+                    if result.get("needs_confirmation"):
+                        code = HTTPStatus.ACCEPTED
+                    elif result.get("ok"):
+                        code = HTTPStatus.OK
+                    elif result.get("fallback"):
+                        code = HTTPStatus.SERVICE_UNAVAILABLE
+                    else:
+                        code = HTTPStatus.UNPROCESSABLE_ENTITY
+                    self._send_cors_and_json(code, result, origin)
+                except ValueError as exc:
+                    self._send_cors_and_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}, origin)
+                except PermissionError as exc:
+                    self._send_cors_and_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)}, origin)
+                return
+
+            if path == "/v1/web/verify":
+                try:
+                    expected = body.get("expected") if isinstance(body.get("expected"), dict) else body
+                    result = state.web_controller.verify_state(expected)
+                    self._send_cors_and_json(HTTPStatus.OK, result, origin)
+                except ValueError as exc:
+                    self._send_cors_and_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}, origin)
+                return
+
+            if path == "/v1/workers/start":
+                try:
+                    workers_arg = body.get("workers")
+                    if workers_arg is not None and not isinstance(workers_arg, list):
+                        raise ValueError("workers must be a list of worker names.")
+                    poll_raw = body.get("poll_interval_s")
+                    poll_s = float(poll_raw) if isinstance(poll_raw, (int, float)) else None
+                    result = state.workers.start(
+                        workers=workers_arg,
+                        build_dir=str(body["build_dir"]) if isinstance(body.get("build_dir"), str) else None,
+                        build_status_file=str(body["build_status_file"]) if isinstance(body.get("build_status_file"), str) else None,
+                        poll_interval_s=poll_s,
+                        check_cdp=body.get("check_cdp", True) is not False,
+                    )
+                    self._send_cors_and_json(HTTPStatus.OK, result, origin)
+                except PermissionError as exc:
+                    self._send_cors_and_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)}, origin)
+                except ValueError as exc:
+                    self._send_cors_and_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}, origin)
+                return
+
+            if path == "/v1/workers/stop":
+                try:
+                    workers_arg = body.get("workers")
+                    if workers_arg is not None and not isinstance(workers_arg, list):
+                        raise ValueError("workers must be a list of worker names.")
+                    result = state.workers.stop(workers=workers_arg)
+                    self._send_cors_and_json(HTTPStatus.OK, result, origin)
+                except ValueError as exc:
+                    self._send_cors_and_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}, origin)
+                return
+
             if path in ("/vision/capture", "/v1/vision/capture"):
                 mode = str(body.get("mode", "full")).strip() or "full"
                 lang = str(body.get("lang", "eng+tam")).strip() or "eng+tam"
@@ -4303,11 +4542,24 @@ def main() -> None:
     print("Tools          : move_mouse (abs/rel), clicks, type_text, press_key, scroll, brightness, OCR, AT-SPI")
     print("=" * 68)
 
+    def _handle_shutdown_signal(_signum: int, _frame: Any) -> None:
+        state.workers.stop()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    try:
+        signal.signal(signal.SIGTERM, _handle_shutdown_signal)
+        signal.signal(signal.SIGINT, _handle_shutdown_signal)
+    except ValueError:
+        pass
+
+    state.portal_bridge.start_lock_watcher()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\n[ultron-agent] Shutting down cleanly...")
     finally:
+        state.workers.stop()
+        state.portal_bridge.stop_lock_watcher()
         state.stop_all("Agent shutdown")
         server.server_close()
 

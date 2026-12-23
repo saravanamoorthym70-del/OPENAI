@@ -631,6 +631,119 @@ class TestWaylandHardwareLayer(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_lock_screen_pauses_hid_and_unlock_restores_or_requires_reauth(self) -> None:
+        class _FlakyPortalAdapter:
+            def __init__(self) -> None:
+                self.counter = 0
+                self.fail_next_restore = False
+                self.motions: List[Tuple[str, int, float, float]] = []
+
+            def start_xdg_portal(self, *, restore_token: str | None = None) -> Dict[str, Any]:
+                if self.fail_next_restore:
+                    raise RuntimeError("Portal restore token expired")
+                self.counter += 1
+                return {
+                    "backend": "portal-xdg",
+                    "session_handle": f"/org/freedesktop/portal/desktop/session/locktest_{self.counter}",
+                    "stream_node_id": 7,
+                    "restore_token": "tok-lock-resilience-secret",
+                }
+
+            def start_mutter_session(self) -> Dict[str, Any]:
+                raise RuntimeError("Mutter unavailable")
+
+            def notify_pointer_motion_abs(self, session_handle: str, stream_id: int, x: float, y: float) -> None:
+                self.motions.append((session_handle, stream_id, x, y))
+
+            def close_session(self, _session_handle: str) -> None:
+                pass
+
+        class _FakeScreenSaver:
+            def __init__(self) -> None:
+                self.locked = False
+                self.cb: Any = None
+
+            def get_active(self) -> bool:
+                return self.locked
+
+            def subscribe(self, cb: Any) -> None:
+                self.cb = cb
+
+            def emit(self, locked: bool) -> None:
+                self.locked = locked
+                if self.cb:
+                    self.cb(locked)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tok_path = Path(tmpdir) / "portal-restore.json"
+            adapter = _FlakyPortalAdapter()
+            ss = _FakeScreenSaver()
+            bridge = WaylandPortalBridge(
+                token_store=PortalTokenStore(tok_path),
+                portal_adapter=adapter,
+                screensaver_adapter=ss,
+            )
+            watch_res = bridge.start_lock_watcher()
+            self.assertTrue(watch_res["watching"])
+
+            # Start active session
+            start_res = bridge.start_or_restore_session()
+            self.assertTrue(start_res["portal_authorized"])
+            self.assertEqual(bridge.get_status()["portal_state"], "active")
+            self.assertFalse(bridge.get_status()["session_locked"])
+            self.assertTrue(bridge.is_portal_input_ready())
+
+            # 1. ActiveChanged(True): pauses portal HID input cleanly
+            ss.emit(True)
+            locked_status = bridge.get_status()
+            self.assertTrue(locked_status["session_locked"])
+            self.assertEqual(locked_status["portal_state"], "paused_locked")
+            self.assertFalse(bridge.is_portal_input_ready())
+            self.assertIsNone(bridge.dispatch_pointer_move(px=100, py=100))
+            self.assertEqual(len(adapter.motions), 0)
+
+            # 2. ActiveChanged(False) with valid restore token -> active again
+            ss.emit(False)
+            unlocked_status = bridge.get_status()
+            self.assertFalse(unlocked_status["session_locked"])
+            self.assertEqual(unlocked_status["portal_state"], "active")
+            self.assertTrue(bridge.is_portal_input_ready())
+            self.assertIsNotNone(bridge.dispatch_pointer_move(px=100, py=100))
+            self.assertEqual(len(adapter.motions), 1)
+            self.assertNotIn("tok-lock-resilience-secret", json.dumps(unlocked_status))
+
+            # 3. Lock again, then unlock when restore fails -> reauth_required (no hang)
+            ss.emit(True)
+            self.assertEqual(bridge.get_status()["portal_state"], "paused_locked")
+            adapter.fail_next_restore = True
+            ss.emit(False)
+            reauth_status = bridge.get_status()
+            self.assertFalse(reauth_status["session_locked"])
+            self.assertEqual(reauth_status["portal_state"], "reauth_required")
+            self.assertFalse(bridge.is_portal_input_ready())
+
+            # 4. /v1/portal/status exposes session_locked and portal_state
+            state = AgentState(token="test-lock-status-token-12345")
+            state.portal_bridge = bridge
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                port = srv.server_address[1]
+                req = Request(
+                    f"http://127.0.0.1:{port}/v1/portal/status",
+                    headers={"Authorization": "Bearer test-lock-status-token-12345"},
+                )
+                with urlopen(req, timeout=3.0) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                self.assertIn("session_locked", payload["bridge"])
+                self.assertIn("portal_state", payload["bridge"])
+                self.assertEqual(payload["bridge"]["portal_state"], "reauth_required")
+                self.assertFalse(payload["bridge"]["session_locked"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,6 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
 import { transcribeAudio, fetchSpeechHealth } from '../lib/api';
-import { SpeechResultAccumulator } from '../lib/speech-results';
+import { RecentUtteranceGate, SpeechResultAccumulator, splitSpeechResults } from '../lib/speech-results';
 import { RestartBackoff } from '../lib/commandPipeline';
 
 export type SpeechState = 'idle' | 'recording' | 'transcribing';
@@ -13,6 +13,10 @@ export interface UseSpeechOptions {
   pauseMs?: number;
   /** BCP-47 language tag for browser SpeechRecognition. */
   lang?: string;
+  /** When true, suppress STT commits unless fresh speech triggers barge-in. */
+  isSpeaking?: boolean;
+  /** Fired when user speech barges in while TTS is playing. */
+  onBargeIn?: () => void;
   /** Fired whenever an utterance completes in continuous mode. */
   onUtterance?: (text: string) => void;
 }
@@ -25,7 +29,14 @@ function getBrowserSpeechRecognition(): (new () => any) | null {
 }
 
 export function useSpeech(options: UseSpeechOptions = {}) {
-  const { continuous = false, pauseMs = 1100, lang = 'en-US', onUtterance } = options;
+  const {
+    continuous = false,
+    pauseMs = 1100,
+    lang = 'en-US',
+    isSpeaking = false,
+    onBargeIn,
+    onUtterance,
+  } = options;
 
   const [state, setState] = useState<SpeechState>('idle');
   const [error, setError] = useState<string | null>(null);
@@ -43,6 +54,7 @@ export function useSpeech(options: UseSpeechOptions = {}) {
   const recogRef = useRef<any>(null);
   const activeBrowserRef = useRef(false);
   const accumulatorRef = useRef(new SpeechResultAccumulator());
+  const duplicateGateRef = useRef(new RecentUtteranceGate(1500));
   const backoffRef = useRef(new RestartBackoff(140, 2000));
   const restartTimerRef = useRef<number | undefined>(undefined);
   const pauseTimerRef = useRef<number | undefined>(undefined);
@@ -53,6 +65,10 @@ export function useSpeech(options: UseSpeechOptions = {}) {
   pauseMsRef.current = pauseMs;
   const langRef = useRef(lang);
   langRef.current = lang;
+  const isSpeakingRef = useRef(isSpeaking);
+  isSpeakingRef.current = isSpeaking;
+  const onBargeInRef = useRef(onBargeIn);
+  onBargeInRef.current = onBargeIn;
   const onUtteranceRef = useRef(onUtterance);
   onUtteranceRef.current = onUtterance;
 
@@ -125,13 +141,29 @@ export function useSpeech(options: UseSpeechOptions = {}) {
       if (!activeBrowserRef.current || !continuousRef.current) return;
       const text = accumulatorRef.current.consume();
       setLiveTranscript('');
-      if (text) onUtteranceRef.current?.(text);
+      if (!text) return;
+      if (!duplicateGateRef.current.accept(text)) return;
+      onUtteranceRef.current?.(text);
     };
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     r.onresult = (e: any) => {
-      const live = accumulatorRef.current.update(e.resultIndex, e.results);
+      const { finalTranscript, interimTranscript } = splitSpeechResults(e.resultIndex, e.results);
+      if (isSpeakingRef.current) {
+        if (!finalTranscript && !interimTranscript) return;
+        // Gate STT submission while TTS plays unless caller wired barge-in handling
+        if (!onBargeInRef.current) return;
+        onBargeInRef.current();
+      }
+      accumulatorRef.current.update(e.resultIndex, e.results);
       backoffRef.current.reset();
+      if (continuousRef.current && finalTranscript) {
+        window.clearTimeout(pauseTimerRef.current);
+        pauseTimerRef.current = undefined;
+        flushContinuous();
+        return;
+      }
+      const live = interimTranscript || finalTranscript;
       setLiveTranscript(live);
       if (continuousRef.current && live) {
         window.clearTimeout(pauseTimerRef.current);

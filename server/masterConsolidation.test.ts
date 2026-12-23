@@ -545,11 +545,11 @@ test("Master Consolidation — Complete endpoint auth/ownership matrix & negativ
     assert.equal(badPerm.status, 400);
     const reg = await apiJson(`${h.baseUrl}/v1/uae/registry`, { token: h.aliceToken });
     assert.equal(reg.status, 200);
-    assert.equal(reg.data.summary.total, 80);
-    assert.equal(reg.data.summary.canonicalCount, 68);
+    assert.equal(reg.data.summary.total, 81);
+    assert.equal(reg.data.summary.canonicalCount, 69);
     assert.equal(reg.data.summary.aliasCount, 12);
     assert.equal(reg.data.summary.byLevel.level1, 53);
-    assert.equal(reg.data.summary.byLevel.level2, 27);
+    assert.equal(reg.data.summary.byLevel.level2, 28);
     assert.equal(reg.data.summary.byLevel.level3, 0);
 
     const eng = await apiJson(`${h.baseUrl}/v1/engineering/intelligence`, { token: h.aliceToken });

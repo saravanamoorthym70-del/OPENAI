@@ -559,6 +559,16 @@ export function parseDesktopVoiceCommand(rawInput: string): ParsedDesktopVoiceCo
     }
   }
 
+  // 3d-0. Zero-question "play any song" / "play music" / "play a random <lang/mood> song" autoplay fast-path
+  const genericPlayMatch = cleanText.match(
+    /^(?:please\s+)?(?:play|put\s+on|stream)\s+(?:(?:any|a|some|random)(?:\s+random)?\s+)?(?:(tamil|english|hindi|telugu|malayalam|kannada|punjabi|chill|lofi|lo-fi|party|melody|sad|love|kuthu|pop|rock|jazz|hip[\s-]?hop|classical|workout|study|ambient|trending|latest|new|old|retro|instrumental|acoustic)\s+)?(?:songs?|music|tracks?|tunes?)$/i,
+  );
+  if (genericPlayMatch) {
+    const moodOrLang = genericPlayMatch[1]?.trim().toLowerCase();
+    const query = moodOrLang ? `${moodOrLang} hit songs` : "latest tamil hit songs";
+    return makeYouTubeAction(query, "Open YouTube to play", true);
+  }
+
   // 3d. Bare "play <song/video query>" -> YouTube autoplay BEFORE generic open <site>/<app>
   const barePlayMatch = cleanText.match(
     /^(?:please\s+)?(?:play|put\s+on|stream)\s+(?:the\s+)?(.+?)$/i,
@@ -1018,6 +1028,20 @@ export function parseDesktopVoiceCommand(rawInput: string): ParsedDesktopVoiceCo
     return makeParsed("install_package", { packageName: pkg }, `Install package "${pkg}"`, true);
   }
 
+  const downloadMatch = text.match(
+    /^(?:please\s+)?download\s+(https?:\/\/\S+)(?:\s+as\s+([a-zA-Z0-9._-]+))?$/i,
+  );
+  if (downloadMatch?.[1]) {
+    const dlUrl = downloadMatch[1].trim();
+    const fname = downloadMatch[2]?.trim();
+    return makeParsed(
+      "download_file",
+      fname ? { url: dlUrl, filename: fname } : { url: dlUrl },
+      `Download "${fname || dlUrl}" into ~/Downloads`,
+      true,
+    );
+  }
+
   // Controlled terminal tests shortcut ("run the ULTRON tests", "run npm test")
   if (/\b(?:run|execute)\s+(?:the\s+)?ultron\s+tests?\b/i.test(lower) || /^(?:please\s+)?run\s+npm\s+test$/i.test(lower)) {
     return makeParsed("run_terminal_command", { command: "npm", args: ["test"] }, "Run the ULTRON test suite", true);
@@ -1181,12 +1205,73 @@ export { parseReliabilityVoiceCommand, type ReliabilityVoiceAction } from "./rel
 
 export function normalizeVoiceTranscript(rawText: string): string {
   if (typeof rawText !== "string") return "";
-  return rawText
+  let s = rawText
     .replace(/[\u0000-\u001f\u007f]/g, " ")
     .replace(/\s+/g, " ")
     .trim()
     .replace(/^(?:(?:hey|ok(?:ay)?|hi)\s+)?ultron[,\s:!-]+/i, "")
     .trim();
+
+  if (!s) return "";
+
+  // 1. Phonetic / accent mishearing normalization
+  const phoneticRules: Array<[RegExp, string]> = [
+    [/\b(?:u|you)\s+tube\b/gi, "youtube"],
+    [/\bre\s+fresh\b/gi, "refresh"],
+    [/\bbright\s+ness\b/gi, "brightness"],
+    [/\bnew\s+tap\b/gi, "new tab"],
+    [/\bclose\s+tap\b/gi, "close tab"],
+    [/\balt\s+tap\b/gi, "alt tab"],
+    [/\bv\s*s\s+code\b/gi, "vscode"],
+    [/\bgit\s+hub\b/gi, "github"],
+  ];
+  for (const [re, replacement] of phoneticRules) {
+    s = s.replace(re, replacement);
+  }
+
+  // 2. Strip conversational fillers (EN, Tamil, Tanglish)
+  s = s
+    .replace(/\b(?:um+|uh+|er+)\b[,\s]*/gi, " ")
+    .replace(/\b(?:no\s+mor(?:e)?\s+q(?:ns?|uestions?)|without\s+asking(?:\s+(?:any|me))?(?:\s+questions?)?)\b/gi, " ")
+    .replace(/\b(?:konjam|machan)\b/gi, " ")
+    .replace(/\bplease\b/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  // 3. Collapse immediate duplicated words and multi-word phrases (e.g., "refresh page refresh page" -> "refresh page")
+  const tokens = s.split(" ").filter(Boolean);
+  if (tokens.length >= 2) {
+    // Pass A: collapse repeated n-gram phrases (longest first, up to half length)
+    let changed = true;
+    let guard = 0;
+    while (changed && guard < 4) {
+      changed = false;
+      guard++;
+      const maxSpan = Math.min(8, Math.floor(tokens.length / 2));
+      for (let span = maxSpan; span >= 1; span--) {
+        for (let i = 0; i + span * 2 <= tokens.length; i++) {
+          let match = true;
+          for (let k = 0; k < span; k++) {
+            const a = tokens[i + k].toLowerCase().replace(/^[,.;!?]+|[,.;!?]+$/g, "");
+            const b = tokens[i + span + k].toLowerCase().replace(/^[,.;!?]+|[,.;!?]+$/g, "");
+            if (!a || a !== b) {
+              match = false;
+              break;
+            }
+          }
+          if (match) {
+            tokens.splice(i + span, span);
+            changed = true;
+            break;
+          }
+        }
+        if (changed) break;
+      }
+    }
+    s = tokens.join(" ");
+  }
+
+  return s.replace(/^[,.\s]+|[,.\s]+$/g, "").replace(/\s+/g, " ").trim();
 }
 
 export type VoiceControlCommand =
@@ -1212,7 +1297,7 @@ export function parseVoiceControlCommand(rawText: string): VoiceControlCommand {
   }
 
   if (
-    /^(?:stop\s+everything|emergency\s+stop|abort\s+all|cancel\s+all|stop\s+all(?:\s+tasks?)?|ellam\s+stop\s+pannu|எல்லாவற்றையும்\s*நிறுத்து)$/i.test(
+    /^(?:stop\s+everything|freeze|emergency\s+stop|abort\s+all|cancel\s+all|stop\s+all(?:\s+tasks?)?|ellam\s+stop\s+pannu|எல்லாவற்றையும்\s*நிறுத்து)$/i.test(
       lower,
     ) ||
     /எல்லாவற்றையும்\s*நிறுத்து/.test(cleaned)

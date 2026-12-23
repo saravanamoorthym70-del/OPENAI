@@ -115,6 +115,7 @@ const INPUT_SCHEMAS: Record<string, Record<string, string>> = {
   lock_screen: {},
   system_power: { action: "'lock' | 'suspend' | 'reboot' | 'shutdown'" },
   install_package: { packageName: "string" },
+  download_file: { url: "string", filename: "string?" },
   privileged_action: { summary: "string" },
   cancel_current_action: {},
 };

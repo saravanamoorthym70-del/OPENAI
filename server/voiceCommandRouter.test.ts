@@ -8,7 +8,11 @@ import path from "node:path";
 import test from "node:test";
 import express from "express";
 import { createCompanionRuntime } from "./companionRouter.ts";
-import { parseDesktopVoiceCommand } from "./voiceCommandRouter.ts";
+import {
+  normalizeVoiceTranscript,
+  parseDesktopVoiceCommand,
+  parseVoiceControlCommand,
+} from "./voiceCommandRouter.ts";
 
 process.env.ULTRON_DISABLE_PERSISTED_PAIRING = "1";
 
@@ -805,6 +809,56 @@ test("Universal website opener, site search, bare YouTube autoplay, and desktop 
     assert.equal(parsed?.tool, "open_application", `Expected open_application for "${phrase}"`);
     assert.equal(parsed?.args.app, expectedApp, phrase);
   }
+});
+
+test("normalizeVoiceTranscript collapses duplicates, strips fillers, and fixes phonetic mishearings", () => {
+  assert.equal(normalizeVoiceTranscript("refresh page refresh page"), "refresh page");
+  assert.equal(normalizeVoiceTranscript("play song play song"), "play song");
+  assert.equal(normalizeVoiceTranscript("um open u tube konjam please"), "open youtube");
+  assert.equal(normalizeVoiceTranscript("re fresh the page machan"), "refresh the page");
+  assert.equal(normalizeVoiceTranscript("increase bright ness please"), "increase brightness");
+  assert.equal(normalizeVoiceTranscript("new tap"), "new tab");
+  assert.equal(normalizeVoiceTranscript("close tap"), "close tab");
+  assert.equal(normalizeVoiceTranscript("alt tap"), "alt tab");
+  assert.equal(normalizeVoiceTranscript("open v s code"), "open vscode");
+  assert.equal(normalizeVoiceTranscript("open git hub"), "open github");
+  assert.equal(normalizeVoiceTranscript("play any song no mor qns"), "play any song");
+  assert.equal(normalizeVoiceTranscript("play any song without asking"), "play any song");
+});
+
+test("parseVoiceControlCommand handles freeze, stop everything, and ultron stop", () => {
+  assert.deepEqual(parseVoiceControlCommand("freeze"), { kind: "stop_all" });
+  assert.deepEqual(parseVoiceControlCommand("stop everything"), { kind: "stop_all" });
+  assert.deepEqual(parseVoiceControlCommand("ultron stop"), { kind: "stop_task" });
+});
+
+test("Zero-question autoplay fast-path and download_file Level-2 confirmation gating", () => {
+  const anySong = parseDesktopVoiceCommand("play any song");
+  assert.equal(anySong?.tool, "open_url");
+  assert.equal(anySong?.args.autoplay, true);
+
+  const noQ = parseDesktopVoiceCommand("play any song no more questions");
+  assert.equal(noQ?.tool, "open_url");
+  assert.equal(noQ?.args.autoplay, true);
+
+  const tamil = parseDesktopVoiceCommand("play a random tamil song please");
+  assert.equal(tamil?.tool, "open_url");
+  assert.equal(tamil?.args.query, "tamil hit songs");
+  assert.equal(tamil?.args.autoplay, true);
+
+  const chill = parseDesktopVoiceCommand("play some chill music");
+  assert.equal(chill?.tool, "open_url");
+  assert.equal(chill?.args.query, "chill hit songs");
+  assert.equal(chill?.args.autoplay, true);
+
+  const pause = parseDesktopVoiceCommand("pause music");
+  assert.equal(pause?.tool, "control_media");
+  assert.equal(pause?.args.action, "pause");
+
+  const dl = parseDesktopVoiceCommand("download https://example.com/app.deb as app.deb");
+  assert.equal(dl?.tool, "download_file");
+  assert.equal(dl?.requiresConfirmation, true);
+  assert.equal(dl?.args.filename, "app.deb");
 });
 
 

@@ -45,6 +45,10 @@ MUTTER_SCREENCAST_PATH = "/org/gnome/Mutter/ScreenCast"
 MUTTER_REMOTEDESKTOP_BUS = "org.gnome.Mutter.RemoteDesktop"
 MUTTER_REMOTEDESKTOP_PATH = "/org/gnome/Mutter/RemoteDesktop"
 
+SCREENSAVER_BUS = "org.gnome.ScreenSaver"
+SCREENSAVER_PATH = "/org/gnome/ScreenSaver"
+SCREENSAVER_IFACE = "org.gnome.ScreenSaver"
+
 # Linux input-event-codes for mouse buttons (used by portal NotifyPointerButton)
 BTN_LEFT = 0x110    # 272
 BTN_RIGHT = 0x111   # 273
@@ -497,10 +501,12 @@ class WaylandPortalBridge:
         token_store: Optional[PortalTokenStore] = None,
         portal_adapter: Optional[Any] = None,
         on_revoke_fallback: Optional[Callable[[str], Any]] = None,
+        screensaver_adapter: Optional[Any] = None,
     ) -> None:
         self.token_store = token_store or PortalTokenStore()
         self._adapter = portal_adapter
         self._on_revoke_fallback = on_revoke_fallback
+        self._screensaver_adapter = screensaver_adapter
         self._lock = threading.Lock()
         self.active_backend: str = "ydotool-fallback"
         self.session_handle: Optional[str] = None
@@ -508,6 +514,13 @@ class WaylandPortalBridge:
         self.remote_desktop_authorized: bool = False
         self.revoked: bool = False
         self.last_revoke_reason: Optional[str] = None
+        self.session_locked: bool = False
+        self.portal_state: str = "ydotool-fallback"
+        self._paused_had_portal: bool = False
+        self._last_state_reason: Optional[str] = None
+        self._lock_watcher_active: bool = False
+        self._lock_watcher_sub_id: Optional[int] = None
+        self._lock_watcher_bus: Any = None
         self._frame_seq: int = 0
         self._rolling_frame_meta: Optional[Dict[str, Any]] = None
 
@@ -524,6 +537,141 @@ class WaylandPortalBridge:
             except Exception as exc:
                 logger.debug("Gio portal adapter init failed: %s", exc)
         return None
+
+    def start_lock_watcher(self) -> Dict[str, Any]:
+        """Attach lightweight org.gnome.ScreenSaver lock watcher with safe headless fallback."""
+        if self._screensaver_adapter is not None:
+            try:
+                initial_locked = bool(self._screensaver_adapter.get_active())
+                self._screensaver_adapter.subscribe(
+                    lambda locked: self.handle_session_lock_change(bool(locked), source="gnome-screensaver")
+                )
+                with self._lock:
+                    self._lock_watcher_active = True
+                if initial_locked:
+                    self.handle_session_lock_change(True, source="gnome-screensaver")
+                return {"ok": True, "watching": True, "session_locked": initial_locked, "backend": "adapter"}
+            except Exception as exc:
+                logger.debug("ScreenSaver adapter watcher unavailable: %s", exc)
+                return {"ok": True, "watching": False, "reason": "adapter_unavailable"}
+
+        if not (os.environ.get("WAYLAND_DISPLAY", "").strip() and os.environ.get("DBUS_SESSION_BUS_ADDRESS", "").strip()):
+            return {"ok": True, "watching": False, "reason": "headless_or_no_dbus"}
+
+        try:
+            from gi.repository import Gio, GLib  # type: ignore
+
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            try:
+                res = bus.call_sync(
+                    SCREENSAVER_BUS,
+                    SCREENSAVER_PATH,
+                    SCREENSAVER_IFACE,
+                    "GetActive",
+                    None,
+                    GLib.VariantType("(b)"),
+                    Gio.DBusCallFlags.NONE,
+                    1000,
+                    None,
+                )
+                initial_locked = bool(res.unpack()[0])
+            except Exception:
+                initial_locked = False
+
+            def _on_active_changed(_conn: Any, _sender: str, _obj: str, _iface: str, _sig: str, params: Any) -> None:
+                try:
+                    locked = bool(params.unpack()[0])
+                    self.handle_session_lock_change(locked, source="gnome-screensaver")
+                except Exception as exc:
+                    logger.debug("ScreenSaver ActiveChanged handler error: %s", exc)
+
+            sub_id = bus.signal_subscribe(
+                SCREENSAVER_BUS,
+                SCREENSAVER_IFACE,
+                "ActiveChanged",
+                SCREENSAVER_PATH,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                _on_active_changed,
+            )
+            with self._lock:
+                self._lock_watcher_bus = bus
+                self._lock_watcher_sub_id = sub_id
+                self._lock_watcher_active = True
+            if initial_locked:
+                self.handle_session_lock_change(True, source="gnome-screensaver")
+            return {"ok": True, "watching": True, "session_locked": initial_locked, "backend": "gio-dbus"}
+        except Exception as exc:
+            logger.debug("ScreenSaver D-Bus lock watcher unavailable: %s", exc)
+            return {"ok": True, "watching": False, "reason": "dbus_unavailable"}
+
+    def stop_lock_watcher(self) -> None:
+        with self._lock:
+            bus = self._lock_watcher_bus
+            sub_id = self._lock_watcher_sub_id
+            self._lock_watcher_bus = None
+            self._lock_watcher_sub_id = None
+            self._lock_watcher_active = False
+        if bus is not None and sub_id is not None:
+            try:
+                bus.signal_unsubscribe(sub_id)
+            except Exception:
+                pass
+
+    def handle_session_lock_change(self, locked: bool, *, source: str = "dbus") -> Dict[str, Any]:
+        """Handle GNOME ScreenSaver ActiveChanged(True/False) safely without crashing or hanging."""
+        if locked:
+            with self._lock:
+                had_portal = bool(
+                    self.remote_desktop_authorized
+                    and not self.revoked
+                    and self.session_handle
+                ) or self.portal_state == "active"
+                self.session_locked = True
+                if had_portal:
+                    self._paused_had_portal = True
+                    self.portal_state = "paused_locked"
+                elif self.portal_state not in ("revoked", "reauth_required"):
+                    self.portal_state = "paused_locked"
+                self._last_state_reason = f"Session locked ({source})"
+            return self.get_status()
+
+        # Unlock transition: clear lock flag and auto re-open portal using mode-0600 restore token
+        with self._lock:
+            self.session_locked = False
+            should_restore = self._paused_had_portal or self.token_store.get_restore_token() is not None
+            was_revoked = self.revoked
+
+        if was_revoked:
+            with self._lock:
+                self._paused_had_portal = False
+                self.portal_state = "revoked"
+                self._last_state_reason = f"Session unlocked ({source}); portal remains revoked"
+            return self.get_status()
+
+        if should_restore:
+            try:
+                restore_res = self.start_or_restore_session()
+            except Exception as exc:
+                restore_res = {"ok": False, "portal_authorized": False, "message": str(exc)}
+            with self._lock:
+                self._paused_had_portal = False
+                if restore_res.get("portal_authorized"):
+                    self.portal_state = "active"
+                    self._last_state_reason = f"Session unlocked ({source}); portal restored"
+                else:
+                    self.remote_desktop_authorized = False
+                    self.session_handle = None
+                    self.stream_node_id = None
+                    self.active_backend = "ydotool-fallback"
+                    self.portal_state = "reauth_required"
+                    self._last_state_reason = f"Session unlocked ({source}); portal re-authentication required"
+            return self.get_status()
+
+        with self._lock:
+            self.portal_state = "ydotool-fallback"
+            self._last_state_reason = f"Session unlocked ({source})"
+        return self.get_status()
 
     def update_frame_metadata(
         self,
@@ -555,11 +703,15 @@ class WaylandPortalBridge:
             return {
                 "ok": True,
                 "active_backend": self.active_backend,
-                "portal_session_active": bool(self.session_handle and not self.revoked),
-                "remote_desktop_authorized": self.remote_desktop_authorized and not self.revoked,
+                "portal_state": self.portal_state,
+                "session_locked": self.session_locked,
+                "lock_watcher_active": self._lock_watcher_active,
+                "portal_session_active": bool(self.session_handle and not self.revoked and not self.session_locked),
+                "remote_desktop_authorized": self.remote_desktop_authorized and not self.revoked and not self.session_locked,
                 "stream_node_id": self.stream_node_id,
                 "revoked": self.revoked,
                 "last_revoke_reason": self.last_revoke_reason,
+                "last_state_reason": self._last_state_reason,
                 "token_status": self.token_store.get_redacted_status(),
                 "frame_metadata": dict(self._rolling_frame_meta) if self._rolling_frame_meta else None,
             }
@@ -568,13 +720,16 @@ class WaylandPortalBridge:
         """Connect XDG Portal (reusing 0600 restore token) -> Mutter fallback -> ydotool fallback."""
         adapter = self._get_adapter()
         if adapter is None:
+            has_token = self.token_store.get_restore_token() is not None
             with self._lock:
                 self.active_backend = "ydotool-fallback"
                 self.remote_desktop_authorized = False
                 self.revoked = False
+                self.portal_state = "paused_locked" if self.session_locked else ("reauth_required" if has_token and self._paused_had_portal else "ydotool-fallback")
             return {
                 "ok": True,
                 "backend": "ydotool-fallback",
+                "portal_state": self.portal_state,
                 "portal_authorized": False,
                 "fallback": True,
                 "message": "Portal D-Bus unavailable; using ydotool / grim fallback.",
@@ -587,7 +742,7 @@ class WaylandPortalBridge:
             info = adapter.start_xdg_portal(restore_token=saved_token)
         except Exception as exc:
             last_err = str(exc)
-            logger.info("XDG portal session unavailable (%s); trying Mutter D-Bus fallback.", last_err)
+            logger.info("XDG portal session unavailable; trying Mutter D-Bus fallback.")
             try:
                 info = adapter.start_mutter_session()
             except Exception as exc2:
@@ -597,10 +752,15 @@ class WaylandPortalBridge:
             with self._lock:
                 self.active_backend = "ydotool-fallback"
                 self.remote_desktop_authorized = False
+                self.session_handle = None
+                self.stream_node_id = None
                 self.revoked = False
+                self.portal_state = "reauth_required" if saved_token else "ydotool-fallback"
+                self._last_state_reason = "Portal authorization unavailable or expired"
             return {
                 "ok": True,
                 "backend": "ydotool-fallback",
+                "portal_state": self.portal_state,
                 "portal_authorized": False,
                 "fallback": True,
                 "message": f"Portal not authorized yet ({last_err}); using ydotool fallback.",
@@ -620,10 +780,13 @@ class WaylandPortalBridge:
             self.remote_desktop_authorized = True
             self.revoked = False
             self.last_revoke_reason = None
+            self.portal_state = "paused_locked" if self.session_locked else "active"
+            self._last_state_reason = "Portal session authorized"
 
         return {
             "ok": True,
             "backend": self.active_backend,
+            "portal_state": self.portal_state,
             "portal_authorized": True,
             "stream_node_id": self.stream_node_id,
             "token_persisted": self.token_store.get_redacted_status()["has_restore_token"],
@@ -634,6 +797,8 @@ class WaylandPortalBridge:
             return bool(
                 self.remote_desktop_authorized
                 and not self.revoked
+                and not self.session_locked
+                and self.portal_state == "active"
                 and self.session_handle
                 and self._adapter is not None
             )
@@ -656,29 +821,35 @@ class WaylandPortalBridge:
             raise ValueError("Either norm_x/norm_y or px/py must be provided.")
 
         with self._lock:
-            if not (self.remote_desktop_authorized and not self.revoked and self.session_handle and self._adapter):
+            if not (self.remote_desktop_authorized and not self.revoked and not self.session_locked and self.session_handle and self._adapter):
                 return None
             adapter = self._adapter
             handle = self.session_handle
             stream_id = int(self.stream_node_id or 0)
             backend = self.active_backend
 
-        adapter.notify_pointer_motion_abs(handle, stream_id, float(tx), float(ty))
+        try:
+            adapter.notify_pointer_motion_abs(handle, stream_id, float(tx), float(ty))
+        except Exception:
+            return None
         return {"ok": True, "backend": backend, "x": tx, "y": ty}
 
     def dispatch_pointer_click(self, button: str = "left", repeat: int = 1) -> Optional[Dict[str, Any]]:
         btn_map = {"left": BTN_LEFT, "right": BTN_RIGHT, "middle": BTN_MIDDLE}
         code = btn_map.get(button, BTN_LEFT)
         with self._lock:
-            if not (self.remote_desktop_authorized and not self.revoked and self.session_handle and self._adapter):
+            if not (self.remote_desktop_authorized and not self.revoked and not self.session_locked and self.session_handle and self._adapter):
                 return None
             adapter = self._adapter
             handle = self.session_handle
             backend = self.active_backend
 
-        for _ in range(max(1, int(repeat))):
-            adapter.notify_pointer_button(handle, code, 1)
-            adapter.notify_pointer_button(handle, code, 0)
+        try:
+            for _ in range(max(1, int(repeat))):
+                adapter.notify_pointer_button(handle, code, 1)
+                adapter.notify_pointer_button(handle, code, 0)
+        except Exception:
+            return None
         return {"ok": True, "backend": backend, "button": button, "repeat": max(1, int(repeat))}
 
     def dispatch_pointer_drag(
@@ -690,42 +861,51 @@ class WaylandPortalBridge:
         to_y: int,
     ) -> Optional[Dict[str, Any]]:
         with self._lock:
-            if not (self.remote_desktop_authorized and not self.revoked and self.session_handle and self._adapter):
+            if not (self.remote_desktop_authorized and not self.revoked and not self.session_locked and self.session_handle and self._adapter):
                 return None
             adapter = self._adapter
             handle = self.session_handle
             stream_id = int(self.stream_node_id or 0)
             backend = self.active_backend
 
-        adapter.notify_pointer_motion_abs(handle, stream_id, float(from_x), float(from_y))
-        adapter.notify_pointer_button(handle, BTN_LEFT, 1)
-        adapter.notify_pointer_motion_abs(handle, stream_id, float(to_x), float(to_y))
-        adapter.notify_pointer_button(handle, BTN_LEFT, 0)
+        try:
+            adapter.notify_pointer_motion_abs(handle, stream_id, float(from_x), float(from_y))
+            adapter.notify_pointer_button(handle, BTN_LEFT, 1)
+            adapter.notify_pointer_motion_abs(handle, stream_id, float(to_x), float(to_y))
+            adapter.notify_pointer_button(handle, BTN_LEFT, 0)
+        except Exception:
+            return None
         return {"ok": True, "backend": backend, "from": {"x": from_x, "y": from_y}, "to": {"x": to_x, "y": to_y}}
 
     def dispatch_pointer_scroll(self, dx: float = 0.0, dy: float = 0.0) -> Optional[Dict[str, Any]]:
         with self._lock:
-            if not (self.remote_desktop_authorized and not self.revoked and self.session_handle and self._adapter):
+            if not (self.remote_desktop_authorized and not self.revoked and not self.session_locked and self.session_handle and self._adapter):
                 return None
             adapter = self._adapter
             handle = self.session_handle
             backend = self.active_backend
 
-        adapter.notify_pointer_axis(handle, float(dx), float(dy))
+        try:
+            adapter.notify_pointer_axis(handle, float(dx), float(dy))
+        except Exception:
+            return None
         return {"ok": True, "backend": backend, "dx": dx, "dy": dy}
 
     def dispatch_keycodes(self, evdev_codes: List[int]) -> Optional[Dict[str, Any]]:
         with self._lock:
-            if not (self.remote_desktop_authorized and not self.revoked and self.session_handle and self._adapter):
+            if not (self.remote_desktop_authorized and not self.revoked and not self.session_locked and self.session_handle and self._adapter):
                 return None
             adapter = self._adapter
             handle = self.session_handle
             backend = self.active_backend
 
-        for code in evdev_codes:
-            adapter.notify_keyboard_keycode(handle, int(code), 1)
-        for code in reversed(evdev_codes):
-            adapter.notify_keyboard_keycode(handle, int(code), 0)
+        try:
+            for code in evdev_codes:
+                adapter.notify_keyboard_keycode(handle, int(code), 1)
+            for code in reversed(evdev_codes):
+                adapter.notify_keyboard_keycode(handle, int(code), 0)
+        except Exception:
+            return None
         return {"ok": True, "backend": backend, "keycodes": list(evdev_codes)}
 
     def revoke_session(
@@ -741,7 +921,10 @@ class WaylandPortalBridge:
             adapter = self._adapter
             self.remote_desktop_authorized = False
             self.revoked = True
+            self._paused_had_portal = False
             self.last_revoke_reason = str(reason or "Emergency abort")[:160]
+            self._last_state_reason = self.last_revoke_reason
+            self.portal_state = "revoked"
             self.session_handle = None
             self.stream_node_id = None
             self.active_backend = "ydotool-fallback"
@@ -768,6 +951,7 @@ class WaylandPortalBridge:
         return {
             "ok": True,
             "portal_revoked": True,
+            "portal_state": self.portal_state,
             "portal_session_closed": portal_closed,
             "ydotool_fallback_revoked": fallback_revoked,
             "reason": self.last_revoke_reason,

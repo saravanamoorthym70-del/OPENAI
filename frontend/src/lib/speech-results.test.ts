@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { RecentUtteranceGate, SpeechResultAccumulator } from './speech-results';
+import { RecentUtteranceGate, SpeechResultAccumulator, splitSpeechResults } from './speech-results';
 
 const result = (transcript: string) => ({ 0: { transcript } });
 
@@ -52,5 +52,25 @@ describe('SpeechResultAccumulator', () => {
     expect(gate.accept(' open   the browser! ', 1500)).toBe(false);
     expect(gate.accept('Open the browser', 2000)).toBe(true);
     expect(gate.accept('close the browser', 2050)).toBe(true);
+  });
+
+  it('separates final and interim transcripts strictly from resultIndex without double-appending', () => {
+    const list = [
+      { 0: { transcript: 'old finalized phrase' }, isFinal: true },
+      { 0: { transcript: 'refresh page' }, isFinal: true },
+      { 0: { transcript: 'please' }, isFinal: false },
+    ];
+    expect(splitSpeechResults(1, list)).toEqual({
+      finalTranscript: 'refresh page',
+      interimTranscript: 'please',
+    });
+  });
+
+  it('suppresses exact duplicates and overlapping suffix repeats inside 1500ms window', () => {
+    const gate = new RecentUtteranceGate();
+    expect(gate.accept('refresh page', 1000)).toBe(true);
+    expect(gate.accept('refresh page', 2000)).toBe(false);
+    expect(gate.accept('page', 2200)).toBe(false);
+    expect(gate.accept('refresh page', 2600)).toBe(true);
   });
 });

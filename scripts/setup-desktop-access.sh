@@ -50,6 +50,7 @@ MISSING_COUNT=0
 APT_MISSING=()
 PIP_MISSING=()
 NEEDS_INPUT_GROUP=0
+NEEDS_VIDEO_GROUP=0
 NEEDS_SOCKET_HINT=0
 NEEDS_PORTAL_GRANT=0
 
@@ -75,6 +76,14 @@ if printf '%s\n' "$USER_GROUPS" | tr ' ' '\n' | grep -qx "input"; then
 else
   report_missing "Group: input" "User '${CURRENT_USER}' is not in 'input' group (needed for evdev kill-switch)"
   NEEDS_INPUT_GROUP=1
+fi
+
+# 1b. `video` group check for non-root backlight brightness control
+if printf '%s\n' "$USER_GROUPS" | tr ' ' '\n' | grep -qx "video"; then
+  report_ok "Group: video" "User '${CURRENT_USER}' belongs to 'video'"
+else
+  report_missing "Group: video" "User '${CURRENT_USER}' is not in 'video' group (needed for direct sysfs brightness)"
+  NEEDS_VIDEO_GROUP=1
 fi
 
 # 2. ydotool socket rw check
@@ -128,6 +137,7 @@ check_dpkg_or_bin "Package: pipewire" "pipewire" "pipewire" ""
 check_dpkg_or_bin "Package: ydotool" "ydotool" "ydotool" ""
 check_dpkg_or_bin "Package: grim" "grim" "grim" ""
 check_dpkg_or_bin "Package: wl-clipboard" "wl-clipboard" "wl-copy" ""
+check_dpkg_or_bin "Package: brightnessctl" "brightnessctl" "brightnessctl" ""
 
 # 4. Python bridges (pyatspi, gi, dbus_next, evdev)
 if command -v python3 >/dev/null 2>&1; then
@@ -179,6 +189,9 @@ if [[ "$MISSING_COUNT" -gt 0 ]]; then
   echo "Copy-paste remediation for missing items (no changes applied by --check):"
   if [[ "$NEEDS_INPUT_GROUP" -eq 1 ]]; then
     echo "  sudo usermod -aG input \"${CURRENT_USER}\"   # log out and back in to take effect"
+  fi
+  if [[ "$NEEDS_VIDEO_GROUP" -eq 1 ]]; then
+    echo "  sudo usermod -aG video \"${CURRENT_USER}\"   # log out and back in for brightness control"
   fi
   if [[ ${#APT_MISSING[@]} -gt 0 ]]; then
     # Deduplicate apt package list while preserving order

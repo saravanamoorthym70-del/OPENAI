@@ -9,6 +9,7 @@ import os
 import socket
 import tempfile
 import threading
+import time
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -1536,6 +1537,471 @@ class TestUltronLinuxAgent(unittest.TestCase):
                 token=self.token,
             )
             self.assertEqual(code, 403, f"Expected 403 for {cmd} {argv}, got {code}: {data}")
+
+    def test_brightness_brightnessctl_and_gnome_dbus_fallback(self) -> None:
+        orig_dir = self.state.backlight_dir
+        self.state.backlight_dir = Path("/sys/class/backlight")
+        try:
+            # 1. brightnessctl succeeds first (uses +10% relative syntax)
+            bctl_pct = {"val": 50}
+            seen_cmds: list[list[str]] = []
+
+            def fake_run_bctl(argv: list[str], timeout: float = 3.0, cwd: str | None = None):
+                seen_cmds.append(list(argv))
+                if argv[:2] == ["brightnessctl", "-m"]:
+                    return 0, f"intel_backlight,backlight,{bctl_pct['val'] * 10},{bctl_pct['val']}%,1000\n", ""
+                if argv[:2] == ["brightnessctl", "set"]:
+                    self.assertEqual(argv[2], "+10%")
+                    bctl_pct["val"] = 60
+                    return 0, "", ""
+                return 1, "", "unexpected"
+
+            with mock.patch("ultron_linux_agent.shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("brightnessctl", "gdbus") else None), \
+                 mock.patch.object(self.state, "_list_sysfs_backlights", return_value=[]), \
+                 mock.patch.object(self.state, "run_cmd", side_effect=fake_run_bctl):
+                code, data = self._request(
+                    "/v1/execute",
+                    method="POST",
+                    body={"tool": "set_brightness_relative", "args": {"direction": "increase", "amount": 10}},
+                    token=self.token,
+                )
+            self.assertEqual(code, 200)
+            self.assertTrue(data["ok"])
+            self.assertTrue(data["verified"])
+            self.assertEqual(data["backend"], "brightnessctl")
+            self.assertEqual(data["after_percent"], 60)
+
+            # 2. brightnessctl permission denied -> GNOME SettingsDaemon D-Bus succeeds cleanly
+            gnome_pct = {"val": 40}
+
+            def fake_run_gnome(argv: list[str], timeout: float = 3.0, cwd: str | None = None):
+                if argv[:2] == ["brightnessctl", "-m"]:
+                    return 0, f"intel_backlight,backlight,400,{gnome_pct['val']}%,1000\n", ""
+                if argv[:2] == ["brightnessctl", "set"]:
+                    return 1, "", "Permission denied"
+                if argv[0] == "gdbus" and any("Properties.Set" in a for a in argv):
+                    gnome_pct["val"] = 50
+                    return 0, "()", ""
+                if argv[0] == "gdbus" and any("Properties.Get" in a for a in argv):
+                    return 0, f"(<int32 {gnome_pct['val']}>,)", ""
+                return 1, "", "failed"
+
+            with mock.patch("ultron_linux_agent.shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("brightnessctl", "gdbus") else None), \
+                 mock.patch.object(self.state, "_list_sysfs_backlights", return_value=[]), \
+                 mock.patch.object(self.state, "run_cmd", side_effect=fake_run_gnome):
+                code, data = self._request(
+                    "/v1/execute",
+                    method="POST",
+                    body={"tool": "set_brightness_relative", "args": {"direction": "increase", "amount": 10}},
+                    token=self.token,
+                )
+            self.assertEqual(code, 200)
+            self.assertTrue(data["ok"])
+            self.assertTrue(data["verified"])
+            self.assertEqual(data["backend"], "gnome-gdbus")
+            self.assertEqual(data["after_percent"], 50)
+
+            # 3. All methods fail -> returns honest permission_required (never fake success)
+            def fake_run_all_fail(argv: list[str], timeout: float = 3.0, cwd: str | None = None):
+                if argv[:2] == ["brightnessctl", "-m"]:
+                    return 0, "intel_backlight,backlight,400,40%,1000\n", ""
+                if argv[:2] == ["brightnessctl", "set"]:
+                    return 1, "", "Permission denied"
+                if argv[0] == "gdbus" and "Properties.Set" in argv:
+                    return 1, "", "Permission denied"
+                return 1, "", "Permission denied"
+
+            with mock.patch("ultron_linux_agent.shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("brightnessctl", "gdbus") else None), \
+                 mock.patch.object(self.state, "_list_sysfs_backlights", return_value=[]), \
+                 mock.patch.object(self.state, "run_cmd", side_effect=fake_run_all_fail):
+                code, data = self._request(
+                    "/v1/execute",
+                    method="POST",
+                    body={"tool": "set_brightness_relative", "args": {"direction": "increase", "amount": 10}},
+                    token=self.token,
+                )
+            self.assertEqual(code, 200)
+            self.assertFalse(data["ok"])
+            self.assertFalse(data["verified"])
+            self.assertEqual(data["status"], "permission_required")
+        finally:
+            self.state.backlight_dir = orig_dir
+
+    def test_web_controller_inspect_security_actions_and_verify(self) -> None:
+        from web_controller import WebController
+
+        class _MockCDP:
+            def __init__(self) -> None:
+                self.url = "https://example.com/login"
+                self.title = "Example Login"
+                self.text = "Sign in to your account"
+                self.clicked: list[Any] = []
+                self.typed: list[tuple[Any, str]] = []
+
+            def inspect_page(self):
+                return {
+                    "url": self.url,
+                    "title": self.title,
+                    "text_summary": self.text,
+                    "interactive_elements": [
+                        {"ref": "e1", "role": "textbox", "type": "password", "name": "password", "selector": "#pw", "value": "SuperSecret123!"},
+                        {"ref": "e2", "role": "textbox", "type": "text", "name": "api_token", "selector": "#tok", "value": "tok_live_abc"},
+                        {"ref": "e3", "role": "button", "type": "submit", "text": "Pay Now", "selector": "#pay"},
+                        {"ref": "e4", "role": "button", "type": "button", "text": "Open Docs", "selector": "#docs"},
+                    ],
+                    "console_errors": [],
+                    "page_errors": [],
+                }
+
+            def navigate(self, url: str):
+                before = self.url
+                self.url = url
+                self.title = "Docs"
+                self.text = "Welcome to documentation"
+                return {"before_url": before, "after_url": url, "title": self.title, "ready_state": "complete"}
+
+            def click(self, target: Any):
+                self.clicked.append(target)
+                return {"ok": True, "target": target}
+
+            def type_text(self, target: Any, text: str):
+                self.typed.append((target, text))
+                return {"ok": True}
+
+            def press_key(self, key: str):
+                return {"ok": True, "key": key}
+
+            def scroll(self, direction: str, amount: int):
+                return {"ok": True, "direction": direction, "amount": amount}
+
+        mock_cdp = _MockCDP()
+        orig_wc = self.state.web_controller
+        self.state.web_controller = WebController(cdp_client=mock_cdp)
+        try:
+            # 1. /v1/web/inspect redacts password and token values
+            code, snap = self._request("/v1/web/inspect", method="GET", token=self.token)
+            self.assertEqual(code, 200)
+            self.assertTrue(snap["ok"])
+            self.assertNotIn("SuperSecret123!", json.dumps(snap))
+            self.assertNotIn("tok_live_abc", json.dumps(snap))
+            self.assertEqual(snap["interactive_elements"][0]["value"], "[REDACTED]")
+            self.assertEqual(snap["interactive_elements"][1]["value"], "[REDACTED]")
+
+            # 2. Dangerous schemes blocked cleanly (400)
+            for bad_url in ("javascript:alert(1)", "file:///etc/passwd", "data:text/html,<script>1</script>"):
+                code, err = self._request(
+                    "/v1/web/action",
+                    method="POST",
+                    body={"action": "navigate", "url": bad_url},
+                    token=self.token,
+                )
+                self.assertEqual(code, 400, f"Expected 400 for {bad_url}")
+                self.assertFalse(err["ok"])
+
+            # 3. Payment button triggers Level-2 confirmation gate (needs_confirmation=True)
+            code, gated = self._request(
+                "/v1/web/action",
+                method="POST",
+                body={"action": "click", "target": "e3"},
+                token=self.token,
+            )
+            self.assertEqual(code, 202)
+            self.assertTrue(gated["needs_confirmation"])
+            self.assertEqual(len(mock_cdp.clicked), 0)
+
+            # 4. Non-sensitive click + type succeed
+            code, clk = self._request(
+                "/v1/web/action",
+                method="POST",
+                body={"action": "click", "target": "e4"},
+                token=self.token,
+            )
+            self.assertEqual(code, 200)
+            self.assertTrue(clk["ok"])
+            self.assertEqual(mock_cdp.clicked[-1], "#docs")
+
+            code, typ = self._request(
+                "/v1/web/action",
+                method="POST",
+                body={"action": "type_text", "target": "e1", "text": "my-pass"},
+                token=self.token,
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(typ["typed_preview"], "[REDACTED]")
+
+            # 5. Navigate + verify_state true and false
+            code, nav = self._request(
+                "/v1/web/action",
+                method="POST",
+                body={"action": "navigate", "url": "https://example.com/docs"},
+                token=self.token,
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(nav["after_url"], "https://example.com/docs")
+
+            code, v_ok = self._request(
+                "/v1/web/verify",
+                method="POST",
+                body={"expected": {"url_contains": "/docs", "title_contains": "Docs"}},
+                token=self.token,
+            )
+            self.assertEqual(code, 200)
+            self.assertTrue(v_ok["verified"])
+
+            code, v_fail = self._request(
+                "/v1/web/verify",
+                method="POST",
+                body={"expected": {"url_contains": "/checkout"}},
+                token=self.token,
+            )
+            self.assertEqual(code, 200)
+            self.assertFalse(v_fail["verified"])
+        finally:
+            self.state.web_controller = orig_wc
+
+    def test_download_file_and_install_package_security(self) -> None:
+        # 1. Dangerous URL schemes rejected
+        for bad_url in ("javascript:alert(1)", "file:///etc/passwd", "data:text/plain,hi"):
+            code, data = self._request(
+                "/v1/execute",
+                method="POST",
+                body={"tool": "download_file", "args": {"url": bad_url, "filename": "x.txt"}},
+                token=self.token,
+            )
+            self.assertEqual(code, 400)
+            self.assertFalse(data["ok"])
+
+        # 2. Protected filename (.env) rejected with 403
+        code, data = self._request(
+            "/v1/execute",
+            method="POST",
+            body={"tool": "download_file", "args": {"url": "https://example.com/f", "filename": ".env"}},
+            token=self.token,
+        )
+        self.assertEqual(code, 403)
+        self.assertFalse(data["ok"])
+
+        # 3. Valid download saves strictly inside ~/Downloads/ and returns SHA-256 checksum
+        import hashlib, io
+
+        payload = b"hello ultron download verification"
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with mock.patch("ultron_linux_agent.urlopen", return_value=_FakeResp(payload)):
+            code, dl = self._request(
+                "/v1/execute",
+                method="POST",
+                body={"tool": "download_file", "args": {"url": "https://example.com/report.txt", "filename": "../report.txt"}},
+                token=self.token,
+            )
+        self.assertEqual(code, 200)
+        self.assertTrue(dl["ok"])
+        self.assertTrue(dl["verified"])
+        self.assertEqual(dl["bytes"], len(payload))
+        self.assertEqual(dl["sha256"], hashlib.sha256(payload).hexdigest())
+        self.assertTrue(str(dl["path"]).startswith(str((self.state.home_dir / "Downloads").resolve()) + os.sep))
+        self.assertEqual(Path(dl["path"]).read_bytes(), payload)
+
+        # 4. Package install rejects shell metacharacters / chaining / leading flags
+        for bad_pkg in ("requests; id", "pkg && rm -rf /", "--index-url=http://evil", "a b"):
+            code, bad = self._request(
+                "/v1/execute",
+                method="POST",
+                body={"tool": "install_package", "args": {"manager": "pip", "package": bad_pkg}},
+                token=self.token,
+            )
+            self.assertEqual(code, 400, f"Expected 400 for bad pkg {bad_pkg!r}")
+            self.assertFalse(bad["ok"])
+
+        # 5. Valid package install invokes argv without shell
+        seen: list[list[str]] = []
+
+        def fake_pkg_run(argv: list[str], timeout: float = 120.0, cwd: str | None = None):
+            seen.append(list(argv))
+            return 0, "Successfully installed requests", ""
+
+        with mock.patch.object(self.state, "run_cmd", side_effect=fake_pkg_run):
+            code, inst = self._request(
+                "/v1/execute",
+                method="POST",
+                body={"tool": "install_package", "args": {"manager": "pip", "package": "requests"}},
+                token=self.token,
+            )
+        self.assertEqual(code, 200)
+        self.assertTrue(inst["ok"])
+        self.assertTrue(inst["verified"])
+        self.assertEqual(seen[-1], ["python3", "-m", "pip", "install", "--user", "requests"])
+
+    def test_background_workers_downloads_and_drain(self) -> None:
+        downloads_dir = self.state.home_dir / "Downloads"
+        downloads_dir.mkdir(parents=True, exist_ok=True)
+        # Pre-existing file should be captured in initial snapshot and not spammed
+        (downloads_dir / "existing.txt").write_text("old", encoding="utf-8")
+
+        try:
+            code, started = self._request(
+                "/v1/workers/start",
+                method="POST",
+                body={"workers": ["downloads"], "poll_interval_s": 0.05},
+                token=self.token,
+            )
+            self.assertEqual(code, 200)
+            self.assertTrue(started["ok"])
+            self.assertIn("downloads", started["started"])
+
+            code, status = self._request("/v1/workers/status", method="GET", token=self.token)
+            self.assertEqual(code, 200)
+            self.assertIn("downloads", status["running"])
+            self.assertTrue(status["observe_only"])
+
+            # Partial / temp / hidden files must be ignored
+            (downloads_dir / "video.mp4.crdownload").write_bytes(b"partial")
+            (downloads_dir / "archive.zip.part").write_bytes(b"partial")
+            (downloads_dir / "notes.tmp").write_bytes(b"partial")
+            (downloads_dir / ".hidden.pdf").write_bytes(b"hidden")
+            time.sleep(0.18)
+
+            code, empty = self._request("/v1/workers/events", method="GET", token=self.token)
+            self.assertEqual(code, 200)
+            self.assertEqual(empty["count"], 0)
+            self.assertEqual(empty["events"], [])
+
+            # Completed file must emit a single notification event
+            report_bytes = b"%PDF-1.4 fake completed report"
+            (downloads_dir / "report.pdf").write_bytes(report_bytes)
+
+            events: list[dict[str, object]] = []
+            deadline = time.time() + 1.5
+            while time.time() < deadline:
+                code, polled = self._request("/v1/workers/events", method="GET", token=self.token)
+                self.assertEqual(code, 200)
+                if polled["count"] > 0:
+                    events = polled["events"]
+                    break
+                time.sleep(0.05)
+
+            self.assertEqual(len(events), 1)
+            evt = events[0]
+            self.assertEqual(evt["worker"], "downloads")
+            self.assertEqual(evt["kind"], "download_completed")
+            self.assertEqual(evt["filename"], "report.pdf")
+            self.assertEqual(evt["size_bytes"], len(report_bytes))
+            self.assertIsInstance(evt["timestamp"], int)
+
+            # Second drain must return empty queue
+            code, drained = self._request("/v1/workers/events", method="GET", token=self.token)
+            self.assertEqual(code, 200)
+            self.assertEqual(drained["count"], 0)
+        finally:
+            code, stopped = self._request("/v1/workers/stop", method="POST", body={}, token=self.token)
+            self.assertEqual(code, 200)
+            self.assertTrue(stopped["ok"])
+            self.assertEqual(stopped["status"]["running"], [])
+
+    def test_background_workers_ring_buffer_and_workspace_prep(self) -> None:
+        from background_workers import BackgroundWorkerManager
+
+        mgr = BackgroundWorkerManager(
+            home_dir=self.state.home_dir,
+            poll_interval_s=0.05,
+            process_inspector=lambda: (True, False, True),
+            cdp_prober=lambda: True,
+        )
+        # Emit 65 events and confirm ring buffer stays strictly bounded at 50
+        for idx in range(65):
+            mgr._emit_event("downloads", "download_completed", f"evt-{idx}", {"seq": idx})
+
+        status = mgr.get_status()
+        self.assertEqual(status["max_events"], 50)
+        self.assertEqual(status["queue_count"], 50)
+        self.assertEqual(status["dropped_events"], 15)
+
+        drained = mgr.drain_events()
+        self.assertEqual(len(drained), 50)
+        self.assertEqual([e["seq"] for e in drained], list(range(15, 65)))
+        self.assertEqual(mgr.get_status()["queue_count"], 0)
+
+        # Workspace prep one-shot check (no shell, no focus steal)
+        ws_evt = mgr.prepare_workspace(check_cdp=True, wait=True)
+        self.assertEqual(ws_evt["worker"], "workspace_prep")
+        self.assertEqual(ws_evt["kind"], "workspace_status")
+        self.assertTrue(ws_evt["chrome_running"])
+        self.assertTrue(ws_evt["chrome_cdp_enabled"])
+        self.assertTrue(ws_evt["vscode_running"])
+        self.assertIn("CDP ready", ws_evt["summary"])
+        self.assertIn("VS Code running", ws_evt["summary"])
+
+    def test_background_workers_build_watcher_and_clean_stop_all(self) -> None:
+        import json as _json
+        import threading as _threading
+
+        # Protected directories must be refused with 403
+        for rel in (".config/ultron", "src/ultron"):
+            prot = self.state.home_dir / rel
+            prot.mkdir(parents=True, exist_ok=True)
+            code, resp = self._request(
+                "/v1/workers/start",
+                method="POST",
+                body={"workers": ["build_watcher"], "build_dir": str(prot)},
+                token=self.token,
+            )
+            self.assertEqual(code, 403, f"Expected 403 for protected dir {rel}")
+            self.assertFalse(resp["ok"])
+
+        proj = self.state.home_dir / "demo_project"
+        proj.mkdir(parents=True, exist_ok=True)
+
+        try:
+            code, started = self._request(
+                "/v1/workers/start",
+                method="POST",
+                body={
+                    "workers": ["downloads", "build_watcher"],
+                    "build_dir": str(proj),
+                    "poll_interval_s": 0.05,
+                },
+                token=self.token,
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(sorted(started["started"]), ["build_watcher", "downloads"])
+
+            # Write build completion status file
+            status_file = proj / ".ultron-build-status.json"
+            status_file.write_text(_json.dumps({"status": "ok", "errors": 0}), encoding="utf-8")
+
+            events: list[dict[str, object]] = []
+            deadline = time.time() + 1.5
+            while time.time() < deadline:
+                code, polled = self._request("/v1/workers/events", method="GET", token=self.token)
+                self.assertEqual(code, 200)
+                if polled["count"] > 0:
+                    events.extend(polled["events"])
+                    if any(e.get("worker") == "build_watcher" for e in events):
+                        break
+                time.sleep(0.05)
+
+            build_events = [e for e in events if e.get("worker") == "build_watcher"]
+            self.assertEqual(len(build_events), 1)
+            self.assertEqual(build_events[0]["kind"], "build_completed")
+            self.assertEqual(build_events[0]["summary"], "Build finished with 0 errors.")
+        finally:
+            stop_result = self.state.stop_all()
+            self.assertIn("workers_stopped", stop_result)
+
+        # Verify zero dangling worker threads remain alive
+        worker_threads = [
+            th.name
+            for th in _threading.enumerate()
+            if th.is_alive() and th.name.startswith("ultron-worker-")
+        ]
+        self.assertEqual(worker_threads, [])
+        self.assertEqual(self.state.workers.get_status()["running"], [])
 
 
 if __name__ == "__main__":

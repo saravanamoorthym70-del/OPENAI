@@ -226,20 +226,43 @@ for (const tc of YOUTUBE_COMPOUND_CASES) {
   });
 }
 
-// Generic media control stays media_control (not hijacked by bare play)
+// Explicit media transport phrases stay control_media (not hijacked by autoplay)
 const GENERIC_MEDIA_CASES = [
-  "play music",
   "play media",
-  "play song",
   "play video",
   "play audio",
   "play playback",
+  "pause music",
+  "resume music",
+  "next song",
+  "previous song",
+  "stop music",
 ];
 for (const cmd of GENERIC_MEDIA_CASES) {
-  test(`Generic media phrase stays control_media: "${cmd}"`, () => {
+  test(`Media transport phrase stays control_media: "${cmd}"`, () => {
     const parsed = parseDesktopVoiceCommand(cmd);
     assert.ok(parsed);
     assert.equal(parsed.tool, "control_media");
+  });
+}
+
+// Zero-question "play any song" / bare "play music" autoplay fast-path
+const AUTOPLAY_GENERIC_CASES = [
+  { input: "play any song", query: "latest tamil hit songs" },
+  { input: "play any song no more questions", query: "latest tamil hit songs" },
+  { input: "play a random tamil song please", query: "tamil hit songs" },
+  { input: "play some chill music", query: "chill hit songs" },
+  { input: "play music", query: "latest tamil hit songs" },
+  { input: "play songs", query: "latest tamil hit songs" },
+];
+for (const tc of AUTOPLAY_GENERIC_CASES) {
+  test(`Zero-question autoplay fast-path: "${tc.input}"`, () => {
+    const parsed = parseDesktopVoiceCommand(tc.input);
+    assert.ok(parsed);
+    assert.equal(parsed.tool, "open_url");
+    assert.equal(parsed.args.service, "youtube");
+    assert.equal(parsed.args.autoplay, true);
+    assert.equal(parsed.args.query, tc.query);
   });
 }
 

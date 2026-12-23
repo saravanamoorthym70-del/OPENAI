@@ -457,6 +457,16 @@ export const ALLOWLISTED_TOOLS: Record<string, ToolDefinition> = {
     reversible: false,
     timeoutMs: 15000,
   },
+  download_file: {
+    name: "download_file",
+    label: "Download File to Downloads",
+    description: "Download an http/https file strictly into ~/Downloads/ with SHA-256 verification (explicit confirmation required).",
+    riskLevel: "high",
+    category: "document",
+    requiresLocalAgent: true,
+    reversible: true,
+    timeoutMs: 30000,
+  },
   privileged_action: {
     name: "privileged_action",
     label: "Privileged System Change",
@@ -1225,6 +1235,29 @@ export function validateToolArguments(toolName: string, rawArgs: unknown): Valid
       return { ok: true, args: { packageName: input.packageName } };
     }
 
+    case "download_file": {
+      if (typeof input.url !== "string" || !input.url.trim() || /[\s\x00-\x1f]/.test(input.url.trim())) {
+        return { ok: false, args: {}, error: "download_file.url must be a valid http:// or https:// URL." };
+      }
+      let parsed: URL;
+      try {
+        parsed = new URL(input.url.trim());
+      } catch {
+        return { ok: false, args: {}, error: "download_file.url must be a valid URL." };
+      }
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+        return { ok: false, args: {}, error: "download_file only allows http:// or https:// URLs." };
+      }
+      const out: Record<string, unknown> = { url: parsed.toString() };
+      if (input.filename !== undefined) {
+        if (typeof input.filename !== "string" || !input.filename.trim() || /[\/\\\x00-\x1f]/.test(input.filename.trim())) {
+          return { ok: false, args: {}, error: "download_file.filename must be a valid single filename." };
+        }
+        out.filename = input.filename.trim().slice(0, 128);
+      }
+      return { ok: true, args: out };
+    }
+
     case "privileged_action": {
       if (!isSafeText(input.summary, 1, 300)) {
         return { ok: false, args: {}, error: "privileged_action.summary must be a non-empty string." };
@@ -1707,6 +1740,7 @@ const SYSTEM_HIGH_RISK_TOOLS = new Set([
   "toggle_bluetooth",
   "close_app",
   "install_package",
+  "download_file",
   "modify_system_file",
   "shell_execute",
   "dangerous_command",

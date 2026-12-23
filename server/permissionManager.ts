@@ -646,4 +646,5 @@ export const TOOL_SCOPE_MAP: Record<string, string> = Object.fromEntries(
 TOOL_SCOPE_MAP.run_command = "terminal.exec";
 TOOL_SCOPE_MAP.install_package = "terminal.exec";
 TOOL_SCOPE_MAP.uninstall_package = "terminal.exec";
+TOOL_SCOPE_MAP.download_file = "fs.write";
 

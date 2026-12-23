@@ -1064,11 +1064,40 @@ export class VoiceIntelligenceBridge {
       });
     } else if (finalTask.status === "awaiting_approval" && pendingApprovals.length > 0) {
       const firstPending = pendingApprovals[0];
-      spokenResponse = localizedMessage(detectedLang, {
-        en: `Planned ${finalTask.steps.length} step(s). Waiting for your confirmation before executing "${firstPending.toolId}" (${firstPending.scope}). Say "confirm" to proceed or "cancel" to reject.`,
-        ta: `"${firstPending.toolId}" செயலை இயக்கும் முன் உங்கள் அனுமதி தேவை. தொடர "சரி" என்றோ ரத்து செய்ய "வேண்டாம்" என்றோ சொல்லுங்கள்.`,
-        tanglish: `"${firstPending.toolId}" step execute panradhukku munnadi confirm pannunga. "aamam" illa "venda" nu sollunga.`,
-      });
+      if (firstPending.toolId === "download_file") {
+        const urlStr = typeof firstPending.args?.url === "string" ? firstPending.args.url : "the requested URL";
+        let sourceHost = urlStr;
+        try {
+          sourceHost = new URL(urlStr).hostname || urlStr;
+        } catch {
+          // keep urlStr
+        }
+        const item = typeof firstPending.args?.filename === "string" && firstPending.args.filename.trim()
+          ? firstPending.args.filename.trim()
+          : urlStr;
+        spokenResponse = localizedMessage(detectedLang, {
+          en: `I need to download ${item} from ${sourceHost} into ~/Downloads. Say confirm to proceed or cancel to skip.`,
+          ta: `${item} கோப்பை ~/Downloads-ல் பதிவிறக்க உங்கள் அனுமதி தேவை. தொடர "சரி" என்றோ ரத்து செய்ய "வேண்டாம்" என்றோ சொல்லுங்கள்.`,
+          tanglish: `${item}-ah ~/Downloads-la download panna confirm pannunga. "aamam" illa "venda" nu sollunga.`,
+        });
+      } else if (firstPending.toolId === "install_package") {
+        const pkg = typeof firstPending.args?.packageName === "string"
+          ? firstPending.args.packageName
+          : typeof firstPending.args?.package === "string"
+            ? firstPending.args.package
+            : "the package";
+        spokenResponse = localizedMessage(detectedLang, {
+          en: `I need permission to install package "${pkg}". Say confirm to proceed or cancel to skip.`,
+          ta: `"${pkg}" தொகுப்பை நிறுவ உங்கள் அனுமதி தேவை. தொடர "சரி" என்றோ ரத்து செய்ய "வேண்டாம்" என்றோ சொல்லுங்கள்.`,
+          tanglish: `"${pkg}" package install panna confirm pannunga. "aamam" illa "venda" nu sollunga.`,
+        });
+      } else {
+        spokenResponse = localizedMessage(detectedLang, {
+          en: `Planned ${finalTask.steps.length} step(s). Waiting for your confirmation before executing "${firstPending.toolId}" (${firstPending.scope}). Say "confirm" to proceed or "cancel" to reject.`,
+          ta: `"${firstPending.toolId}" செயலை இயக்கும் முன் உங்கள் அனுமதி தேவை. தொடர "சரி" என்றோ ரத்து செய்ய "வேண்டாம்" என்றோ சொல்லுங்கள்.`,
+          tanglish: `"${firstPending.toolId}" step execute panradhukku munnadi confirm pannunga. "aamam" illa "venda" nu sollunga.`,
+        });
+      }
     } else if (blockedStep) {
       spokenResponse = redactSecrets(blockedStep.error || "Action blocked by Permission Manager.");
     } else if (failedStep) {
