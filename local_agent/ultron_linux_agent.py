@@ -80,6 +80,11 @@ try:
 except ImportError:  # pragma: no cover - direct script execution from repo root
     from local_agent.project_memory import ProjectMemoryStore
 
+try:
+    from system_guard import SystemGuard
+except ImportError:  # pragma: no cover - direct script execution from repo root
+    from local_agent.system_guard import SystemGuard
+
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 47821
 MAX_BODY_BYTES = 1_048_576  # 1 MiB
@@ -557,6 +562,7 @@ class AgentState:
             cancel_event=self._cancel_event,
         )
         self.memory_store = ProjectMemoryStore(home_dir=self.home_dir)
+        self.system_guard = SystemGuard()
 
     def _revoke_hid_fallback(self, _reason: str = "Portal revoke") -> None:
         with self.lock:
@@ -1338,6 +1344,7 @@ class AgentState:
         wake_listener_stop = self.wake_listener.stop()
         self.routines.abort()
         worker_stop = self.workers.stop()
+        sys_guard_stop = self.system_guard.stop()
         return {
             "ok": True,
             "verified": True,
@@ -1351,6 +1358,7 @@ class AgentState:
             "portal": portal_revocation,
             "wake_word": wake_status,
             "wake_listener_stopped": bool(wake_listener_stop.get("stopped", True)),
+            "system_guard_stopped": bool(sys_guard_stop.get("stopped", True)),
             "workers_stopped": worker_stop.get("stopped", []),
             "reason": redact_secrets(reason),
         }
@@ -4321,6 +4329,17 @@ def make_handler(state: AgentState) -> type[BaseHTTPRequestHandler]:
             if path == "/v1/workers/status":
                 self._send_cors_and_json(HTTPStatus.OK, state.workers.get_status(), origin)
                 return
+            if path == "/v1/health/system":
+                self._send_cors_and_json(HTTPStatus.OK, state.system_guard.get_health_snapshot(), origin)
+                return
+            if path == "/v1/health/alerts":
+                alerts = state.system_guard.drain_alerts()
+                self._send_cors_and_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "alerts": alerts, "count": len(alerts)},
+                    origin,
+                )
+                return
             if path == "/v1/workers/events":
                 events = state.workers.drain_events()
                 self._send_cors_and_json(
@@ -4845,6 +4864,7 @@ def main() -> None:
     def _handle_shutdown_signal(_signum: int, _frame: Any) -> None:
         state.routines.abort()
         state.wake_listener.stop()
+        state.system_guard.stop()
         state.workers.stop()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
@@ -4855,6 +4875,7 @@ def main() -> None:
         pass
 
     state.portal_bridge.start_lock_watcher()
+    state.system_guard.start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -4862,6 +4883,7 @@ def main() -> None:
     finally:
         state.routines.abort()
         state.wake_listener.stop()
+        state.system_guard.stop()
         state.workers.stop()
         state.portal_bridge.stop_lock_watcher()
         state.stop_all("Agent shutdown")

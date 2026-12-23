@@ -2255,6 +2255,75 @@ class TestUltronLinuxAgent(unittest.TestCase):
         self.assertEqual(c_after, 200)
         self.assertEqual(after["count"], 0)
 
+    def test_system_guard_alerts_cooldown_and_clean_stop(self) -> None:
+        from system_guard import SystemGuard
+
+        clock_val = [100.0]
+        bat_state = {"present": True, "percent": 15, "status": "Discharging", "charging": False}
+        mem_state = {"available": True, "used_percent": 94.5, "total_mb": 16000.0, "available_mb": 880.0}
+        disk_state = {"available": True, "path": "/", "free_percent": 9.2, "free_gb": 18.4, "total_gb": 200.0}
+        load_state = {"available": True, "load_1m": 10.5, "load_5m": 9.0, "load_15m": 6.2, "cpu_count": 4}
+
+        guard = SystemGuard(
+            poll_interval_s=0.05,
+            cooldown_s=60.0,
+            battery_reader=lambda: dict(bat_state),
+            mem_reader=lambda: dict(mem_state),
+            disk_reader=lambda: dict(disk_state),
+            load_reader=lambda: dict(load_state),
+            docker_reader=lambda: {"socket_present": False, "checked": False},
+            clock=lambda: clock_val[0],
+        )
+
+        # First evaluation queues all 4 distinct alerts
+        snap1 = guard.get_health_snapshot()
+        self.assertTrue(snap1["ok"])
+        self.assertTrue(snap1["observe_only"])
+        kinds1 = {a["kind"] for a in snap1["alerts"]}
+        self.assertEqual(kinds1, {"low_battery", "low_disk", "high_ram", "high_load"})
+
+        # Immediate repeat evaluation inside cooldown does NOT duplicate alerts
+        snap2 = guard.get_health_snapshot()
+        self.assertEqual(snap2["alert_count"], 4)
+
+        # Drain clears queue atomically
+        drained = guard.drain_alerts()
+        self.assertEqual(len(drained), 4)
+        self.assertEqual(guard.drain_alerts(), [])
+
+        # Inside cooldown -> still suppressed; past cooldown -> alerts fire again
+        clock_val[0] = 120.0
+        self.assertEqual(guard.get_health_snapshot()["alert_count"], 0)
+        clock_val[0] = 170.0
+        self.assertEqual(guard.get_health_snapshot()["alert_count"], 4)
+
+        # Bounded 20-alert ring buffer check
+        for idx in range(28):
+            clock_val[0] += 100.0
+            guard._queue_alert(f"kind_{idx}", "warning", f"alert-{idx}", {"seq": idx})
+        self.assertEqual(len(guard.drain_alerts()), 20)
+
+        # Start polling thread and verify clean shutdown leaves zero dangling threads
+        self.assertTrue(guard.start()["started"])
+        time.sleep(0.08)
+        self.assertTrue(guard.stop()["stopped"])
+        guard_threads = [t.name for t in threading.enumerate() if t.is_alive() and t.name == "ultron-system-guard"]
+        self.assertEqual(guard_threads, [])
+
+        # HTTP endpoints respond cleanly and drain alerts
+        c_sys, d_sys = self._request("/v1/health/system", method="GET", token=self.token)
+        self.assertEqual(c_sys, 200)
+        self.assertTrue(d_sys["ok"])
+        self.assertIn("battery", d_sys)
+        self.assertIn("memory", d_sys)
+        self.assertIn("disk", d_sys)
+        self.assertIn("cpu", d_sys)
+
+        c_al, d_al = self._request("/v1/health/alerts", method="GET", token=self.token)
+        self.assertEqual(c_al, 200)
+        self.assertTrue(d_al["ok"])
+        self.assertIsInstance(d_al["alerts"], list)
+
 
 if __name__ == "__main__":
     unittest.main()
