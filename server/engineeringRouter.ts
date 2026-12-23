@@ -5,6 +5,22 @@ import path from 'path';
 import readline from 'readline';
 import express, { type Request, type Response, type Router } from 'express';
 import type { AuditLogger } from './security.ts';
+import type { PersistentMemoryStore } from './memoryStore.ts';
+import {
+  AEI_AGENTS,
+  analyzeRepository,
+  buildEngineeringPlan,
+  diagnoseFailure,
+  getProviderHealthSummary,
+  inspectGitDiff,
+  isProtectedPath,
+  runSelectedTests,
+  scanContentForSecurity,
+  scanWorkspaceSecurity,
+  selectTestsForChanges,
+  type RepositoryIntelligence,
+  type TestRunSummary,
+} from './aeiEngine.ts';
 
 export interface EngineeringRpcClient {
   call<T = unknown>(
@@ -70,6 +86,8 @@ export interface EngineeringBridgeOptions {
   runVerification?: (state: Record<string, unknown>) => Promise<EngineeringVerificationResult>;
   /** Server-side escape hatch (defaults to false so client auto_approve cannot bypass diff review). */
   allowUnsafeAutoApprove?: boolean;
+  /** Optional persistent user-isolated memory store for engineering architecture snapshots. */
+  memoryStore?: PersistentMemoryStore;
 }
 
 const MAX_PLANNED_EDITS = 20;
@@ -501,6 +519,17 @@ export function createEngineeringRuntime(options: EngineeringBridgeOptions): {
   };
 
   let activeDiffPreview: EngineeringDiffPreview | null = null;
+  let cachedRepo: RepositoryIntelligence | null = null;
+  let lastTestRun: TestRunSummary | null = null;
+  let activeSandboxAbort: AbortController | null = null;
+  const previousPassedSuites = new Set<string>();
+
+  const getRepoIntelligence = (forceRefresh = false): RepositoryIntelligence => {
+    if (!cachedRepo || forceRefresh) {
+      cachedRepo = analyzeRepository(options.workspaceRoot);
+    }
+    return cachedRepo;
+  };
 
   const handleError = (req: Request, res: Response, action: string, err: unknown) => {
     const message = err instanceof Error ? err.message : 'Engineering backend error.';
@@ -561,6 +590,24 @@ export function createEngineeringRuntime(options: EngineeringBridgeOptions): {
       if (!editCheck.ok) {
         recordAudit(req, 'engineering_task_start', 'blocked', editCheck.error);
         return res.status(400).json({ ok: false, error: editCheck.error });
+      }
+
+      // Enforce protected-path guard & secret scan on proposed edits
+      if (editCheck.edits.length > 0) {
+        const patchScan = scanContentForSecurity(
+          editCheck.edits.map((e) => ({ path: e.path, content: e.content })),
+          'patch',
+        );
+        if (patchScan.protectedPathsBlocked.length > 0) {
+          const msg = `Protected path modification blocked: ${patchScan.protectedPathsBlocked.join(', ')}`;
+          recordAudit(req, 'engineering_task_start', 'blocked', msg);
+          return res.status(403).json({ ok: false, error: msg, security: patchScan });
+        }
+        if (patchScan.summary.blocked > 0) {
+          const msg = 'Proposed edits contain blocked security findings (e.g. hardcoded secrets).';
+          recordAudit(req, 'engineering_task_start', 'blocked', msg);
+          return res.status(400).json({ ok: false, error: msg, security: patchScan });
+        }
       }
 
       const diffPreview = editCheck.edits.length > 0
@@ -801,6 +848,208 @@ export function createEngineeringRuntime(options: EngineeringBridgeOptions): {
       res.json(out);
     } catch (err) {
       handleError(req, res, 'engineering_memory_clear', err);
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Autonomous Engineering Intelligence (AEI) additive endpoints
+  // (Single centralized /v1/engineering coordinator — no duplicate orchestrator)
+  // ---------------------------------------------------------------------------
+
+  router.get('/intelligence', (req, res) => {
+    try {
+      const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+      const repo = getRepoIntelligence(refresh);
+      const userId = resolveUserId(req);
+      if (options.memoryStore && refresh) {
+        options.memoryStore.store({
+          userId,
+          projectId: 'engineering',
+          category: 'projects',
+          content: `[AEI Architecture ${repo.fingerprint}] ${repo.architectureSummary}`,
+          metadata: { source: 'aei_repo_scan', fingerprint: repo.fingerprint },
+        });
+      }
+      recordAudit(req, 'engineering_repo_intelligence', 'ok', `Scanned ${repo.totalFiles} file(s), fp=${repo.fingerprint}`);
+      res.json({
+        ok: true,
+        intelligence: repo,
+        providers: getProviderHealthSummary(),
+        protectedPathsPolicy: 'Enforced (src/ultron/, scripts/start-ultron-linux.sh, openultron-ydotoold.service, secrets.env)',
+      });
+    } catch (err) {
+      handleError(req, res, 'engineering_repo_intelligence', err);
+    }
+  });
+
+  router.get('/agents', (_req, res) => {
+    res.json({
+      ok: true,
+      coordinator: 'central:/v1/engineering',
+      agents: AEI_AGENTS,
+      providers: getProviderHealthSummary(),
+    });
+  });
+
+  router.post('/plan', async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const requestText = typeof body.request === 'string' ? body.request.trim() : '';
+      if (!requestText) {
+        return res.status(400).json({ ok: false, error: 'request is required to build an engineering plan.' });
+      }
+      const repo = getRepoIntelligence(Boolean(body.refresh));
+      const plan = await buildEngineeringPlan(requestText, repo, {
+        useAi: body.useAi !== false,
+      });
+      recordAudit(req, 'engineering_plan', 'ok', `plan=${plan.planId} type=${plan.taskType} risk=${plan.riskClassification}`);
+      res.json({ ok: true, plan });
+    } catch (err) {
+      handleError(req, res, 'engineering_plan', err);
+    }
+  });
+
+  router.post('/debug', async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const errorOutput = typeof body.error === 'string' ? body.error.trim() : '';
+      if (!errorOutput) {
+        return res.status(400).json({ ok: false, error: 'error output is required for debugging analysis.' });
+      }
+      const repo = getRepoIntelligence(false);
+      const diagnosis = await diagnoseFailure(errorOutput, repo, {
+        attempt: typeof body.attempt === 'number' ? body.attempt : 1,
+        maxAttempts: typeof body.maxAttempts === 'number' ? body.maxAttempts : 3,
+        useAi: body.useAi !== false,
+      });
+      recordAudit(
+        req,
+        'engineering_debug',
+        'ok',
+        `dbg=${diagnosis.id} category=${diagnosis.errorCategory} confidence=${diagnosis.confidence} file=${diagnosis.targetFile || 'unknown'}`,
+      );
+      res.json({ ok: true, diagnosis });
+    } catch (err) {
+      handleError(req, res, 'engineering_debug', err);
+    }
+  });
+
+  router.post('/tests/select', (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const changedFiles = Array.isArray(body.changedFiles)
+        ? body.changedFiles.filter((f: unknown): f is string => typeof f === 'string')
+        : [];
+      const repo = getRepoIntelligence(false);
+      const selected = selectTestsForChanges(changedFiles, repo);
+      res.json({
+        ok: true,
+        changedFiles,
+        selectedSuites: selected,
+        lastRun: lastTestRun,
+      });
+    } catch (err) {
+      handleError(req, res, 'engineering_tests_select', err);
+    }
+  });
+
+  router.post('/tests/run', async (req, res) => {
+    try {
+      if (activeSandboxAbort) {
+        return res.status(409).json({ ok: false, error: 'A sandbox test run is already active. Cancel it first.' });
+      }
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const changedFiles = Array.isArray(body.changedFiles)
+        ? body.changedFiles.filter((f: unknown): f is string => typeof f === 'string')
+        : [];
+      const suiteIds = Array.isArray(body.suiteIds)
+        ? body.suiteIds.filter((s: unknown): s is string => typeof s === 'string')
+        : undefined;
+      const timeoutMs =
+        typeof body.timeoutMs === 'number' && Number.isFinite(body.timeoutMs)
+          ? body.timeoutMs
+          : 60_000;
+
+      const repo = getRepoIntelligence(false);
+      const ac = new AbortController();
+      activeSandboxAbort = ac;
+      try {
+        const summary = await runSelectedTests({
+          workspaceRoot: options.workspaceRoot,
+          repo,
+          changedFiles,
+          suiteIds,
+          timeoutMs,
+          signal: ac.signal,
+          previousPassedIds: Array.from(previousPassedSuites),
+        });
+        lastTestRun = summary;
+        for (const r of summary.results) {
+          if (r.status === 'passed') previousPassedSuites.add(r.suiteId);
+        }
+        recordAudit(
+          req,
+          'engineering_tests_run',
+          summary.totals.failed > 0 ? 'error' : 'ok',
+          `run=${summary.runId} passed=${summary.totals.passed} failed=${summary.totals.failed} skipped=${summary.totals.skipped} regression=${summary.regressionStatus}`,
+        );
+        res.json({ ok: true, summary });
+      } finally {
+        if (activeSandboxAbort === ac) activeSandboxAbort = null;
+      }
+    } catch (err) {
+      handleError(req, res, 'engineering_tests_run', err);
+    }
+  });
+
+  router.post('/sandbox/cancel', (req, res) => {
+    if (!activeSandboxAbort) {
+      return res.json({ ok: true, cancelled: false, message: 'No active sandbox execution.' });
+    }
+    activeSandboxAbort.abort();
+    activeSandboxAbort = null;
+    recordAudit(req, 'engineering_sandbox_cancel', 'ok', 'Cancelled active sandbox test execution.');
+    res.json({ ok: true, cancelled: true });
+  });
+
+  router.get('/sandbox/diff', async (req, res) => {
+    try {
+      const gitDiff = await inspectGitDiff(options.workspaceRoot);
+      res.json({
+        ok: true,
+        git: gitDiff,
+        activeDiffPreview,
+        protectedPathChecker: {
+          sampleProtected: isProtectedPath('src/ultron/engineering/worker.py'),
+        },
+      });
+    } catch (err) {
+      handleError(req, res, 'engineering_sandbox_diff', err);
+    }
+  });
+
+  router.post('/security/scan', (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const patchEdits = Array.isArray(body.planned_edits)
+        ? body.planned_edits.filter(
+            (e: unknown): e is { path: string; content: string } =>
+              Boolean(e && typeof e === 'object' && typeof (e as any).path === 'string' && typeof (e as any).content === 'string'),
+          )
+        : null;
+      const report =
+        patchEdits && patchEdits.length > 0
+          ? scanContentForSecurity(patchEdits, 'patch')
+          : scanWorkspaceSecurity(options.workspaceRoot);
+      recordAudit(
+        req,
+        'engineering_security_scan',
+        report.summary.blocked > 0 ? 'blocked' : 'ok',
+        `scope=${report.scope} files=${report.filesScanned} critical=${report.summary.critical} high=${report.summary.high} blocked=${report.summary.blocked}`,
+      );
+      res.json({ ok: true, report });
+    } catch (err) {
+      handleError(req, res, 'engineering_security_scan', err);
     }
   });
 

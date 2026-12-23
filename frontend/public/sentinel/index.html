@@ -1410,12 +1410,15 @@ const OK_PARENT = (o) => {
   } catch { return false; }
 };
 addEventListener('message', (e) => {
-  if ((e.source === window.parent || OK_PARENT(e.origin)) && e.data?.state) setState(e.data.state, 'ultron');
+  // Only accept state updates from the embedding parent window with strict string validation.
+  if (e.source === window.parent && e.data && typeof e.data === 'object' && typeof e.data.state === 'string') {
+    setState(e.data.state, 'ultron');
+  }
 });
 
 // ------------------------------------------------------------------------------------------------ sizing & loop
 function fit() {
-  const w = innerWidth, h = innerHeight;                           // the whole window, body in the middle
+  const w = Math.max(1, innerWidth), h = Math.max(1, innerHeight); // the whole window, body in the middle
   renderer.setSize(Math.floor(w), Math.floor(h));
   composer.setSize(Math.floor(w), Math.floor(h));
   camera.aspect = w / h; camera.updateProjectionMatrix();
@@ -1439,7 +1442,6 @@ requestAnimationFrame(frame);
 window.Sentinel = {
   setState: (s) => setState(s, 'api'),
   getState: () => st.state,
-  debug: { scene, camera, bloom, RIP, U, RADAR, renderer, head, fx, st, get contours() { return contours; } },
 };
 loadDefaultBust();
 </script>

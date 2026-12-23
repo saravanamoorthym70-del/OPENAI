@@ -147,11 +147,37 @@ export interface UaeTaskRecord {
   cancelled: boolean;
 }
 
+export interface NormalizedCoordBounds {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
+export const DEFAULT_NORMALIZED_BOUNDS: Readonly<NormalizedCoordBounds> = Object.freeze({
+  minX: 0,
+  minY: 0,
+  maxX: 1000,
+  maxY: 1000,
+});
+
+export interface UaeVisualObservation {
+  summary: string;
+  hasFreshFrame: boolean;
+  hasOcr: boolean;
+  activeWindow?: string;
+  screenWidth?: number;
+  screenHeight?: number;
+  normalizedBounds?: NormalizedCoordBounds;
+}
+
 export interface UserTaskContext {
   userId: string;
   activeTaskId: string | null;
   previousStep: { taskId: string; stepId: string; toolId: string; label: string } | null;
   currentApp: string | null;
+  screenResolution?: { width: number; height: number } | null;
+  normalizedBounds?: NormalizedCoordBounds;
   relevantFiles: string[];
   lastVerifiedResult: { toolId: string; summary: string; ts: number } | null;
   pendingApprovalCount: number;
@@ -173,7 +199,7 @@ export interface UaeEngineDeps {
     args: Record<string, unknown>,
     ctx: { userId: string; signal: AbortSignal },
   ) => Promise<{ ok: boolean; executed: boolean; verified: boolean; detail: string; data?: unknown; disconnected?: boolean }>;
-  getVisualObservation?: (userId: string) => { summary: string; hasFreshFrame: boolean; hasOcr: boolean; activeWindow?: string } | null;
+  getVisualObservation?: (userId: string) => UaeVisualObservation | null;
   runWebResearch?: (query: string, language: DetectedLanguage, signal: AbortSignal) => Promise<{ ok: boolean; answer: string; source: string }>;
   maxReadOnlyRetries?: number;
   transcriptDedupWindowMs?: number;
@@ -290,6 +316,8 @@ export class UniversalActionEngine {
         activeTaskId: null,
         previousStep: null,
         currentApp: null,
+        screenResolution: null,
+        normalizedBounds: { ...DEFAULT_NORMALIZED_BOUNDS },
         relevantFiles: [],
         lastVerifiedResult: null,
         pendingApprovalCount: 0,
@@ -1115,13 +1143,32 @@ export class UniversalActionEngine {
       return;
     }
 
-    // 1. OBSERVE before executing
+    // 1. OBSERVE before executing (forwarding activeWindow, resolution, and normalized 0..1000 bounds when supplied)
     const preObs = this.deps.getVisualObservation?.(task.userId);
-    if (preObs?.summary) {
-      step.observationBefore = redactSecrets(preObs.summary).slice(0, 240);
-      if (preObs.activeWindow) {
+    if (preObs) {
+      if (preObs.summary) {
+        step.observationBefore = redactSecrets(preObs.summary).slice(0, 240);
+      }
+      const hasResolution =
+        typeof preObs.screenWidth === "number" &&
+        Number.isFinite(preObs.screenWidth) &&
+        preObs.screenWidth > 0 &&
+        typeof preObs.screenHeight === "number" &&
+        Number.isFinite(preObs.screenHeight) &&
+        preObs.screenHeight > 0;
+      const bounds = preObs.normalizedBounds ?? DEFAULT_NORMALIZED_BOUNDS;
+      if (preObs.activeWindow || hasResolution || preObs.normalizedBounds) {
         this.mutateContext(task.userId, (ctx) => {
-          ctx.currentApp = preObs.activeWindow || ctx.currentApp;
+          if (preObs.activeWindow) {
+            ctx.currentApp = preObs.activeWindow;
+          }
+          if (hasResolution) {
+            ctx.screenResolution = {
+              width: Math.round(preObs.screenWidth!),
+              height: Math.round(preObs.screenHeight!),
+            };
+          }
+          ctx.normalizedBounds = { ...bounds };
         });
       }
     }
@@ -1222,11 +1269,27 @@ export class UniversalActionEngine {
 
         // 4. OBSERVE AGAIN
         const postObs = this.deps.getVisualObservation?.(task.userId);
-        if (postObs?.summary) {
-          step.observationAfter = redactSecrets(postObs.summary).slice(0, 240);
-          if (!task.visualObservations.includes(step.observationAfter)) {
-            task.visualObservations.push(step.observationAfter);
-            if (task.visualObservations.length > 10) task.visualObservations.shift();
+        if (postObs) {
+          if (postObs.summary) {
+            step.observationAfter = redactSecrets(postObs.summary).slice(0, 240);
+            if (!task.visualObservations.includes(step.observationAfter)) {
+              task.visualObservations.push(step.observationAfter);
+              if (task.visualObservations.length > 10) task.visualObservations.shift();
+            }
+          }
+          if (postObs.activeWindow || postObs.normalizedBounds || (postObs.screenWidth && postObs.screenHeight)) {
+            this.mutateContext(task.userId, (ctx) => {
+              if (postObs.activeWindow) ctx.currentApp = postObs.activeWindow;
+              if (postObs.screenWidth && postObs.screenHeight) {
+                ctx.screenResolution = {
+                  width: Math.round(postObs.screenWidth),
+                  height: Math.round(postObs.screenHeight),
+                };
+              }
+              if (postObs.normalizedBounds) {
+                ctx.normalizedBounds = { ...postObs.normalizedBounds };
+              }
+            });
           }
         }
 

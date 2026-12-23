@@ -1,3 +1,4 @@
+import fs from 'fs';
 import path from 'path';
 import { createRequire } from 'module';
 import { pathToFileURL } from 'url';
@@ -40,6 +41,7 @@ import {
   runAllowlistedCheck,
 } from './server/developerMode.ts';
 import { createEngineeringRuntime } from './server/engineeringRouter.ts';
+import { createUrdieRuntime } from './server/urdieRouter.ts';
 import {
   isNvidiaConfigured,
   getNvidiaStatus,
@@ -55,6 +57,16 @@ import {
   PermissionManager,
   type PermissionScope,
 } from './server/permissionManager.ts';
+import { UniversalToolRegistry } from './server/universalToolRegistry.ts';
+import { TerminalExecutor } from './server/terminalExecutor.ts';
+import { UniversalActionEngine } from './server/universalActionEngine.ts';
+import { ReliabilityEngine } from './server/reliabilityEngine.ts';
+import { ReadinessEngine } from './server/readinessEngine.ts';
+import { VoiceIntelligenceBridge } from './server/voiceIntelligenceBridge.ts';
+import { createVoiceBridgeRouter } from './server/voiceRouter.ts';
+import { createUaeRouter } from './server/uaeRouter.ts';
+import { createReliabilityRouter } from './server/reliabilityRouter.ts';
+import { createReadinessRouter } from './server/readinessRouter.ts';
 import {
   controlsPercentToOverlayAnnotations,
   DEFAULT_OVERLAY_DURATION_MS,
@@ -243,10 +255,11 @@ const availableTools = [
 
 const toolCredentials = new Map<string, Record<string, string>>();
 const pendingApprovals: Array<Record<string, unknown>> = [];
-let sentinelLook: 'orb' | 'humanoid' = 'orb';
+const sentinelLookByUser = new Map<string, 'orb' | 'humanoid'>();
 let interruptGeneration = 0;
 
 interface UltronActionRecord {
+  userId?: string;
   ts: number;
   channel: string;
   tool: string;
@@ -254,11 +267,32 @@ interface UltronActionRecord {
   result: string;
 }
 
+const MAX_ULTRON_EVENTS_PER_USER = 200;
 const ultronActions: UltronActionRecord[] = [];
-const ultronEventQueue: Array<{ id: string; text: string; created_at: number }> = [];
+const ultronEventQueuesByUser = new Map<string, Array<{ id: string; text: string; created_at: number }>>();
 
-function recordUltronAction(tool: string, args: Record<string, unknown>, result: string, channel = 'voice') {
+function getSentinelLookForUser(userId: string): 'orb' | 'humanoid' {
+  return sentinelLookByUser.get(userId) ?? 'orb';
+}
+
+function getUserEventQueue(userId: string) {
+  let q = ultronEventQueuesByUser.get(userId);
+  if (!q) {
+    q = [];
+    ultronEventQueuesByUser.set(userId, q);
+  }
+  return q;
+}
+
+function recordUltronAction(
+  tool: string,
+  args: Record<string, unknown>,
+  result: string,
+  channel = 'voice',
+  userId?: string,
+) {
   ultronActions.unshift({
+    userId,
     ts: nowSec(),
     channel,
     tool,
@@ -348,7 +382,14 @@ async function startServer() {
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    next();
+  });
+  // Public static 3D Sentinel assets only (never applied to authenticated /v1 or /api routes).
+  // Allows loading inside sandbox="allow-scripts" opaque-origin iframes.
+  app.use('/sentinel', (_req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     next();
   });
   app.use(express.json({ limit: '10mb' }));
@@ -364,6 +405,7 @@ async function startServer() {
     console.info(`[ULTRON Security] Authentication optional (${authManager.authReason}).`);
   }
   const memoryStore = new PersistentMemoryStore();
+  const permissionManager = new PermissionManager();
 
   const authLimiter = createRateLimiter({ windowMs: 60_000, max: 20, name: 'auth' });
   const researchLimiter = createRateLimiter({ windowMs: 60_000, max: 20, name: 'web-research' });
@@ -682,6 +724,189 @@ async function startServer() {
     },
   });
   companionRef = companion;
+
+  // Unified Voice OS Runtime (Single shared Tool Registry, UAE, RRS, PRHV, and UVIB instances)
+  const toolRegistry = new UniversalToolRegistry();
+  const terminalExecutor = new TerminalExecutor({
+    allowedRoots: [WORKSPACE_ROOT],
+    permissionManager,
+    auditLogger,
+  });
+
+  const checkYdotoolSocket = () => {
+    const candidates = [
+      process.env.YDOTOOL_SOCKET?.trim(),
+      '/run/openultron-ydotoold/1000.sock',
+      '/run/ydotoold.sock',
+    ].filter((p): p is string => Boolean(p));
+    for (const sockPath of candidates) {
+      try {
+        if (fs.existsSync(sockPath)) {
+          return { exists: true, path: sockPath };
+        }
+      } catch {
+        // Ignore unreadable socket paths
+      }
+    }
+    return { exists: false, path: candidates[0] || '/run/openultron-ydotoold/1000.sock' };
+  };
+
+  const uaeEngine = new UniversalActionEngine({
+    workspaceRoot: WORKSPACE_ROOT,
+    allowedRoots: [WORKSPACE_ROOT],
+    registry: toolRegistry,
+    permissionManager,
+    terminalExecutor,
+    memoryStore,
+    auditLogger,
+    transcriptDedupWindowMs: 4_000,
+    executeDesktopTool: async (tool, args) => {
+      if (!companion.isLocalAgentConnected()) {
+        return {
+          ok: false,
+          executed: false,
+          verified: false,
+          disconnected: true,
+          detail: 'Local Linux desktop agent is not connected.',
+        };
+      }
+      const commandText =
+        typeof args.command === 'string' && args.command.trim()
+          ? args.command.trim()
+          : typeof args.app === 'string' && args.app.trim()
+            ? `open ${args.app.trim()}`
+            : typeof args.text === 'string' && args.text.trim()
+              ? `${tool} ${args.text.trim()}`
+              : tool;
+      const report = await companion.executeVoiceDesktopCommand(commandText);
+      return {
+        ok: report.ok && report.executed,
+        executed: report.executed,
+        verified: report.verified,
+        detail: report.reply || (report.executed ? `Executed ${tool}.` : `Desktop tool ${tool} did not execute.`),
+        data: report,
+      };
+    },
+    getVisualObservation: () => {
+      const screen = companion.getScreenStatus();
+      return {
+        summary: screen.accessibilitySummary || screen.ocrText || 'Desktop observation requested.',
+        hasFreshFrame: screen.hasFreshFrame,
+        hasOcr: screen.hasOcr,
+        activeWindow: screen.activeWindow,
+        screenWidth: screen.screenWidth,
+        screenHeight: screen.screenHeight,
+        normalizedBounds: screen.normalizedBounds,
+      };
+    },
+    runWebResearch: async (query, language, signal) => {
+      const result = await companion.runWebResearch({ query, language, signal });
+      return {
+        ok: result.source === 'gemini',
+        answer: result.answer,
+        source: result.source,
+      };
+    },
+  });
+
+  const reliabilityEngine = new ReliabilityEngine({
+    uaeEngine,
+    permissionManager,
+    memoryStore,
+    auditLogger,
+    workspaceRoot: WORKSPACE_ROOT,
+    isLocalAgentConnected: () => companion.isLocalAgentConnected(),
+    getProviderHealth: () => {
+      const nv = getNvidiaStatus();
+      return {
+        geminiConfigured: isGeminiConfigured(),
+        nvidiaConfigured: nv.configured,
+        ollamaReachable: false,
+        omniRouteReachable: false,
+      };
+    },
+    getActiveTerminalJobs: (uid) => terminalExecutor.listJobs({ userId: uid }).active.length,
+    checkYdotoolSocket,
+  });
+
+  const readinessEngine = new ReadinessEngine({
+    uaeEngine,
+    reliabilityEngine,
+    permissionManager,
+    memoryStore,
+    workspaceRoot: WORKSPACE_ROOT,
+    isLocalAgentConnected: () => companion.isLocalAgentConnected(),
+    getScreenStatus: () => companion.getScreenStatus(),
+    getActiveTerminalJobs: (uid) => terminalExecutor.listJobs({ userId: uid }).active.length,
+    getProviderConfig: () => {
+      const nv = getNvidiaStatus();
+      return {
+        geminiConfigured: isGeminiConfigured(),
+        nvidiaConfigured: nv.configured,
+        ollamaUrl: process.env.OLLAMA_BASE_URL?.trim() || '',
+        omniRouteUrl: process.env.OMNIROUTE_URL?.trim() || '',
+        geminiCooling: false,
+        nvidiaCooling: false,
+      };
+    },
+    probeOllama: async (url) => {
+      const target = url.trim();
+      if (!target) return { reachable: false };
+      const status = await checkOllamaStatus(target);
+      return { reachable: status.reachable, error: status.error };
+    },
+    probeOmniRoute: async (url) => {
+      const target = url.trim();
+      if (!target) return { reachable: false };
+      const status = await checkOmniRouteStatus(target);
+      return { reachable: status.reachable, error: status.error };
+    },
+  });
+
+  reliabilityEngine.setProviderDiagnosticsGetter(() => readinessEngine.getLastProviderDiagnostics());
+
+  const voiceBridge = new VoiceIntelligenceBridge({
+    uaeEngine,
+    reliabilityEngine,
+    readinessEngine,
+    transcriptDedupWindowMs: 4_000,
+    interruptedMutationGuardMs: 60_000,
+    onStopSpeech: async (userId, reason) => {
+      terminalExecutor.cancelAllForUser(userId);
+      const stopped = await companion.triggerGlobalStop(reason);
+      return { cancelledDesktopApprovals: stopped.cancelledApprovals };
+    },
+    getActiveApplicationContext: async () => companion.getActiveWindowTitle(),
+    resolveDesktopApproval: async (_userId, approvalId, decision, actionHash) => {
+      const out = await companion.decideApprovalById(approvalId, decision, actionHash);
+      return {
+        ok: out.ok,
+        executed: out.executed,
+        detail: out.detail,
+      };
+    },
+    runConversation: async ({ transcript, language, signal }) => {
+      let fullText = '';
+      const result = await companion.streamConversation({
+        messages: [{ role: 'user', content: transcript }],
+        language,
+        includeScreenContext: false,
+        allowLocalContext: false,
+        signal,
+        onDelta: (delta) => {
+          fullText += delta;
+        },
+      });
+      return {
+        text: fullText.trim() || 'No AI provider returned a response.',
+        provider: result.provider,
+        model: result.model,
+      };
+    },
+  });
+
+  companion.setVoiceBridge(voiceBridge);
+
   systemMonitor.start();
   taskScheduler.start();
 
@@ -1854,13 +2079,107 @@ async function startServer() {
     res.status(out.exitCode === -1 ? 400 : 200).json(out);
   });
 
-  // Approvals
-  app.get('/v1/approvals/pending', (_req, res) => {
-    res.json({ actions: pendingApprovals });
+  // Approvals (user-scoped, backed by real UAE & pending desktop approvals — never blind stubs)
+  app.get('/v1/approvals/pending', (req, res) => {
+    const userId = getUserId(req);
+    const uaePending = uaeEngine
+      .listTasks(userId, 100)
+      .flatMap((t) =>
+        t.pendingApprovals
+          .filter((a) => a.status === 'pending' && a.userId === userId)
+          .map((a) => ({
+            id: a.id,
+            taskId: t.taskId,
+            stepId: a.stepId,
+            toolId: a.toolId,
+            scope: a.scope,
+            reason: a.reason,
+            status: a.status,
+            source: 'uae',
+            createdAt: a.createdAt,
+            expiresAt: a.expiresAt,
+          })),
+      );
+    const legacyPending = pendingApprovals.filter(
+      (a) => typeof a.userId === 'string' && a.userId === userId && a.status === 'pending',
+    );
+    res.json({ actions: [...uaePending, ...legacyPending] });
   });
 
-  app.post('/v1/approvals/:id/approve', (_req, res) => res.json({ approved: true }));
-  app.post('/v1/approvals/:id/deny', (_req, res) => res.json({ denied: true }));
+  const handleLegacyApprovalDecision = (decision: 'approve' | 'reject', req: Request, res: Response) => {
+    const userId = getUserId(req);
+    const approvalId = String(req.params.id || '').trim();
+    if (!approvalId) {
+      return res.status(400).json({ ok: false, error: 'Approval ID is required.' });
+    }
+
+    // 1. Check real UAE pending approvals owned by this user
+    for (const task of uaeEngine.listTasks(userId, 100)) {
+      const match = task.pendingApprovals.find((a) => a.id === approvalId && a.userId === userId);
+      if (match) {
+        const out = uaeEngine.decideApproval({
+          taskId: task.taskId,
+          approvalId,
+          userId,
+          decision,
+        });
+        auditLogger.record({
+          userId,
+          category: 'security',
+          action: `approval_${decision}`,
+          status: out.ok ? 'ok' : 'error',
+          detail: `Approval ${approvalId} (${task.taskId}): ${decision} (status=${out.status}).`,
+          ip: req.ip,
+        });
+        return res.status(out.status).json({
+          ...out,
+          approved: decision === 'approve' && out.ok,
+          denied: decision === 'reject' && out.ok,
+        });
+      }
+    }
+
+    // 2. Check legacy pendingApprovals owned by this user
+    const idx = pendingApprovals.findIndex(
+      (a) => String(a.id || '') === approvalId && typeof a.userId === 'string' && a.userId === userId,
+    );
+    if (idx !== -1) {
+      const entry = pendingApprovals[idx];
+      if (entry.status !== 'pending') {
+        return res.status(409).json({ ok: false, error: 'Approval is no longer pending.' });
+      }
+      entry.status = decision === 'approve' ? 'approved' : 'rejected';
+      auditLogger.record({
+        userId,
+        category: 'security',
+        action: `approval_${decision}`,
+        status: 'ok',
+        detail: `Legacy approval ${approvalId}: ${decision}.`,
+        ip: req.ip,
+      });
+      return res.json({
+        ok: true,
+        id: approvalId,
+        approved: decision === 'approve',
+        denied: decision === 'reject',
+        status: entry.status,
+      });
+    }
+
+    // Never fabricate success for unknown or cross-user approval IDs
+    auditLogger.record({
+      userId,
+      category: 'security',
+      action: `approval_${decision}_missing`,
+      status: 'denied',
+      detail: `Rejected ${decision} for unknown or unowned approval ${approvalId}.`,
+      ip: req.ip,
+    });
+    return res.status(404).json({ ok: false, error: 'Pending approval not found for this user.' });
+  };
+
+  app.post('/v1/approvals/:id/approve', (req, res) => handleLegacyApprovalDecision('approve', req, res));
+  app.post('/v1/approvals/:id/deny', (req, res) => handleLegacyApprovalDecision('reject', req, res));
 
   // Speech & Ultron HUD endpoints
   app.get('/v1/speech/health', (_req, res) => {
@@ -1922,19 +2241,28 @@ async function startServer() {
     });
   });
 
-  app.get('/v1/ultron/presence', (_req, res) => {
-    res.json({ state: 'idle', look: sentinelLook, sentinel: sentinelLook === 'humanoid' });
+  app.get('/v1/ultron/presence', (req, res) => {
+    const userId = getUserId(req);
+    const look = getSentinelLookForUser(userId);
+    res.json({ state: 'idle', look, sentinel: look === 'humanoid' });
   });
 
   app.post('/v1/ultron/sentinel', (req, res) => {
-    sentinelLook = req.query.on === 'true' ? 'humanoid' : 'orb';
-    recordUltronAction('sentinel_look', { look: sentinelLook }, `Switched visual look to ${sentinelLook}`);
-    res.json({ look: sentinelLook, sentinel: sentinelLook === 'humanoid' });
+    const userId = getUserId(req);
+    const look: 'orb' | 'humanoid' = req.query.on === 'true' ? 'humanoid' : 'orb';
+    sentinelLookByUser.set(userId, look);
+    recordUltronAction('sentinel_look', { look }, `Switched visual look to ${look}`, 'voice', userId);
+    res.json({ look, sentinel: look === 'humanoid' });
   });
 
   app.get('/v1/ultron/actions', (req, res) => {
+    const userId = getUserId(req);
+    const isAdmin = getIsAdmin(req);
     const limit = Math.max(1, Math.min(100, Number(req.query.limit) || 40));
-    res.json({ actions: ultronActions.slice(0, limit) });
+    const visible = isAdmin
+      ? ultronActions
+      : ultronActions.filter((a) => !a.userId || a.userId === userId);
+    res.json({ actions: visible.slice(0, limit).map(({ userId: _u, ...rest }) => rest) });
   });
 
   app.get('/v1/ultron/bugbounty', (_req, res) => {
@@ -2037,16 +2365,23 @@ async function startServer() {
     res.json(stopped);
   });
 
-  app.get('/v1/ultron/events', (_req, res) => {
-    const events = ultronEventQueue.splice(0, ultronEventQueue.length);
-    res.json({ look: sentinelLook, events });
+  app.get('/v1/ultron/events', (req, res) => {
+    const userId = getUserId(req);
+    const queue = getUserEventQueue(userId);
+    const events = queue.splice(0, queue.length);
+    res.json({ look: getSentinelLookForUser(userId), events });
   });
 
   app.post('/v1/ultron/events', (req, res) => {
-    const text = String(req.body?.text || '').trim();
+    const userId = getUserId(req);
+    const text = String(req.body?.text || '').trim().slice(0, 500);
     if (!text) return res.status(400).json({ detail: 'Event text is required' });
     const ev = { id: uid('ev'), text, created_at: nowSec() };
-    ultronEventQueue.push(ev);
+    const queue = getUserEventQueue(userId);
+    queue.push(ev);
+    if (queue.length > MAX_ULTRON_EVENTS_PER_USER) {
+      queue.splice(0, queue.length - MAX_ULTRON_EVENTS_PER_USER);
+    }
     res.status(201).json(ev);
   });
 
@@ -2616,7 +2951,7 @@ async function startServer() {
     }
 
     if (toolUsed) {
-      recordUltronAction(toolUsed.name, toolUsed.args, toolUsed.result, 'voice');
+      recordUltronAction(toolUsed.name, toolUsed.args, toolUsed.result, 'voice', userId);
     }
 
     if (lastUser && reply) {
@@ -2735,33 +3070,113 @@ async function startServer() {
     workspaceRoot: WORKSPACE_ROOT,
     getUserId,
     auditLogger,
+    memoryStore,
   });
   app.use('/v1/engineering', engineeringRuntime.router);
 
   const cleanupEngineering = () => {
     engineeringRuntime.bridge.close();
+    terminalExecutor.cancelAllForUser();
   };
   process.once('SIGTERM', cleanupEngineering);
   process.once('SIGINT', cleanupEngineering);
 
-  // Lightweight deterministic multi-agent coordinator (Desktop, Vision, Research, Engineering, Security, Memory)
+  // Ultron Real-Time Desktop Intelligence Engine (URDIE: WebRTC signaling, 17-verb protocol, safety interlocks)
+  const urdieRuntime = createUrdieRuntime({
+    getUserId,
+    auditLogger,
+    localAgent: {
+      isConnected: () => companion.isLocalAgentConnected(),
+      executeAction: async (action, mappedCoords) => {
+        // Route approved actions through existing companion local-agent bridge (never bypasses safety/allowlist)
+        const targetLabel =
+          action.verb === 'launch'
+            ? `open ${String(action.parameters.app || action.target)}`
+            : action.verb === 'spotlight'
+              ? 'open activities'
+              : action.verb === 'space_left'
+                ? 'switch to previous workspace'
+                : action.verb === 'space_right'
+                  ? 'switch to next workspace'
+                  : mappedCoords
+                    ? `${action.verb} at ${mappedCoords.physicalX},${mappedCoords.physicalY}`
+                    : `${action.verb} ${action.target}`;
+        const report = await companion.executeVoiceDesktopCommand(targetLabel);
+        return {
+          ok: report.executed,
+          executed: report.executed,
+          simulated: false,
+          backend: 'companion-linux-bridge',
+          detail: report.reply || `${action.verb} dispatched via companion Linux bridge.`,
+        };
+      },
+      notifyStop: async (reason) => {
+        await companion.triggerGlobalStop(reason);
+      },
+    },
+    onEmergencyStop: async (userId, reason) => {
+      uaeEngine.stopAll(userId);
+      terminalExecutor.cancelAllForUser(userId);
+      await companion.triggerGlobalStop(reason);
+    },
+  });
+  app.use('/v1/realtime', urdieRuntime.router);
+
+  // Unified Voice OS API routers (single shared UVIB, UAE, RRS, PRHV instances)
+  app.use('/v1/uae', createUaeRouter({ engine: uaeEngine, registry: toolRegistry, getUserId }));
+  app.use('/v1/reliability', createReliabilityRouter({ reliability: reliabilityEngine, uaeEngine, getUserId }));
+  app.use('/v1/readiness', createReadinessRouter({ readiness: readinessEngine, getUserId }));
+  app.use('/v1/voice', createVoiceBridgeRouter({ bridge: voiceBridge, getUserId }));
+
+  // Lightweight deterministic multi-agent coordinator (Desktop delegates to shared UAE; Vision/Research/Engineering/Security/Memory coordinate read/context steps)
   const orchestrator = new MultiAgentOrchestrator({
     auditLogger,
     handlers: {
       desktop: async (step, ctx) => {
         if (ctx.signal.aborted) return { ok: false, status: 'cancelled', summary: 'Cancelled.' };
-        const report = await companion.executeVoiceDesktopCommand(step.label);
-        return {
-          ok: report.executed,
-          status:
-            report.finalStage === 'permission_required'
-              ? 'blocked'
-              : report.executed
-                ? 'completed'
-                : 'failed',
-          summary: report.reply,
-          data: report,
+        const created = uaeEngine.createTask({
+          userId: ctx.userId,
+          projectId: ctx.projectId,
+          goal: step.label,
+          source: 'api',
+          autoStart: false,
+        });
+        if (!created.ok) {
+          return {
+            ok: false,
+            status: 'failed',
+            summary: created.error || 'Unable to create UAE task for desktop step.',
+            data: created,
+          };
+        }
+        const taskId = created.task.taskId;
+        const onAbort = () => {
+          uaeEngine.stopTask(taskId, ctx.userId);
         };
+        ctx.signal.addEventListener('abort', onAbort, { once: true });
+        try {
+          const finished = await uaeEngine.runTask(taskId, ctx.userId);
+          if (!finished) {
+            return { ok: false, status: 'failed', summary: 'UAE task could not be retrieved.' };
+          }
+          if (ctx.signal.aborted || finished.status === 'cancelled') {
+            return { ok: false, status: 'cancelled', summary: finished.summary || 'Cancelled.', data: finished };
+          }
+          if (finished.status === 'awaiting_approval') {
+            return {
+              ok: false,
+              status: 'blocked',
+              summary: finished.summary || 'Explicit approval required before executing desktop step.',
+              data: finished,
+            };
+          }
+          if (finished.status === 'completed') {
+            return { ok: true, status: 'completed', summary: finished.summary || 'Desktop task completed.', data: finished };
+          }
+          return { ok: false, status: 'failed', summary: finished.summary || 'Desktop task failed.', data: finished };
+        } finally {
+          ctx.signal.removeEventListener('abort', onAbort);
+        }
       },
       vision: async (step, ctx) => {
         if (ctx.signal.aborted) return { ok: false, status: 'cancelled', summary: 'Cancelled.' };
@@ -3096,12 +3511,7 @@ async function startServer() {
     });
   });
 
-  const permissionManager = new PermissionManager();
-
-  const resolveUserId = (req: Request): string => {
-    const authed = req as AuthedRequest;
-    return authed.user?.id || 'local';
-  };
+  const resolveUserId = getUserId;
 
   app.get('/v1/permissions', (req: Request, res: Response) => {
     res.json(permissionManager.getPermissions(resolveUserId(req)));

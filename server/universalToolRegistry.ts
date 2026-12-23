@@ -45,7 +45,24 @@ export interface UniversalToolDescriptor {
   requiresLocalAgent: boolean;
   verificationStrategy: string;
   sourceModule: string;
+  canonicalId?: string;
+  aliases?: string[];
 }
+
+export const TOOL_CANONICAL_ALIASES: Readonly<Record<string, string>> = Object.freeze({
+  launch_app: "open_application",
+  mouse_move: "move_mouse",
+  mouse_click: "click_element",
+  mouse_double_click: "double_click_element",
+  mouse_right_click: "right_click_element",
+  mouse_scroll: "scroll_screen",
+  keyboard_type: "type_text",
+  media_control: "control_media",
+  clipboard_read: "read_clipboard",
+  clipboard_write: "write_clipboard",
+  inspect_accessibility: "inspect_accessibility_tree",
+  run_command: "run_terminal_command",
+});
 
 const INPUT_SCHEMAS: Record<string, Record<string, string>> = {
   open_url: { url: "string (https:// or loopback http://)", service: "string?", query: "string?", autoplay: "boolean?" },
@@ -121,6 +138,7 @@ const READ_ONLY_ALLOWLISTED = new Set<string>([
   "find_recent_documents",
   "read_file",
   "read_clipboard",
+  "clipboard_read",
   "cancel_current_action",
 ]);
 
@@ -301,6 +319,101 @@ const EXTRA_UAE_TOOLS: UniversalToolDescriptor[] = [
     sourceModule: "server/developerMode.ts",
   },
   {
+    id: "eng_analyze_repo",
+    label: "Analyze Repository Intelligence",
+    domain: "engineering",
+    description: "Detect ecosystems, frameworks, entry points, API routes, schemas, dependency graph, and test suites (secrets excluded).",
+    inputSchema: { refresh: "boolean?" },
+    outputSchema: { ecosystems: "string[]", frameworks: "string[]", dependencyGraph: "object" },
+    permissionScope: "fs.search",
+    permissionLevel: 1,
+    riskLevel: "low",
+    executionEnv: "local_node",
+    timeoutMs: 20_000,
+    cancellable: true,
+    reversible: true,
+    mutating: false,
+    requiresLocalAgent: false,
+    verificationStrategy: "verify_structured_output_ok",
+    sourceModule: "server/aeiEngine.ts",
+  },
+  {
+    id: "eng_plan_task",
+    label: "Build Engineering Plan",
+    domain: "engineering",
+    description: "Generate a structured engineering task plan with risk classification, affected files, testing strategy, and rollback plan.",
+    inputSchema: { request: "string", useAi: "boolean?" },
+    outputSchema: { planId: "string", taskType: "string", steps: "array" },
+    permissionScope: "fs.read",
+    permissionLevel: 1,
+    riskLevel: "low",
+    executionEnv: "cloud_or_local",
+    timeoutMs: 20_000,
+    cancellable: true,
+    reversible: true,
+    mutating: false,
+    requiresLocalAgent: false,
+    verificationStrategy: "verify_structured_output_ok",
+    sourceModule: "server/aeiEngine.ts",
+  },
+  {
+    id: "eng_diagnose_failure",
+    label: "Diagnose Build/Test Failure",
+    domain: "engineering",
+    description: "Parse error output, locate file/line, trace dependency chain, and classify confirmed vs probable root cause.",
+    inputSchema: { error: "string", attempt: "number?", maxAttempts: "number?" },
+    outputSchema: { errorCategory: "string", confidence: "string", rootCause: "string" },
+    permissionScope: "fs.read",
+    permissionLevel: 1,
+    riskLevel: "low",
+    executionEnv: "cloud_or_local",
+    timeoutMs: 15_000,
+    cancellable: true,
+    reversible: true,
+    mutating: false,
+    requiresLocalAgent: false,
+    verificationStrategy: "verify_structured_output_ok",
+    sourceModule: "server/aeiEngine.ts",
+  },
+  {
+    id: "eng_select_tests",
+    label: "Select Targeted Test Suites",
+    domain: "engineering",
+    description: "Select relevant unit, integration, typecheck, build, and security checks based on changed files.",
+    inputSchema: { changedFiles: "string[]" },
+    outputSchema: { selectedSuites: "array" },
+    permissionScope: "terminal.dev_read",
+    permissionLevel: 1,
+    riskLevel: "low",
+    executionEnv: "local_node",
+    timeoutMs: 10_000,
+    cancellable: true,
+    reversible: true,
+    mutating: false,
+    requiresLocalAgent: false,
+    verificationStrategy: "verify_structured_entries_returned",
+    sourceModule: "server/aeiEngine.ts",
+  },
+  {
+    id: "eng_security_scan",
+    label: "Static Security & Protected-Path Scan",
+    domain: "engineering",
+    description: "Scan workspace or proposed patch for hardcoded secrets, unsafe sinks, shell=true, and protected path violations.",
+    inputSchema: { planned_edits: "array?" },
+    outputSchema: { findings: "array", summary: "object" },
+    permissionScope: "fs.search",
+    permissionLevel: 1,
+    riskLevel: "low",
+    executionEnv: "local_node",
+    timeoutMs: 20_000,
+    cancellable: true,
+    reversible: true,
+    mutating: false,
+    requiresLocalAgent: false,
+    verificationStrategy: "verify_structured_output_ok",
+    sourceModule: "server/aeiEngine.ts",
+  },
+  {
     id: "memory_search",
     label: "Search User Memory",
     domain: "memory",
@@ -419,6 +532,33 @@ export class UniversalToolRegistry {
         this.entries.set(extra.id, extra);
       }
     }
+
+    // 3. Reconcile backward-compatible aliases with their canonical descriptors
+    const aliasesByCanonical = new Map<string, string[]>();
+    for (const [aliasId, canonicalId] of Object.entries(TOOL_CANONICAL_ALIASES)) {
+      const aliasEntry = this.entries.get(aliasId);
+      const canonicalEntry = this.entries.get(canonicalId);
+      if (!aliasEntry || !canonicalEntry) continue;
+
+      aliasEntry.canonicalId = canonicalId;
+      aliasEntry.domain = canonicalEntry.domain;
+      aliasEntry.permissionScope = canonicalEntry.permissionScope;
+      aliasEntry.permissionLevel = canonicalEntry.permissionLevel;
+      aliasEntry.riskLevel = canonicalEntry.riskLevel;
+      aliasEntry.mutating = canonicalEntry.mutating;
+      aliasEntry.reversible = canonicalEntry.reversible;
+      aliasEntry.verificationStrategy = canonicalEntry.verificationStrategy;
+
+      const list = aliasesByCanonical.get(canonicalId) ?? [];
+      list.push(aliasId);
+      aliasesByCanonical.set(canonicalId, list);
+    }
+    for (const [canonicalId, aliasList] of aliasesByCanonical.entries()) {
+      const canonicalEntry = this.entries.get(canonicalId);
+      if (canonicalEntry) {
+        canonicalEntry.aliases = aliasList.sort();
+      }
+    }
   }
 
   has(toolId: string): boolean {
@@ -427,6 +567,15 @@ export class UniversalToolRegistry {
 
   resolve(toolId: string): UniversalToolDescriptor | null {
     return this.entries.get(toolId) ?? null;
+  }
+
+  resolveCanonical(toolId: string): UniversalToolDescriptor | null {
+    const entry = this.entries.get(toolId);
+    if (!entry) return null;
+    if (entry.canonicalId) {
+      return this.entries.get(entry.canonicalId) ?? entry;
+    }
+    return entry;
   }
 
   list(filter?: { domain?: UniversalToolDomain; level?: PermissionLevel }): UniversalToolDescriptor[] {
@@ -442,14 +591,18 @@ export class UniversalToolRegistry {
   getSummary() {
     const byDomain: Record<string, number> = {};
     const byLevel: Record<string, number> = { level1: 0, level2: 0, level3: 0 };
+    let aliasCount = 0;
     for (const entry of this.entries.values()) {
       byDomain[entry.domain] = (byDomain[entry.domain] ?? 0) + 1;
       if (entry.permissionLevel === 1) byLevel.level1 += 1;
       else if (entry.permissionLevel === 2) byLevel.level2 += 1;
       else byLevel.level3 += 1;
+      if (entry.canonicalId) aliasCount += 1;
     }
     return {
       total: this.entries.size,
+      canonicalCount: this.entries.size - aliasCount,
+      aliasCount,
       byDomain,
       byLevel,
       restrictedScopes: Object.values(PERMISSION_SCOPES)

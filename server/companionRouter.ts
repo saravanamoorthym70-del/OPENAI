@@ -98,6 +98,10 @@ export interface CompanionRuntime {
     hasAccessibility: boolean;
     ocrText: string;
     accessibilitySummary: string;
+    activeWindow?: string;
+    screenWidth?: number;
+    screenHeight?: number;
+    normalizedBounds: { minX: number; minY: number; maxX: number; maxY: number };
   };
   getActiveAiProvider: () => Promise<{
     provider: "gemini" | "nvidia" | "omniroute" | "ollama" | "unconfigured";
@@ -687,11 +691,32 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
       // Synchronize fresh visual context returned by local Linux agent
       if (tool === "capture_screen" && resp.data) {
         sessionManager.setScreenPermission(true);
+        const frameWidth =
+          typeof resp.data.width === "number"
+            ? resp.data.width
+            : typeof resp.data.screen_width === "number"
+              ? resp.data.screen_width
+              : undefined;
+        const frameHeight =
+          typeof resp.data.height === "number"
+            ? resp.data.height
+            : typeof resp.data.screen_height === "number"
+              ? resp.data.screen_height
+              : undefined;
+        const frameActiveWindow =
+          typeof resp.data.active_window === "string"
+            ? resp.data.active_window
+            : typeof resp.data.activeWindow === "string"
+              ? resp.data.activeWindow
+              : undefined;
         sessionManager.visual.ingestFrame({
           imageDataUrl: typeof resp.data.imageDataUrl === "string" ? resp.data.imageDataUrl : undefined,
           frameSha256: typeof resp.data.frame_sha256 === "string" ? resp.data.frame_sha256 : undefined,
           source: "local_agent",
           mode: args.mode === "window" ? "window" : "full",
+          activeWindow: frameActiveWindow,
+          width: frameWidth,
+          height: frameHeight,
         });
       } else if (tool === "read_ocr" && typeof resp.data?.ocrText === "string") {
         sessionManager.visual.updateOcrText(resp.data.ocrText);
@@ -2815,6 +2840,7 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
     const snap = sessionManager.getSessionSnapshot(Boolean(localAgent));
     const ocrText = sessionManager.visual.getOcrText();
     const nodes = sessionManager.visual.getAccessibilityNodes();
+    const meta = sessionManager.visual.getFrameMetadata();
     const accessibilitySummary = nodes
       .slice(0, 40)
       .map((n) => `${n.role}: ${n.name}`)
@@ -2827,6 +2853,10 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
       hasAccessibility: nodes.length > 0,
       ocrText,
       accessibilitySummary,
+      activeWindow: meta.activeWindow ?? undefined,
+      screenWidth: meta.width ?? undefined,
+      screenHeight: meta.height ?? undefined,
+      normalizedBounds: meta.normalizedBounds,
     };
   };
 
@@ -3335,12 +3365,30 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
         visionFetched = true;
         if (typeof visionRes.data.active_window === "string" && visionRes.data.active_window.trim()) {
           activeWindow = visionRes.data.active_window.trim();
+          sessionManager.visual.updateActiveWindow(activeWindow);
         }
         if (typeof visionRes.data.imageDataUrl === "string") {
           capturedImageDataUrl = visionRes.data.imageDataUrl;
-          sessionManager.visual.updateScreenFrame(
-            typeof visionRes.data.frame_sha256 === "string" ? visionRes.data.frame_sha256 : "vision",
-          );
+          const vWidth =
+            typeof visionRes.data.width === "number"
+              ? visionRes.data.width
+              : typeof visionRes.data.screen_width === "number"
+                ? visionRes.data.screen_width
+                : undefined;
+          const vHeight =
+            typeof visionRes.data.height === "number"
+              ? visionRes.data.height
+              : typeof visionRes.data.screen_height === "number"
+                ? visionRes.data.screen_height
+                : undefined;
+          sessionManager.visual.ingestFrame({
+            imageDataUrl: capturedImageDataUrl,
+            frameSha256: typeof visionRes.data.frame_sha256 === "string" ? visionRes.data.frame_sha256 : "vision",
+            source: "local_agent",
+            activeWindow,
+            width: vWidth,
+            height: vHeight,
+          });
         }
         const ocrFromVision =
           typeof visionRes.data.ocr_text === "string"

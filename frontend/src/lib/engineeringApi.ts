@@ -293,7 +293,185 @@ export const engineeringApi = {
     if (!res.ok) throw new Error(`Provider status failed (${res.status})`);
     return (await res.json()) as AiProvidersStatus;
   },
+  getIntelligence: (refresh = false) =>
+    engFetch<{
+      ok: boolean;
+      intelligence: AeiRepositoryIntelligence;
+      protectedPathsPolicy: string;
+    }>(refresh ? '/intelligence?refresh=1' : '/intelligence'),
+  getAgents: () =>
+    engFetch<{
+      ok: boolean;
+      coordinator: string;
+      agents: AeiAgentSpec[];
+    }>('/agents'),
+  buildPlan: (payload: { request: string; refresh?: boolean; useAi?: boolean }) =>
+    engFetch<{ ok: boolean; plan: AeiEngineeringPlan }>('/plan', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  diagnoseFailure: (payload: { error: string; attempt?: number; maxAttempts?: number; useAi?: boolean }) =>
+    engFetch<{ ok: boolean; diagnosis: AeiDebugDiagnosis }>('/debug', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  runTests: (payload: { changedFiles?: string[]; suiteIds?: string[]; timeoutMs?: number }) =>
+    engFetch<{ ok: boolean; summary: AeiTestRunSummary }>('/tests/run', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  cancelSandbox: () =>
+    engFetch<{ ok: boolean; cancelled: boolean }>('/sandbox/cancel', { method: 'POST' }),
+  inspectDiff: () =>
+    engFetch<{
+      ok: boolean;
+      git: { isGitRepo: boolean; diff: string; note?: string };
+      activeDiffPreview: { diffHash: string; combinedDiff: string; affectedPaths: string[] } | null;
+    }>('/sandbox/diff'),
+  scanSecurity: () =>
+    engFetch<{ ok: boolean; report: AeiSecurityScanReport }>('/security/scan', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
 };
+
+export interface AeiAgentSpec {
+  id: string;
+  name: string;
+  role: string;
+  permissionLevel: 1 | 2;
+  capabilities: string[];
+  mutating: boolean;
+}
+
+export interface AeiRepositoryIntelligence {
+  workspaceRoot: string;
+  scannedAt: string;
+  fingerprint: string;
+  totalFiles: number;
+  truncated: boolean;
+  ecosystems: string[];
+  frameworks: string[];
+  languages: Record<string, number>;
+  entryPoints: string[];
+  manifests: Array<{ path: string; ecosystem: string; dependencies: string[]; devDependencies: string[] }>;
+  apiRoutes: Array<{ method: string; path: string; file: string; line: number; framework: string }>;
+  databaseSchemas: Array<{ kind: string; file: string; entities: string[] }>;
+  frontendBackendLinks: Array<{ frontend: string; backend: string; kind: string }>;
+  testFiles: string[];
+  testSuites: Array<{
+    id: string;
+    name: string;
+    category: string;
+    ecosystem: string;
+    command: string[];
+    available: boolean;
+    reason?: string;
+  }>;
+  configEnvVars: string[];
+  dependencyGraph: {
+    nodes: Array<{ id: string; language: string; inDegree: number; outDegree: number; isEntryPoint: boolean; isTest: boolean }>;
+    edges: Array<{ from: string; to: string; specifier: string }>;
+    hubs: Array<{ file: string; inDegree: number }>;
+    circularEdges: Array<{ from: string; to: string }>;
+  };
+  architectureSummary: string;
+  protectedPathsDetected: string[];
+}
+
+export interface AeiEngineeringPlan {
+  planId: string;
+  createdAt: string;
+  objective: string;
+  taskType: string;
+  language: string;
+  providerUsed: string;
+  repositoryFingerprint: string;
+  repositoryAnalysis: string;
+  filesAffected: string[];
+  dependencies: string[];
+  steps: Array<{
+    id: string;
+    agent: string;
+    title: string;
+    description: string;
+    riskLevel: string;
+    requiresApproval: boolean;
+    dependsOn: string[];
+  }>;
+  testingStrategy: string[];
+  securityConsiderations: string[];
+  riskClassification: string;
+  estimatedComplexity: string;
+  rollbackStrategy: string;
+  requiresApproval: boolean;
+}
+
+export interface AeiDebugDiagnosis {
+  id: string;
+  analyzedAt: string;
+  exactError: string;
+  errorCategory: string;
+  targetFile: string | null;
+  line: number | null;
+  column: number | null;
+  dependencyChain: string[];
+  rootCause: string;
+  confidence: 'confirmed' | 'probable';
+  proposedFix: string;
+  verificationSteps: string[];
+  repairBudget: {
+    attempt: number;
+    maxAttempts: number;
+    allowRetry: boolean;
+    reason: string;
+  };
+  providerUsed: string;
+}
+
+export interface AeiTestRunSummary {
+  runId: string;
+  executedAt: string;
+  changedFiles: string[];
+  selectedSuites: string[];
+  results: Array<{
+    suiteId: string;
+    name: string;
+    category: string;
+    command: string[];
+    status: string;
+    exitCode: number | null;
+    executed: number;
+    passed: number;
+    failed: number;
+    skipped: number;
+    durationMs: number;
+    outputExcerpt: string;
+    skipReason?: string;
+  }>;
+  totals: { executed: number; passed: number; failed: number; skipped: number };
+  buildStatus: string;
+  regressionStatus: string;
+  remainingRisks: string[];
+}
+
+export interface AeiSecurityScanReport {
+  scannedAt: string;
+  scope: 'workspace' | 'patch';
+  filesScanned: number;
+  findings: Array<{
+    id: string;
+    severity: string;
+    category: string;
+    file: string | null;
+    line: number | null;
+    message: string;
+    recommendation: string;
+    blocked: boolean;
+  }>;
+  summary: { critical: number; high: number; medium: number; low: number; blocked: number };
+  protectedPathsBlocked: string[];
+}
 
 export interface AiProvidersStatus {
   activeProvider: string;

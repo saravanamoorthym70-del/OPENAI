@@ -132,6 +132,15 @@ export class VisualContextStore {
   private accessibilityNodes: AccessibilityNode[] = [];
   private appSemanticNodes: SemanticElementCandidate[] = [];
   private visionControls: SemanticElementCandidate[] = [];
+  private activeWindow: string | null = null;
+  private frameWidth: number | null = null;
+  private frameHeight: number | null = null;
+  private normalizedBounds: { minX: number; minY: number; maxX: number; maxY: number } = {
+    minX: 0,
+    minY: 0,
+    maxX: 1000,
+    maxY: 1000,
+  };
   public maxAgeMs = DEFAULT_FRAME_MAX_AGE_MS;
 
   ingestFrame(params: {
@@ -143,6 +152,10 @@ export class VisualContextStore {
     accessibilityNodes?: AccessibilityNode[];
     appSemanticNodes?: SemanticElementCandidate[];
     visionControls?: SemanticElementCandidate[];
+    activeWindow?: string | null;
+    width?: number | null;
+    height?: number | null;
+    normalizedBounds?: { minX: number; minY: number; maxX: number; maxY: number } | null;
     now?: number;
   }): { changed: boolean; skipped: boolean; frameHash: string | null; capturedAt: number } {
     const now = params.now ?? Date.now();
@@ -168,6 +181,31 @@ export class VisualContextStore {
     }
     if (params.visionControls) {
       this.visionControls = params.visionControls.slice(0, 40);
+    }
+    if (typeof params.activeWindow === "string" && params.activeWindow.trim()) {
+      this.activeWindow = redactSecrets(params.activeWindow.trim()).slice(0, 240);
+    }
+    if (typeof params.width === "number" && Number.isFinite(params.width) && params.width > 0) {
+      this.frameWidth = Math.round(params.width);
+    }
+    if (typeof params.height === "number" && Number.isFinite(params.height) && params.height > 0) {
+      this.frameHeight = Math.round(params.height);
+    }
+    if (
+      params.normalizedBounds &&
+      Number.isFinite(params.normalizedBounds.minX) &&
+      Number.isFinite(params.normalizedBounds.minY) &&
+      Number.isFinite(params.normalizedBounds.maxX) &&
+      Number.isFinite(params.normalizedBounds.maxY) &&
+      params.normalizedBounds.maxX > params.normalizedBounds.minX &&
+      params.normalizedBounds.maxY > params.normalizedBounds.minY
+    ) {
+      this.normalizedBounds = {
+        minX: params.normalizedBounds.minX,
+        minY: params.normalizedBounds.minY,
+        maxX: params.normalizedBounds.maxX,
+        maxY: params.normalizedBounds.maxY,
+      };
     }
 
     if (isIdentical) {
@@ -227,6 +265,22 @@ export class VisualContextStore {
     return this.visionControls;
   }
 
+  updateActiveWindow(title: string | null): void {
+    this.activeWindow =
+      typeof title === "string" && title.trim()
+        ? redactSecrets(title.trim()).slice(0, 240)
+        : null;
+  }
+
+  getFrameMetadata() {
+    return {
+      activeWindow: this.activeWindow,
+      width: this.frameWidth,
+      height: this.frameHeight,
+      normalizedBounds: { ...this.normalizedBounds },
+    };
+  }
+
   getStats(now = Date.now()) {
     return {
       hasFrame: Boolean(this.frameDataUrl || this.ocrText || this.accessibilityNodes.length > 0),
@@ -237,6 +291,10 @@ export class VisualContextStore {
       frameMaxAgeMs: this.maxAgeMs,
       processedFrames: this.processedFrames,
       skippedIdenticalFrames: this.skippedIdenticalFrames,
+      activeWindow: this.activeWindow,
+      width: this.frameWidth,
+      height: this.frameHeight,
+      normalizedBounds: { ...this.normalizedBounds },
     };
   }
 
@@ -249,6 +307,10 @@ export class VisualContextStore {
     this.accessibilityNodes = [];
     this.appSemanticNodes = [];
     this.visionControls = [];
+    this.activeWindow = null;
+    this.frameWidth = null;
+    this.frameHeight = null;
+    this.normalizedBounds = { minX: 0, minY: 0, maxX: 1000, maxY: 1000 };
   }
 }
 

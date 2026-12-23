@@ -642,7 +642,7 @@ export function classifyTerminalCommand(params: {
     if (readOnlySubs.has(sub)) {
       return {
         level: 1,
-        scope: "terminal.inspect",
+        scope: "terminal.read",
         reason: `Read-only systemctl inspection ("${sub}").`,
         commandBase: base,
         normalizedCwd,
@@ -662,7 +662,7 @@ export function classifyTerminalCommand(params: {
     if (lowerArgs.includes("--user") && ["start", "stop", "restart", "reload"].includes(sub)) {
       return {
         level: 2,
-        scope: "terminal.execute_mutating",
+        scope: "terminal.exec",
         reason: `User-session service mutation ("systemctl --user ${sub}") requires explicit approval.`,
         commandBase: base,
         normalizedCwd,
@@ -771,7 +771,7 @@ export function classifyTerminalCommand(params: {
     }
     return {
       level: 1,
-      scope: "terminal.inspect",
+      scope: "terminal.read",
       reason: "Read-only find inspection.",
       commandBase: base,
       normalizedCwd,
@@ -814,7 +814,7 @@ export function classifyTerminalCommand(params: {
     }
     return {
       level: 2,
-      scope: "terminal.execute_mutating",
+      scope: "terminal.exec",
       reason: "Deleting files via rm requires explicit per-action approval.",
       commandBase: base,
       normalizedCwd,
@@ -844,7 +844,7 @@ export function classifyTerminalCommand(params: {
     }
     return {
       level: 2,
-      scope: "terminal.execute_mutating",
+      scope: "terminal.exec",
       reason: "chmod requires explicit per-action approval.",
       commandBase: base,
       normalizedCwd,
@@ -864,7 +864,7 @@ export function classifyTerminalCommand(params: {
     }
     return {
       level: 2,
-      scope: "terminal.execute_mutating",
+      scope: "terminal.exec",
       reason: `Process signaling (${base}) requires explicit per-action approval.`,
       commandBase: base,
       normalizedCwd,
@@ -898,7 +898,7 @@ export function classifyTerminalCommand(params: {
     }
     return {
       level: 2,
-      scope: "terminal.execute_mutating",
+      scope: "terminal.exec",
       reason: `Filesystem mutation ("${base}") requires explicit per-action approval.`,
       commandBase: base,
       normalizedCwd,
@@ -909,7 +909,7 @@ export function classifyTerminalCommand(params: {
   if (base === "dpkg" && lowerArgs.some((a) => a === "-l" || a === "-s" || a === "--list" || a === "--status")) {
     return {
       level: 1,
-      scope: "terminal.inspect",
+      scope: "terminal.read",
       reason: "Read-only package inspection via dpkg.",
       commandBase: base,
       normalizedCwd,
@@ -918,7 +918,7 @@ export function classifyTerminalCommand(params: {
   if (base === "apt" && lowerArgs[0] === "list") {
     return {
       level: 1,
-      scope: "terminal.inspect",
+      scope: "terminal.read",
       reason: "Read-only package listing via apt list.",
       commandBase: base,
       normalizedCwd,
@@ -927,7 +927,7 @@ export function classifyTerminalCommand(params: {
   if ((base === "snap" || base === "flatpak") && lowerArgs[0] === "list") {
     return {
       level: 1,
-      scope: "terminal.inspect",
+      scope: "terminal.read",
       reason: `Read-only package listing via ${base} list.`,
       commandBase: base,
       normalizedCwd,
@@ -950,7 +950,7 @@ export function classifyTerminalCommand(params: {
     }
     return {
       level: 1,
-      scope: "terminal.inspect",
+      scope: "terminal.read",
       reason: `Safe read-only inspection command ("${base}").`,
       commandBase: base,
       normalizedCwd,
@@ -1019,7 +1019,7 @@ export function classifyTerminalCommand(params: {
     }
     return {
       level: 2,
-      scope: "terminal.execute_mutating",
+      scope: "terminal.exec",
       reason: `Mutating command ("${base}") requires explicit per-action approval.`,
       commandBase: base,
       normalizedCwd,
@@ -1029,7 +1029,7 @@ export function classifyTerminalCommand(params: {
   // Unknown executables fail closed to explicit per-action approval (never autonomous)
   return {
     level: 2,
-    scope: "terminal.execute_mutating",
+    scope: "terminal.exec",
     reason: `Unclassified command "${base}" fails closed and requires explicit per-action approval.`,
     commandBase: base,
     normalizedCwd,

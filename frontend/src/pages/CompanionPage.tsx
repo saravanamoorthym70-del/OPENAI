@@ -63,6 +63,7 @@ import { startSpeechSynthesisKeepAlive } from '../lib/commandPipeline';
 import { computeSafeSpeechRate, isFastSynthVoice } from '../lib/tts';
 import { DesktopSessionBar } from '../components/Companion/DesktopSessionBar';
 import { VisualOverlayPreview } from '../components/Companion/VisualOverlayPreview';
+import { UrdieRealtimePanel } from '../components/Companion/UrdieRealtimePanel';
 import { TaskExecutionPanel } from '../components/Companion/TaskExecutionPanel';
 import { SmartScreenReaderBar } from '../components/Companion/SmartScreenReaderBar';
 import { DesktopBridgePanel } from '../components/Companion/DesktopBridgePanel';
@@ -1323,6 +1324,8 @@ export function CompanionPage() {
             }}
             onSelectControl={handleSelectControl}
           />
+
+          <UrdieRealtimePanel />
 
           <TaskExecutionPanel
             task={liveTask}

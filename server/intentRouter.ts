@@ -205,7 +205,7 @@ function isWebResearchQuery(text: string, lower: string): boolean {
 
 function isDeveloperTaskQuery(text: string, lower: string): string | null {
   // Avoid hijacking pure conceptual questions ("explain machine learning", "why does asyncio raise...")
-  if (/^(?:what\s+is|why\s+does|how\s+does|explain|define|compare)\s+/i.test(lower) && !/\b(?:repo|repository|codebase|workspace|git\s+status|git\s+diff|server\.ts|\.tsx?|\.py|npm\s+run|build\s+error|lint|test\s+suite)\b/i.test(lower)) {
+  if (/^(?:what\s+is|why\s+does|how\s+does|explain|define|compare)\s+/i.test(lower) && !/\b(?:repo|repository|codebase|workspace|project\s+architecture|git\s+status|git\s+diff|server\.ts|\.tsx?|\.py|npm\s+run|build\s+error|lint|test\s+suite)\b/i.test(lower)) {
     return null;
   }
 
@@ -221,16 +221,34 @@ function isDeveloperTaskQuery(text: string, lower: string): string | null {
   if (/\b(?:run|check|verify)\s+(?:the\s+)?(?:build|npm\s+run\s+build|compile)\b/i.test(lower)) {
     return "run_build";
   }
-  if (/\b(?:inspect|read|open|review|analyze|analyse|audit|scan|list)\s+(?:the\s+|my\s+|this\s+)?(?:repo|repository|codebase|project\s+files|workspace|source\s+code|server\.ts|[a-zA-Z0-9_./-]+\.(?:ts|tsx|js|jsx|py|rs|toml|json|md|sh))\b/i.test(lower)) {
+  if (/\b(?:inspect|read|open|review|analyze|analyse|audit|scan|list)\s+(?:the\s+|my\s+|this\s+)?(?:project|repo|repository|codebase|project\s+files|workspace|source\s+code|server\.ts|[a-zA-Z0-9_./-]+\.(?:ts|tsx|js|jsx|py|rs|toml|json|md|sh))\b/i.test(lower)) {
     return "inspect_repo";
   }
-  if (/\b(?:patch|refactor|edit\s+file|update\s+file|fix\s+(?:the\s+)?(?:bug|error|code)\s+in\s+(?:the\s+|my\s+)?(?:repo|codebase|[a-zA-Z0-9_./-]+\.(?:ts|tsx|js|jsx|py|rs)))\b/i.test(lower)) {
+  if (/\b(?:explain|describe|show)\s+(?:the\s+|this\s+|my\s+)?(?:project|repo|repository|codebase)\s+architecture\b/i.test(lower)) {
+    return "inspect_repo";
+  }
+  if (/\b(?:check|scan|audit|find)\s+(?:for\s+)?(?:security\s+)?vulnerabilit(?:y|ies)\b/i.test(lower)) {
+    return "security_scan";
+  }
+  if (/\b(?:write|generate|create|add)\s+(?:unit\s+)?tests?\s+(?:for|to)\b/i.test(lower)) {
+    return "write_tests";
+  }
+  if (/\b(?:build|create|implement|add)\s+(?:a\s+)?(?:rest\s+api|api\s+endpoint|feature)\b/i.test(lower)) {
     return "code_edit";
   }
-  if (/கோட்|ரெப்போ|பில்ட்|டெஸ்ட்/.test(text) && /(சரிபார்|இயக்கு|பார்|படி|பிழை)/.test(text)) {
+  if (/\b(?:find\s+and\s+fix\s+(?:the\s+)?bug|patch|refactor|edit\s+file|update\s+file|fix\s+(?:the\s+)?(?:bug|error|code)\s+in\s+(?:the\s+|my\s+)?(?:repo|project|codebase|[a-zA-Z0-9_./-]+\.(?:ts|tsx|js|jsx|py|rs)))\b/i.test(lower)) {
+    return "code_edit";
+  }
+  if (/project[\s-]*ல.*(?:error|பிழை|fix|சரி)/i.test(text) || /(?:errors?|பிழைகள்?)\s+(?:fix\s+பண்ணு|சரி\s*(?:செய்|பண்ணு))/i.test(text)) {
+    return "code_edit";
+  }
+  if (/(?:code|கோட்|module|மாடியூல்)[\s-]*க்கு.*(?:test|டெஸ்ட்).*(?:எழுது|write)/i.test(text)) {
+    return "write_tests";
+  }
+  if (/கோட்|ரெப்போ|பில்ட்|டெஸ்ட்/.test(text) && /(சரிபார்|இயக்கு|பார்|படி|பிழை|எழுது)/.test(text)) {
     return "inspect_repo";
   }
-  if (/\b(?:repo|codebase|build|test|lint)\s+(?:check\s+pannu|run\s+pannu|paaru|paarunga|status\s+sollu)\b/i.test(lower)) {
+  if (/\b(?:repo|project|codebase|build|test|lint)\s+(?:check\s+pannu|run\s+pannu|paaru|paarunga|status\s+sollu|fix\s+pannu|analyze\s+pannu)\b/i.test(lower)) {
     return "inspect_repo";
   }
   return null;

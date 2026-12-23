@@ -498,4 +498,152 @@ export class PermissionManager {
   getCapabilityRegistry(): readonly CapabilityRegistryEntry[] {
     return TOOL_CAPABILITY_REGISTRY;
   }
+
+  getScopeForTool(tool: string): string | undefined {
+    return TOOL_SCOPE_MAP[tool];
+  }
+
+  checkPermission(params: {
+    userId: string;
+    scope: string;
+    action?: string;
+    detail?: string;
+    explicitApprovalGranted?: boolean;
+  }): {
+    allowed: boolean;
+    decision: "allow" | "require_approval" | "deny";
+    level: 1 | 2 | 3;
+    scope: string;
+    reason: string;
+  } {
+    const scopeDef = PERMISSION_SCOPES[params.scope];
+    if (scopeDef?.level === 3 || params.scope === "system.root_shell" || params.scope.startsWith("restricted.")) {
+      const reason = `LEVEL 3 RESTRICTED: "${params.scope}" is permanently blocked.`;
+      this.record(params.userId, "system", params.action || params.scope, "restricted", "blocked", reason);
+      return { allowed: false, decision: "deny", level: 3, scope: params.scope, reason };
+    }
+    const level: 1 | 2 = scopeDef?.level ?? 2;
+    if (level === 2 && !params.explicitApprovalGranted) {
+      const reason = `Approval required for scope "${params.scope}".`;
+      this.record(params.userId, "system", params.action || params.scope, "confirmation", "confirmation_required", reason);
+      return { allowed: false, decision: "require_approval", level: 2, scope: params.scope, reason };
+    }
+    return {
+      allowed: true,
+      decision: "allow",
+      level,
+      scope: params.scope,
+      reason: scopeDef?.description || `Scope "${params.scope}" permitted.`,
+    };
+  }
+
+  inspect(params: { userId: string; isAdmin?: boolean; includeAll?: boolean; auditLimit?: number }) {
+    const perms = this.getPermissions(params.userId);
+    return {
+      ...perms,
+      audit: perms.audit.slice(0, params.auditLimit ?? 40),
+      scopeDefinitions: PERMISSION_SCOPES,
+    };
+  }
+
+  inspectScope(params: { userId: string; scope: string }) {
+    return {
+      scope: params.scope,
+      definition: PERMISSION_SCOPES[params.scope] ?? null,
+    };
+  }
+
+  grantScope(params: {
+    userId: string;
+    role?: "admin" | "user";
+    scope: string;
+    ttlMs?: number;
+    reason?: string;
+    grantedBy?: string;
+  }): { ok: boolean; status: number; scope?: string; error?: string } {
+    const def = PERMISSION_SCOPES[params.scope];
+    if (def?.level === 3 || params.scope === "system.root_shell") {
+      return { ok: false, status: 403, scope: params.scope, error: "LEVEL 3 restricted scope cannot be granted." };
+    }
+    return { ok: true, status: 200, scope: params.scope };
+  }
+
+  revokeScope(params: { userId: string; scope: string; revokedBy?: string }) {
+    return { ok: true, scope: params.scope };
+  }
+
+  getAuditHistory(params: { userId: string; isAdmin?: boolean; limit?: number }) {
+    const perms = this.getPermissions(params.userId);
+    return perms.audit.slice(0, params.limit ?? 50);
+  }
+
+  buildCapabilityRegistry() {
+    return TOOL_CAPABILITY_REGISTRY;
+  }
 }
+
+export interface PermissionScopeDefinition {
+  scope: string;
+  level: 1 | 2 | 3;
+  description: string;
+}
+
+const LEVEL_TO_NUM: Record<PermissionLevel, 1 | 2 | 3> = {
+  autonomous: 1,
+  confirmation: 2,
+  restricted: 3,
+};
+
+export const PERMISSION_SCOPES: Record<string, PermissionScopeDefinition> = {
+  "desktop.status": { scope: "desktop.status", level: 1, description: "Read desktop status and visible UI state." },
+  "desktop.input": { scope: "desktop.input", level: 1, description: "Send validated mouse/keyboard input." },
+  "desktop.window": { scope: "desktop.window", level: 1, description: "Inspect and focus desktop windows." },
+  "desktop.clipboard": { scope: "desktop.clipboard", level: 1, description: "Read/write plain-text clipboard." },
+  "vision.read": { scope: "vision.read", level: 1, description: "Capture screen frame, OCR, and accessibility tree." },
+  "apps.read": { scope: "apps.read", level: 1, description: "List installed desktop applications." },
+  "apps.launch": { scope: "apps.launch", level: 1, description: "Launch installed desktop applications." },
+  "apps.close": { scope: "apps.close", level: 2, description: "Close a running desktop application." },
+  "browser.open": { scope: "browser.open", level: 1, description: "Open validated http/https URLs." },
+  "filesystem.read": { scope: "filesystem.read", level: 1, description: "Read non-sensitive files inside $HOME." },
+  "filesystem.write": { scope: "filesystem.write", level: 2, description: "Create, copy, move, rename, or delete files." },
+  "terminal.read": { scope: "terminal.read", level: 1, description: "Run safe read-only commands." },
+  "terminal.exec": { scope: "terminal.exec", level: 2, description: "Run validated mutating terminal commands." },
+  "system.read": { scope: "system.read", level: 1, description: "Read system stats, processes, and services." },
+  "system.control": { scope: "system.control", level: 1, description: "Adjust brightness, volume, and media controls." },
+  "system.power": { scope: "system.power", level: 2, description: "Toggle radios, lock screen, or power actions." },
+  "privileged.action": { scope: "privileged.action", level: 2, description: "Mutating or sensitive action requiring approval." },
+  "system.root_shell": { scope: "system.root_shell", level: 3, description: "Unrestricted shell or privileged root access (permanently blocked)." },
+};
+
+export const TOOL_SCOPE_MAP: Record<string, string> = Object.fromEntries(
+  TOOL_CAPABILITY_REGISTRY.map((entry) => {
+    let scopeKey = "privileged.action";
+    if (entry.level === "restricted") {
+      scopeKey = "system.root_shell";
+    } else if (entry.scope === "vision") {
+      scopeKey = "vision.read";
+    } else if (entry.scope === "browser") {
+      scopeKey = "browser.open";
+    } else if (entry.scope === "apps") {
+      scopeKey = entry.tool === "close_app" ? "apps.close" : entry.tool === "get_installed_apps" ? "apps.read" : "apps.launch";
+    } else if (entry.scope === "filesystem") {
+      scopeKey = entry.level === "autonomous" && ["list_directory", "search_files", "find_recent_documents", "read_file", "open_document"].includes(entry.tool)
+        ? "filesystem.read"
+        : "filesystem.write";
+    } else if (entry.scope === "terminal") {
+      scopeKey = entry.level === "autonomous" ? "terminal.read" : "terminal.exec";
+    } else if (entry.scope === "system") {
+      scopeKey = entry.level === "confirmation" ? "system.power" : ["get_system_stats", "get_network_status", "list_processes", "list_services", "get_brightness"].includes(entry.tool) ? "system.read" : "system.control";
+    } else if (entry.scope === "desktop") {
+      scopeKey = entry.level === "confirmation" ? "privileged.action" : entry.tool.includes("clipboard") ? "desktop.clipboard" : entry.tool.includes("window") ? "desktop.window" : entry.tool === "get_desktop_status" ? "desktop.status" : "desktop.input";
+    }
+    if (!PERMISSION_SCOPES[scopeKey]) {
+      PERMISSION_SCOPES[scopeKey] = { scope: scopeKey, level: LEVEL_TO_NUM[entry.level], description: entry.description };
+    }
+    return [entry.tool, scopeKey];
+  }),
+);
+TOOL_SCOPE_MAP.run_command = "terminal.exec";
+TOOL_SCOPE_MAP.install_package = "terminal.exec";
+TOOL_SCOPE_MAP.uninstall_package = "terminal.exec";
+

@@ -26,17 +26,27 @@ import {
   CheckCircle2,
   AlertCircle,
   Download,
+  GitCompareArrows,
+  Bug,
+  Layers,
+  ListChecks,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import {
   engineeringApi,
+  type AeiAgentSpec,
+  type AeiDebugDiagnosis,
+  type AeiEngineeringPlan,
+  type AeiRepositoryIntelligence,
+  type AeiSecurityScanReport,
+  type AeiTestRunSummary,
   type AiProvidersStatus,
   type EngineeringHistoryItem,
   type EngineeringMemoryEntry,
   type EngineeringTaskState,
 } from '../lib/engineeringApi';
 
-type TabKey = 'plan' | 'files' | 'commands' | 'repairs' | 'deliverables' | 'memory';
+type TabKey = 'plan' | 'intelligence' | 'files' | 'commands' | 'repairs' | 'deliverables' | 'memory';
 
 const STAGE_LABELS: Record<string, string> = {
   user_request: 'User Request',
@@ -104,6 +114,16 @@ export function EngineeringPage() {
   const [newMemKind, setNewMemKind] = useState<EngineeringMemoryEntry['kind']>('decision');
   const [newMemTitle, setNewMemTitle] = useState('');
   const [newMemContent, setNewMemContent] = useState('');
+
+  // AEI Intelligence state (live backend data only)
+  const [intelligence, setIntelligence] = useState<AeiRepositoryIntelligence | null>(null);
+  const [aeiAgents, setAeiAgents] = useState<AeiAgentSpec[]>([]);
+  const [aeiPlan, setAeiPlan] = useState<AeiEngineeringPlan | null>(null);
+  const [debugInput, setDebugInput] = useState('');
+  const [debugDiagnosis, setDebugDiagnosis] = useState<AeiDebugDiagnosis | null>(null);
+  const [sandboxTestRun, setSandboxTestRun] = useState<AeiTestRunSummary | null>(null);
+  const [securityReport, setSecurityReport] = useState<AeiSecurityScanReport | null>(null);
+  const [diffSnapshot, setDiffSnapshot] = useState<{ isGitRepo: boolean; diff: string; note?: string; activePreview?: string } | null>(null);
 
   const refreshAll = useCallback(async () => {
     try {
@@ -287,12 +307,118 @@ export function EngineeringPage() {
     }
   };
 
+  const handleAnalyzeRepo = async (refresh = true) => {
+    setBusyAction('analyze');
+    try {
+      const [intelRes, agentsRes] = await Promise.all([
+        engineeringApi.getIntelligence(refresh),
+        engineeringApi.getAgents(),
+      ]);
+      setIntelligence(intelRes.intelligence);
+      setAeiAgents(agentsRes.agents);
+      setActiveTab('intelligence');
+      toast.success(`Analyzed ${intelRes.intelligence.totalFiles} files (${intelRes.intelligence.ecosystems.join(', ') || 'workspace'}).`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Repository analysis failed.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleBuildPlan = async () => {
+    if (!requestText.trim()) {
+      toast.error('Enter an engineering objective first.');
+      return;
+    }
+    setBusyAction('plan');
+    try {
+      const res = await engineeringApi.buildPlan({ request: requestText.trim(), useAi: true });
+      setAeiPlan(res.plan);
+      setActiveTab('plan');
+      toast.success(`Generated ${res.plan.taskType} plan (${res.plan.riskClassification} risk).`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to build plan.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleInspectDiff = async () => {
+    setBusyAction('diff');
+    try {
+      const res = await engineeringApi.inspectDiff();
+      setDiffSnapshot({
+        isGitRepo: res.git.isGitRepo,
+        diff: res.git.diff,
+        note: res.git.note,
+        activePreview: res.activeDiffPreview?.combinedDiff,
+      });
+      setActiveTab('files');
+      toast.info(res.git.isGitRepo ? 'Loaded live git diff.' : 'Workspace diff inspected.');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to inspect diff.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRunSandboxTests = async () => {
+    setBusyAction('tests');
+    try {
+      const changedFiles = (state?.modified_files || []).map((m) => m.path);
+      const res = await engineeringApi.runTests({ changedFiles });
+      setSandboxTestRun(res.summary);
+      setActiveTab('commands');
+      toast.success(`Tests finished: ${res.summary.totals.passed} passed, ${res.summary.totals.failed} failed, ${res.summary.totals.skipped} skipped.`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Sandbox test execution failed.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSecurityScan = async () => {
+    setBusyAction('secscan');
+    try {
+      const res = await engineeringApi.scanSecurity();
+      setSecurityReport(res.report);
+      setActiveTab('repairs');
+      toast.success(`Security scan complete: ${res.report.filesScanned} files scanned, ${res.report.findings.length} finding(s).`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Security scan failed.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDiagnoseError = async () => {
+    if (!debugInput.trim()) {
+      toast.error('Paste an error or build/test output to diagnose.');
+      return;
+    }
+    setBusyAction('debug');
+    try {
+      const res = await engineeringApi.diagnoseFailure({
+        error: debugInput.trim(),
+        attempt: (state?.retry_count ?? 0) + 1,
+        maxAttempts: state?.max_retries ?? 3,
+      });
+      setDebugDiagnosis(res.diagnosis);
+      toast.success(`Diagnosis (${res.diagnosis.confidence}): ${res.diagnosis.errorCategory}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failure diagnosis failed.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const stageOrder = state?.stage_order?.length
     ? state.stage_order
     : Object.keys(STAGE_LABELS);
 
   const tabs: Array<{ key: TabKey; label: string; count?: number }> = [
-    { key: 'plan', label: 'Plan & Checkpoints', count: state?.plan.length ?? 0 },
+    { key: 'plan', label: 'Plan & Checkpoints', count: (state?.plan.length ?? 0) + (aeiPlan ? aeiPlan.steps.length : 0) },
+    { key: 'intelligence', label: 'Repo Intelligence', count: intelligence?.totalFiles ?? 0 },
     {
       key: 'files',
       label: 'Files & Diffs',
@@ -301,12 +427,12 @@ export function EngineeringPage() {
     {
       key: 'commands',
       label: 'Commands & Tests',
-      count: (state?.commands_executed.length ?? 0) + (state?.test_results.length ?? 0),
+      count: (state?.commands_executed.length ?? 0) + (state?.test_results.length ?? 0) + (sandboxTestRun?.results.length ?? 0),
     },
     {
       key: 'repairs',
       label: 'Repairs & Security',
-      count: (state?.repair_attempts.length ?? 0) + (state?.security_findings.length ?? 0),
+      count: (state?.repair_attempts.length ?? 0) + (state?.security_findings.length ?? 0) + (securityReport?.findings.length ?? 0),
     },
     {
       key: 'deliverables',
@@ -531,6 +657,76 @@ export function EngineeringPage() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleBuildPlan}
+                disabled={busyAction !== null}
+                className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-md cursor-pointer whitespace-nowrap disabled:opacity-45"
+                style={{
+                  background: 'var(--color-accent-subtle)',
+                  color: 'var(--color-accent)',
+                  border: '1px solid var(--color-accent)',
+                }}
+              >
+                <ListChecks size={13} />
+                Plan Task
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleAnalyzeRepo(true)}
+                disabled={busyAction !== null}
+                className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-md cursor-pointer whitespace-nowrap disabled:opacity-45"
+                style={{
+                  background: 'var(--color-bg-secondary)',
+                  color: 'var(--color-text)',
+                  border: '1px solid var(--color-border)',
+                }}
+              >
+                <Layers size={13} />
+                Analyze Repo
+              </button>
+              <button
+                type="button"
+                onClick={handleInspectDiff}
+                disabled={busyAction !== null}
+                className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-md cursor-pointer whitespace-nowrap disabled:opacity-45"
+                style={{
+                  background: 'var(--color-bg-secondary)',
+                  color: 'var(--color-text)',
+                  border: '1px solid var(--color-border)',
+                }}
+              >
+                <GitCompareArrows size={13} />
+                Inspect Diff
+              </button>
+              <button
+                type="button"
+                onClick={handleRunSandboxTests}
+                disabled={busyAction !== null}
+                className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-md cursor-pointer whitespace-nowrap disabled:opacity-45"
+                style={{
+                  background: 'var(--color-bg-secondary)',
+                  color: 'var(--color-text)',
+                  border: '1px solid var(--color-border)',
+                }}
+              >
+                <Terminal size={13} />
+                Run Tests
+              </button>
+              <button
+                type="button"
+                onClick={handleSecurityScan}
+                disabled={busyAction !== null}
+                className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-md cursor-pointer whitespace-nowrap disabled:opacity-45"
+                style={{
+                  background: 'var(--color-bg-secondary)',
+                  color: 'var(--color-text)',
+                  border: '1px solid var(--color-border)',
+                }}
+              >
+                <ShieldCheck size={13} />
+                Security Scan
+              </button>
               {QUICK_PROMPTS.map((preset, idx) => (
                 <button
                   key={idx}
@@ -1094,6 +1290,42 @@ export function EngineeringPage() {
                   </div>
                 )}
 
+                {aeiPlan && (
+                  <div
+                    className="rounded-md p-3.5 space-y-2.5 text-xs"
+                    style={{
+                      background: 'var(--color-bg-secondary)',
+                      border: '1px solid var(--color-accent)',
+                    }}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="font-semibold" style={{ color: 'var(--color-text)' }}>
+                        AEI Structured Plan · {aeiPlan.taskType.replace(/_/g, ' ')}
+                      </div>
+                      <div className="font-mono text-[11px]" style={{ color: 'var(--color-accent)' }}>
+                        {aeiPlan.riskClassification.toUpperCase()} RISK · {aeiPlan.estimatedComplexity.toUpperCase()} · {aeiPlan.providerUsed}
+                      </div>
+                    </div>
+                    <div style={{ color: 'var(--color-text-secondary)' }}>{aeiPlan.repositoryAnalysis}</div>
+                    <div className="font-mono text-[11px]" style={{ color: 'var(--color-text)' }}>
+                      Files affected: {aeiPlan.filesAffected.join(', ') || 'None identified'}
+                    </div>
+                    <div className="space-y-1">
+                      {aeiPlan.steps.map((s) => (
+                        <div key={s.id} className="flex items-center justify-between gap-2 py-1 border-b" style={{ borderColor: 'var(--color-border-subtle)' }}>
+                          <span style={{ color: 'var(--color-text)' }}>{s.title}</span>
+                          <span className="font-mono text-[10px]" style={{ color: s.requiresApproval ? 'var(--color-warning)' : 'var(--color-text-secondary)' }}>
+                            {s.agent}{s.requiresApproval ? ' · APPROVAL REQUIRED' : ''}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
+                      Rollback: {aeiPlan.rollbackStrategy}
+                    </div>
+                  </div>
+                )}
+
                 {state?.plan.length ? (
                   <div className="overflow-x-auto">
                     <table className="w-full text-xs border-collapse">
@@ -1142,12 +1374,108 @@ export function EngineeringPage() {
                   </div>
                 ) : (
                   <div className="text-xs py-6 text-center" style={{ color: 'var(--color-text-secondary)' }}>
-                    No engineering plan active yet. Enter an objective above and click Start Task.
+                    No engineering plan active yet. Click Plan Task to preview a structured plan or Start Task to execute.
+                  </div>
+                )}
+              </div>
+            ) : activeTab === 'intelligence' ? (
+              <div className="space-y-4 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-semibold" style={{ color: 'var(--color-text)' }}>
+                    Multi-Ecosystem Repository Intelligence
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleAnalyzeRepo(true)}
+                    disabled={busyAction !== null}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md cursor-pointer"
+                    style={{
+                      background: 'var(--color-accent)',
+                      color: 'var(--color-on-accent)',
+                    }}
+                  >
+                    <RefreshCw size={12} />
+                    Refresh Scan
+                  </button>
+                </div>
+
+                {intelligence ? (
+                  <>
+                    <div className="p-3 rounded-md space-y-1.5" style={{ background: 'var(--color-bg-secondary)', border: '1px solid var(--color-border)' }}>
+                      <div style={{ color: 'var(--color-text)' }}>{intelligence.architectureSummary}</div>
+                      <div className="font-mono text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
+                        Fingerprint: {intelligence.fingerprint} · Ecosystems: {intelligence.ecosystems.join(', ') || 'none'} · Frameworks: {intelligence.frameworks.join(', ') || 'none'}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <div className="p-3 rounded-md space-y-1.5" style={{ background: 'var(--color-bg-secondary)', border: '1px solid var(--color-border)' }}>
+                        <div className="font-semibold" style={{ color: 'var(--color-text)' }}>Dependency Graph Hubs ({intelligence.dependencyGraph.nodes.length} nodes / {intelligence.dependencyGraph.edges.length} edges)</div>
+                        {intelligence.dependencyGraph.hubs.slice(0, 6).map((h) => (
+                          <div key={h.file} className="flex justify-between font-mono text-[11px]">
+                            <span className="truncate pr-2" style={{ color: 'var(--color-text)' }}>{h.file}</span>
+                            <span style={{ color: 'var(--color-text-secondary)' }}>{h.inDegree} refs</span>
+                          </div>
+                        ))}
+                        {intelligence.dependencyGraph.circularEdges.length > 0 && (
+                          <div className="text-[11px]" style={{ color: 'var(--color-warning)' }}>
+                            Circular edges detected: {intelligence.dependencyGraph.circularEdges.length}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="p-3 rounded-md space-y-1.5" style={{ background: 'var(--color-bg-secondary)', border: '1px solid var(--color-border)' }}>
+                        <div className="font-semibold" style={{ color: 'var(--color-text)' }}>API Routes ({intelligence.apiRoutes.length}) & Schemas ({intelligence.databaseSchemas.length})</div>
+                        {intelligence.apiRoutes.slice(0, 6).map((r, i) => (
+                          <div key={`${r.file}-${r.line}-${i}`} className="font-mono text-[11px] truncate" style={{ color: 'var(--color-text-secondary)' }}>
+                            {r.method} {r.path} ({r.file}:{r.line})
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="p-3 rounded-md space-y-1.5" style={{ background: 'var(--color-bg-secondary)', border: '1px solid var(--color-border)' }}>
+                      <div className="font-semibold" style={{ color: 'var(--color-text)' }}>
+                        Required Config Variables (names only — zero values exposed): {intelligence.configEnvVars.length}
+                      </div>
+                      <div className="font-mono text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
+                        {intelligence.configEnvVars.slice(0, 30).join(', ') || 'None detected'}
+                      </div>
+                    </div>
+
+                    {aeiAgents.length > 0 && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                        {aeiAgents.map((agent) => (
+                          <div key={agent.id} className="p-2.5 rounded-md space-y-1" style={{ background: 'var(--color-bg-secondary)', border: '1px solid var(--color-border)' }}>
+                            <div className="font-semibold" style={{ color: 'var(--color-text)' }}>{agent.name}</div>
+                            <div className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>{agent.role}</div>
+                            <div className="font-mono text-[10px]" style={{ color: 'var(--color-accent)' }}>
+                              L{agent.permissionLevel} · {agent.mutating ? 'APPROVAL REQUIRED' : 'READ-ONLY'}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="py-6 text-center" style={{ color: 'var(--color-text-secondary)' }}>
+                    Click Analyze Repo to inspect languages, frameworks, entry points, API routes, dependency graph, and test suites.
                   </div>
                 )}
               </div>
             ) : activeTab === 'files' ? (
               <div className="space-y-5">
+                {diffSnapshot && (
+                  <div className="rounded-md p-3 space-y-2 text-xs" style={{ background: 'var(--color-bg-secondary)', border: '1px solid var(--color-border)' }}>
+                    <div className="font-semibold" style={{ color: 'var(--color-text)' }}>
+                      Live Diff Inspection ({diffSnapshot.isGitRepo ? 'git diff' : 'patch preview'})
+                    </div>
+                    {diffSnapshot.note && <div style={{ color: 'var(--color-text-secondary)' }}>{diffSnapshot.note}</div>}
+                    <pre className="text-[11px] font-mono p-2.5 rounded overflow-x-auto max-h-56" style={{ background: 'var(--color-code-bg)', color: 'var(--color-text)' }}>
+                      {diffSnapshot.activePreview || diffSnapshot.diff || 'No uncommitted diff changes.'}
+                    </pre>
+                  </div>
+                )}
                 {/* Modified Files with Unified Diff Preview */}
                 <div>
                   <div className="flex items-center gap-2 text-xs font-semibold mb-2" style={{ color: 'var(--color-text)' }}>
@@ -1263,6 +1591,26 @@ export function EngineeringPage() {
               </div>
             ) : activeTab === 'commands' ? (
               <div className="space-y-5">
+                {sandboxTestRun && (
+                  <div className="rounded-md p-3 space-y-2 text-xs" style={{ background: 'var(--color-bg-secondary)', border: '1px solid var(--color-border)' }}>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold" style={{ color: 'var(--color-text)' }}>
+                        Sandbox Test Execution ({sandboxTestRun.runId})
+                      </span>
+                      <span className="font-mono text-[11px]" style={{ color: sandboxTestRun.totals.failed > 0 ? 'var(--color-error)' : 'var(--color-success)' }}>
+                        passed={sandboxTestRun.totals.passed} · failed={sandboxTestRun.totals.failed} · skipped={sandboxTestRun.totals.skipped} · build={sandboxTestRun.buildStatus} · regression={sandboxTestRun.regressionStatus}
+                      </span>
+                    </div>
+                    {sandboxTestRun.results.map((r) => (
+                      <div key={r.suiteId} className="flex flex-wrap items-center justify-between gap-2 py-1 border-t font-mono text-[11px]" style={{ borderColor: 'var(--color-border-subtle)' }}>
+                        <span style={{ color: 'var(--color-text)' }}>{r.name}</span>
+                        <span style={{ color: statusColor(r.status) }}>
+                          {r.status.toUpperCase()} ({r.durationMs} ms){r.skipReason ? ` — ${r.skipReason}` : ''}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
                 {/* Test Results */}
                 <div>
                   <div className="text-xs font-semibold mb-2" style={{ color: 'var(--color-text)' }}>
@@ -1361,6 +1709,58 @@ export function EngineeringPage() {
               </div>
             ) : activeTab === 'repairs' ? (
               <div className="space-y-5">
+                {/* Intelligent Debugging Panel */}
+                <div className="rounded-md p-3 space-y-2.5 text-xs" style={{ background: 'var(--color-bg-secondary)', border: '1px solid var(--color-border)' }}>
+                  <div className="flex items-center gap-2 font-semibold" style={{ color: 'var(--color-text)' }}>
+                    <Bug size={14} />
+                    Intelligent Failure Diagnosis (Bounded Repair)
+                  </div>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="text"
+                      value={debugInput}
+                      onChange={(e) => setDebugInput(e.target.value)}
+                      placeholder="Paste compiler/test error output to trace root cause..."
+                      className="flex-1 rounded-md px-2.5 py-1.5 text-xs outline-none font-mono"
+                      style={{
+                        background: 'var(--color-input-bg)',
+                        border: '1px solid var(--color-input-border)',
+                        color: 'var(--color-text)',
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={handleDiagnoseError}
+                      disabled={busyAction !== null}
+                      className="px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer shrink-0"
+                      style={{ background: 'var(--color-accent)', color: 'var(--color-on-accent)' }}
+                    >
+                      Diagnose Error
+                    </button>
+                  </div>
+                  {debugDiagnosis && (
+                    <div className="p-2.5 rounded space-y-1 font-mono text-[11px]" style={{ background: 'var(--color-code-bg)', color: 'var(--color-text)' }}>
+                      <div>[{debugDiagnosis.confidence.toUpperCase()}] {debugDiagnosis.errorCategory}{debugDiagnosis.targetFile ? ` · ${debugDiagnosis.targetFile}${debugDiagnosis.line ? `:${debugDiagnosis.line}` : ''}` : ''}</div>
+                      <div style={{ color: 'var(--color-text-secondary)' }}>Cause: {debugDiagnosis.rootCause}</div>
+                      <div>Proposed fix: {debugDiagnosis.proposedFix}</div>
+                      <div style={{ color: 'var(--color-text-secondary)' }}>Budget: {debugDiagnosis.repairBudget.reason}</div>
+                    </div>
+                  )}
+                </div>
+
+                {securityReport && (
+                  <div className="rounded-md p-3 space-y-1.5 text-xs" style={{ background: 'var(--color-bg-secondary)', border: '1px solid var(--color-border)' }}>
+                    <div className="font-semibold" style={{ color: 'var(--color-text)' }}>
+                      Static Security Scan ({securityReport.filesScanned} files) — critical={securityReport.summary.critical}, high={securityReport.summary.high}, medium={securityReport.summary.medium}, blocked={securityReport.summary.blocked}
+                    </div>
+                    {securityReport.findings.slice(0, 10).map((f) => (
+                      <div key={f.id} className="font-mono text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
+                        [{f.severity.toUpperCase()}] {f.category} {f.file || ''}{f.line ? `:${f.line}` : ''} — {f.message}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
                 {/* Repair Attempts */}
                 <div>
                   <div className="flex items-center gap-2 text-xs font-semibold mb-2" style={{ color: 'var(--color-text)' }}>
