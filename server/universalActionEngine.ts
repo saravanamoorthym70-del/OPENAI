@@ -123,6 +123,49 @@ export interface UaeTaskStep {
   checkpoint?: UaeCheckpoint;
 }
 
+export type UaePacingMode = "deliberate" | "balanced" | "high_speed";
+
+export interface UaeToolActionEvent {
+  userId: string;
+  taskId: string;
+  stepId: string;
+  toolId: string;
+  scope: string;
+  riskLevel: PermissionLevel;
+  outcome: "completed" | "failed" | "blocked" | "awaiting_approval" | "cancelled";
+  durationMs: number;
+  detail: string;
+  ts: number;
+}
+
+export interface UaeVisualOverlayTargetBox {
+  stepId: string;
+  toolId: string;
+  label: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  requiresConfirmation: boolean;
+  status: UaeStepStatus;
+}
+
+export interface UaeVisualOverlayPayload {
+  activeWindow: string | null;
+  screenResolution: { width: number; height: number } | null;
+  normalizedBounds: NormalizedCoordBounds;
+  targetBoxes: UaeVisualOverlayTargetBox[];
+  highlightLabels: string[];
+  pendingConfirmations: Array<{
+    approvalId: string;
+    stepId: string;
+    toolId: string;
+    scope: string;
+    reason: string;
+    actionHash: string;
+  }>;
+}
+
 export interface UaeTaskRecord {
   taskId: string;
   userId: string;
@@ -130,12 +173,14 @@ export interface UaeTaskRecord {
   goal: string;
   language: DetectedLanguage;
   source: "text" | "voice" | "api";
+  pacingMode: UaePacingMode;
   status: UaeTaskStatus;
   progress: number;
   currentStepId: string | null;
   activeToolId: string | null;
   steps: UaeTaskStep[];
   pendingApprovals: UaeApprovalRecord[];
+  needs_confirmation: boolean;
   checkpoints: UaeCheckpoint[];
   visualObservations: string[];
   errors: string[];
@@ -174,10 +219,15 @@ export interface UaeVisualObservation {
 export interface UserTaskContext {
   userId: string;
   activeTaskId: string | null;
+  pacingMode: UaePacingMode;
   previousStep: { taskId: string; stepId: string; toolId: string; label: string } | null;
   currentApp: string | null;
+  visitedApps: string[];
+  crossAppMemory: Array<{ app: string; stepId: string; summary: string; ts: number }>;
   screenResolution?: { width: number; height: number } | null;
   normalizedBounds?: NormalizedCoordBounds;
+  clipboardPreview?: string | null;
+  clipboardUpdatedAt?: number | null;
   relevantFiles: string[];
   lastVerifiedResult: { toolId: string; summary: string; ts: number } | null;
   pendingApprovalCount: number;
@@ -194,6 +244,8 @@ export interface UaeEngineDeps {
   terminalExecutor: TerminalExecutor;
   memoryStore?: PersistentMemoryStore;
   auditLogger?: Pick<AuditLogger, "record">;
+  onToolAction?: (event: UaeToolActionEvent) => void;
+  onClipboardSync?: (text: string | null) => void;
   executeDesktopTool?: (
     tool: string,
     args: Record<string, unknown>,
@@ -202,6 +254,7 @@ export interface UaeEngineDeps {
   getVisualObservation?: (userId: string) => UaeVisualObservation | null;
   runWebResearch?: (query: string, language: DetectedLanguage, signal: AbortSignal) => Promise<{ ok: boolean; answer: string; source: string }>;
   maxReadOnlyRetries?: number;
+  retryBackoffMs?: number;
   transcriptDedupWindowMs?: number;
   approvalTtlMs?: number;
   maxTasksPerUser?: number;
@@ -285,6 +338,26 @@ export function detectVoiceFollowUp(rawText: string): FollowUpAction {
   return null;
 }
 
+export function normalizeUaePacingMode(raw: unknown): UaePacingMode {
+  if (raw === "deliberate" || raw === "high_speed" || raw === "balanced") return raw;
+  return "balanced";
+}
+
+export function parseUaePacingCommand(rawText: string): UaePacingMode | null {
+  const lower = String(rawText || "").trim().toLowerCase();
+  if (!lower) return null;
+  if (/\b(?:switch|set|change|enable|use)\b.*\bdeliberate(?:\s+(?:mode|pacing))?\b|^deliberate\s+mode$/i.test(lower)) {
+    return "deliberate";
+  }
+  if (/\b(?:switch|set|change|enable|use)\b.*\b(?:high[\s_-]?speed|fast)(?:\s+(?:mode|pacing))?\b|^high[\s_-]?speed\s+mode$/i.test(lower)) {
+    return "high_speed";
+  }
+  if (/\b(?:switch|set|change|enable|use)\b.*\bbalanced(?:\s+(?:mode|pacing))?\b|^balanced\s+mode$/i.test(lower)) {
+    return "balanced";
+  }
+  return null;
+}
+
 export class UniversalActionEngine {
   private readonly deps: UaeEngineDeps;
   private readonly tasks = new Map<string, UaeTaskRecord>();
@@ -292,16 +365,48 @@ export class UniversalActionEngine {
   private readonly contexts = new Map<string, UserTaskContext>();
   private readonly recentTranscripts = new Map<string, { text: string; ts: number; taskId?: string }>();
   private readonly maxReadOnlyRetries: number;
+  private readonly retryBackoffMs: number;
   private readonly transcriptDedupWindowMs: number;
   private readonly approvalTtlMs: number;
   private readonly maxTasksPerUser: number;
+  private toolActionListener?: (event: UaeToolActionEvent) => void;
 
   constructor(deps: UaeEngineDeps) {
     this.deps = deps;
-    this.maxReadOnlyRetries = Math.max(0, Math.min(3, deps.maxReadOnlyRetries ?? 1));
+    // Bounded closed-loop retry: up to 2 retries = 3 total attempts max
+    this.maxReadOnlyRetries = Math.max(0, Math.min(2, deps.maxReadOnlyRetries ?? 2));
+    this.retryBackoffMs = Math.max(0, Math.min(500, deps.retryBackoffMs ?? 15));
     this.transcriptDedupWindowMs = Math.max(500, Math.min(30_000, deps.transcriptDedupWindowMs ?? 4_000));
     this.approvalTtlMs = Math.max(30_000, Math.min(30 * 60_000, deps.approvalTtlMs ?? 5 * 60_000));
     this.maxTasksPerUser = Math.max(10, Math.min(200, deps.maxTasksPerUser ?? 50));
+    this.toolActionListener = deps.onToolAction;
+  }
+
+  setToolActionListener(listener: (event: UaeToolActionEvent) => void): void {
+    this.toolActionListener = listener;
+  }
+
+  private emitToolAction(event: UaeToolActionEvent): void {
+    try {
+      this.toolActionListener?.({
+        ...event,
+        detail: redactSecrets(event.detail).slice(0, 260),
+      });
+    } catch {
+      // Never fail execution due to audit hook
+    }
+  }
+
+  getPacingMode(userId: string): UaePacingMode {
+    return this.getContext(userId).pacingMode;
+  }
+
+  setPacingMode(userId: string, mode: UaePacingMode): UserTaskContext {
+    const cleanMode = normalizeUaePacingMode(mode);
+    this.mutateContext(userId, (ctx) => {
+      ctx.pacingMode = cleanMode;
+    });
+    return this.getContext(userId);
   }
 
   // -------------------------------------------------------------------------
@@ -314,10 +419,15 @@ export class UniversalActionEngine {
       ctx = {
         userId,
         activeTaskId: null,
+        pacingMode: "balanced",
         previousStep: null,
         currentApp: null,
+        visitedApps: [],
+        crossAppMemory: [],
         screenResolution: null,
         normalizedBounds: { ...DEFAULT_NORMALIZED_BOUNDS },
+        clipboardPreview: null,
+        clipboardUpdatedAt: null,
         relevantFiles: [],
         lastVerifiedResult: null,
         pendingApprovalCount: 0,
@@ -334,15 +444,28 @@ export class UniversalActionEngine {
       pending += t.pendingApprovals.filter((a) => a.status === "pending").length;
     }
     ctx.pendingApprovalCount = pending;
-    return { ...ctx, relevantFiles: [...ctx.relevantFiles], failedOperations: [...ctx.failedOperations] };
+    return {
+      ...ctx,
+      visitedApps: [...ctx.visitedApps],
+      crossAppMemory: [...ctx.crossAppMemory],
+      relevantFiles: [...ctx.relevantFiles],
+      failedOperations: [...ctx.failedOperations],
+    };
   }
 
   private mutateContext(userId: string, updater: (ctx: UserTaskContext) => void): void {
     const existing = this.contexts.get(userId) ?? {
       userId,
       activeTaskId: null,
+      pacingMode: "balanced" as UaePacingMode,
       previousStep: null,
       currentApp: null,
+      visitedApps: [],
+      crossAppMemory: [],
+      screenResolution: null,
+      normalizedBounds: { ...DEFAULT_NORMALIZED_BOUNDS },
+      clipboardPreview: null,
+      clipboardUpdatedAt: null,
       relevantFiles: [],
       lastVerifiedResult: null,
       pendingApprovalCount: 0,
@@ -353,6 +476,88 @@ export class UniversalActionEngine {
     updater(existing);
     existing.updatedAt = Date.now();
     this.contexts.set(userId, existing);
+  }
+
+  getUserOverlay(userId: string): UaeVisualOverlayPayload {
+    const ctx = this.getContext(userId);
+    const activeTask = ctx.activeTaskId ? this.getTask(ctx.activeTaskId, userId) : null;
+    if (activeTask) {
+      return this.buildOverlayForTask(activeTask, ctx);
+    }
+    const preObs = this.deps.getVisualObservation?.(userId);
+    return {
+      activeWindow: preObs?.activeWindow || ctx.currentApp || null,
+      screenResolution:
+        preObs?.screenWidth && preObs?.screenHeight
+          ? { width: Math.round(preObs.screenWidth), height: Math.round(preObs.screenHeight) }
+          : ctx.screenResolution ?? null,
+      normalizedBounds: { ...(preObs?.normalizedBounds ?? ctx.normalizedBounds ?? DEFAULT_NORMALIZED_BOUNDS) },
+      targetBoxes: [],
+      highlightLabels: preObs?.activeWindow ? [preObs.activeWindow] : ctx.currentApp ? [ctx.currentApp] : [],
+      pendingConfirmations: [],
+    };
+  }
+
+  getTaskOverlay(taskId: string, userId: string): UaeVisualOverlayPayload | null {
+    const task = this.getTask(taskId, userId);
+    if (!task) return null;
+    const ctx = this.getContext(userId);
+    return this.buildOverlayForTask(task, ctx);
+  }
+
+  private buildOverlayForTask(task: UaeTaskRecord, ctx: UserTaskContext): UaeVisualOverlayPayload {
+    const preObs = this.deps.getVisualObservation?.(task.userId);
+    const bounds = { ...(preObs?.normalizedBounds ?? ctx.normalizedBounds ?? DEFAULT_NORMALIZED_BOUNDS) };
+    const screenResolution =
+      preObs?.screenWidth && preObs?.screenHeight
+        ? { width: Math.round(preObs.screenWidth), height: Math.round(preObs.screenHeight) }
+        : ctx.screenResolution ?? null;
+    const targetBoxes: UaeVisualOverlayTargetBox[] = [];
+    for (const step of task.steps) {
+      const rawX = typeof step.args.x === "number" ? step.args.x : typeof step.args.to_x === "number" ? step.args.to_x : null;
+      const rawY = typeof step.args.y === "number" ? step.args.y : typeof step.args.to_y === "number" ? step.args.to_y : null;
+      if (rawX !== null && rawY !== null && Number.isFinite(rawX) && Number.isFinite(rawY)) {
+        const clampedX = Math.max(bounds.minX, Math.min(bounds.maxX, rawX));
+        const clampedY = Math.max(bounds.minY, Math.min(bounds.maxY, rawY));
+        targetBoxes.push({
+          stepId: step.id,
+          toolId: step.toolId,
+          label: step.label,
+          x: clampedX,
+          y: clampedY,
+          w: typeof step.args.w === "number" ? step.args.w : 48,
+          h: typeof step.args.h === "number" ? step.args.h : 32,
+          requiresConfirmation: step.requiresApproval,
+          status: step.status,
+        });
+      }
+    }
+    const highlightLabels = Array.from(
+      new Set(
+        [
+          preObs?.activeWindow || ctx.currentApp || "",
+          ...task.steps.filter((s) => s.status === "running" || s.status === "awaiting_approval").map((s) => s.label),
+        ].filter(Boolean),
+      ),
+    );
+    const pendingConfirmations = task.pendingApprovals
+      .filter((a) => a.status === "pending")
+      .map((a) => ({
+        approvalId: a.id,
+        stepId: a.stepId,
+        toolId: a.toolId,
+        scope: a.scope,
+        reason: a.reason,
+        actionHash: a.actionHash,
+      }));
+    return {
+      activeWindow: preObs?.activeWindow || ctx.currentApp || null,
+      screenResolution,
+      normalizedBounds: bounds,
+      targetBoxes,
+      highlightLabels,
+      pendingConfirmations,
+    };
   }
 
   checkAndRecordTranscript(userId: string, rawText: string, taskId?: string): { duplicate: boolean; existingTaskId?: string } {
@@ -616,6 +821,35 @@ export class UniversalActionEngine {
       ];
     }
 
+    // 4b. Broad workspace prep: "prepare my workspace and open VS Code"
+    if (/\bprepare\s+(?:my\s+|the\s+)?workspace\b/i.test(lower) && /\bvs\s*code|vscode\b/i.test(lower)) {
+      return [
+        { id: "step_1", toolId: "eng_repo_status", label: "Check repository status", args: {}, parallelGroup: "prep" },
+        { id: "step_2", toolId: "eng_list_files", label: "Index workspace files", args: { limit: 40 }, parallelGroup: "prep" },
+        {
+          id: "step_3",
+          toolId: "open_application",
+          label: "Open VS Code",
+          args: { app: "code" },
+          dependsOn: ["step_1", "step_2"],
+        },
+      ];
+    }
+
+    // 4c. Compound YouTube / browser autoplay fast path (prefers open_url before pixel grounding)
+    const fastVoiceMatch = parseDesktopVoiceCommand(goal);
+    if (fastVoiceMatch && fastVoiceMatch.tool === "open_url" && fastVoiceMatch.args?.service === "youtube") {
+      return [
+        {
+          id: "step_1",
+          toolId: "open_url",
+          label: fastVoiceMatch.intentSummary,
+          args: fastVoiceMatch.args,
+          forceApproval: fastVoiceMatch.requiresConfirmation,
+        },
+      ];
+    }
+
     // 5. "Open Chrome/Firefox and search for <query>"
     const browserSearch = goal.match(/^(?:please\s+)?(?:open|launch)\s+(chrome|google\s+chrome|firefox|chromium|browser)\s+and\s+search(?:\s+for)?\s+(.+)$/i);
     if (browserSearch?.[1] && browserSearch?.[2]) {
@@ -727,6 +961,7 @@ export class UniversalActionEngine {
     projectId?: string;
     goal: string;
     source?: "text" | "voice" | "api";
+    pacingMode?: UaePacingMode;
     explicitSteps?: PlannedStepSeed[];
     autoStart?: boolean;
   }): { ok: true; task: UaeTaskRecord; duplicate?: boolean } | { ok: false; error: string } {
@@ -747,6 +982,7 @@ export class UniversalActionEngine {
     });
     if (!planned.ok) return planned;
 
+    const pacingMode = params.pacingMode ? normalizeUaePacingMode(params.pacingMode) : this.getPacingMode(params.userId);
     const now = Date.now();
     const taskId = `uae_${crypto.randomBytes(6).toString("hex")}`;
     const task: UaeTaskRecord = {
@@ -756,12 +992,14 @@ export class UniversalActionEngine {
       goal: planned.goal,
       language: planned.language,
       source,
+      pacingMode,
       status: "queued",
       progress: 0,
       currentStepId: null,
       activeToolId: null,
       steps: planned.steps,
       pendingApprovals: [],
+      needs_confirmation: false,
       checkpoints: [],
       visualObservations: [],
       errors: [],
@@ -783,6 +1021,7 @@ export class UniversalActionEngine {
     }
     this.mutateContext(params.userId, (ctx) => {
       ctx.activeTaskId = taskId;
+      ctx.pacingMode = pacingMode;
       ctx.recoveryState = "planned";
     });
 
@@ -885,6 +1124,18 @@ export class UniversalActionEngine {
     this.mutateContext(userId, (ctx) => {
       ctx.recoveryState = "emergency_stopped";
     });
+    return { stoppedTasks, cancelledJobs };
+  }
+
+  stopAllUsers(): { stoppedTasks: number; cancelledJobs: number } {
+    let stoppedTasks = 0;
+    for (const task of this.tasks.values()) {
+      if (task.status !== "completed" && task.status !== "failed" && task.status !== "cancelled") {
+        this.stopTask(task.taskId, task.userId);
+        stoppedTasks += 1;
+      }
+    }
+    const cancelledJobs = this.deps.terminalExecutor.cancelAllForUser();
     return { stoppedTasks, cancelledJobs };
   }
 
@@ -1072,6 +1323,7 @@ export class UniversalActionEngine {
 
         if (task.steps.some((s) => s.status === "awaiting_approval")) {
           task.status = "awaiting_approval";
+          task.needs_confirmation = true;
           task.activeToolId = null;
           task.updatedAt = Date.now();
           task.summary = "Waiting for explicit Level 2 approval.";
@@ -1079,6 +1331,10 @@ export class UniversalActionEngine {
             ctx.recoveryState = "awaiting_approval";
           });
           return this.cloneTask(task);
+        }
+        task.needs_confirmation = false;
+        if (task.pacingMode === "deliberate") {
+          await new Promise((r) => setTimeout(r, 20));
         }
         if (task.pauseRequested) {
           task.status = "paused";
@@ -1187,6 +1443,7 @@ export class UniversalActionEngine {
       explicitApprovalGranted,
     });
 
+    const stepWallStart = Date.now();
     if (perm.decision === "deny") {
       step.status = "blocked";
       step.failureClass = "permission_denied";
@@ -1199,6 +1456,18 @@ export class UniversalActionEngine {
         ts: Date.now(),
       });
       task.errors.push(step.error);
+      this.emitToolAction({
+        userId: task.userId,
+        taskId: task.taskId,
+        stepId: step.id,
+        toolId: step.toolId,
+        scope: step.permissionScope,
+        riskLevel: step.permissionLevel,
+        outcome: "blocked",
+        durationMs: Date.now() - stepWallStart,
+        detail: step.error,
+        ts: Date.now(),
+      });
       return;
     }
 
@@ -1232,6 +1501,18 @@ export class UniversalActionEngine {
         reason: perm.reason,
         ts: Date.now(),
       });
+      this.emitToolAction({
+        userId: task.userId,
+        taskId: task.taskId,
+        stepId: step.id,
+        toolId: step.toolId,
+        scope: step.permissionScope,
+        riskLevel: step.permissionLevel,
+        outcome: "awaiting_approval",
+        durationMs: Date.now() - stepWallStart,
+        detail: perm.reason,
+        ts: Date.now(),
+      });
       return;
     }
 
@@ -1239,12 +1520,13 @@ export class UniversalActionEngine {
       approvedRec.status = "consumed";
     }
 
-    // 3. EXECUTE with timeout, cancellation, and safe retry policy
+    // 3. EXECUTE with timeout, cancellation, and bounded self-healing retry policy (max 3 total attempts)
     task.currentStepId = step.id;
     task.activeToolId = step.toolId;
     step.status = "running";
     step.startedAt = Date.now();
-    const maxAttempts = step.mutating ? 1 : 1 + this.maxReadOnlyRetries;
+    const pacingRetries = task.pacingMode === "high_speed" ? Math.min(1, this.maxReadOnlyRetries) : this.maxReadOnlyRetries;
+    const maxAttempts = step.mutating ? 1 : 1 + pacingRetries;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       step.attempts = attempt;
@@ -1264,6 +1546,18 @@ export class UniversalActionEngine {
           step.status = "cancelled";
           step.failureClass = "cancelled";
           step.finishedAt = Date.now();
+          this.emitToolAction({
+            userId: task.userId,
+            taskId: task.taskId,
+            stepId: step.id,
+            toolId: step.toolId,
+            scope: step.permissionScope,
+            riskLevel: step.permissionLevel,
+            outcome: "cancelled",
+            durationMs: Date.now() - stepWallStart,
+            detail: "Step cancelled",
+            ts: Date.now(),
+          });
           return;
         }
 
@@ -1311,12 +1605,74 @@ export class UniversalActionEngine {
 
           // Update cross-app context
           const discoveredFiles = extractFilesFromOutput(execResult.data);
+          const isClipboardTool =
+            step.toolId === "read_clipboard" ||
+            step.toolId === "clipboard_read" ||
+            step.toolId === "write_clipboard" ||
+            step.toolId === "clipboard_write";
+          const syncedClipboard = isClipboardTool
+            ? typeof step.args.text === "string"
+              ? step.args.text
+              : execResult.data && typeof execResult.data === "object" && typeof (execResult.data as Record<string, unknown>).text === "string"
+                ? String((execResult.data as Record<string, unknown>).text)
+                : null
+            : null;
+          if (isClipboardTool && syncedClipboard !== null) {
+            this.deps.onClipboardSync?.(syncedClipboard);
+          }
+
           this.mutateContext(task.userId, (ctx) => {
             ctx.previousStep = { taskId: task.taskId, stepId: step.id, toolId: step.toolId, label: step.label };
+            let resolvedApp = ctx.currentApp || "";
             if (step.toolId === "open_application" || step.toolId === "launch_app") {
-              ctx.currentApp = String(step.args.app || ctx.currentApp || "");
+              resolvedApp = String(step.args.app || ctx.currentApp || "");
+            } else if (step.toolId === "focus_window" && typeof step.args.title === "string" && step.args.title.trim()) {
+              resolvedApp = step.args.title.trim();
             } else if (step.toolId === "open_url") {
-              ctx.currentApp = "browser";
+              resolvedApp = "browser";
+            } else if (step.toolId === "run_command" || step.toolId === "run_terminal_command") {
+              resolvedApp = "terminal";
+            } else if (step.toolId === "eng_repo_status" || step.toolId === "eng_list_files" || step.toolId === "eng_read_file") {
+              resolvedApp = "editor";
+            } else if (step.toolId === "list_directory" || step.toolId === "search_files" || step.toolId === "copy_file") {
+              resolvedApp = "file_manager";
+            } else if (isClipboardTool) {
+              resolvedApp = "clipboard";
+            } else if (
+              step.toolId === "list_windows" ||
+              step.toolId === "move_mouse" ||
+              step.toolId === "mouse_move" ||
+              step.toolId === "click_element" ||
+              step.toolId === "mouse_click" ||
+              step.toolId === "double_click_element" ||
+              step.toolId === "right_click_element" ||
+              step.toolId === "drag_and_drop" ||
+              step.toolId === "scroll_screen" ||
+              step.toolId === "mouse_scroll" ||
+              step.toolId === "type_text" ||
+              step.toolId === "keyboard_type" ||
+              step.toolId === "press_key" ||
+              step.toolId === "keyboard_shortcut"
+            ) {
+              resolvedApp = ctx.currentApp || "desktop";
+            }
+            if (isClipboardTool && syncedClipboard !== null) {
+              ctx.clipboardPreview = redactSecrets(syncedClipboard).slice(0, 500);
+              ctx.clipboardUpdatedAt = Date.now();
+            }
+            if (resolvedApp) {
+              ctx.currentApp = resolvedApp;
+              if (!ctx.visitedApps.includes(resolvedApp)) {
+                ctx.visitedApps.push(resolvedApp);
+                if (ctx.visitedApps.length > 12) ctx.visitedApps.shift();
+              }
+              ctx.crossAppMemory.unshift({
+                app: resolvedApp,
+                stepId: step.id,
+                summary: redactSecrets(verification.evidence).slice(0, 160),
+                ts: Date.now(),
+              });
+              if (ctx.crossAppMemory.length > 20) ctx.crossAppMemory.length = 20;
             }
             if (discoveredFiles.length > 0) {
               ctx.relevantFiles = Array.from(new Set([...discoveredFiles, ...ctx.relevantFiles])).slice(0, 20);
@@ -1327,10 +1683,22 @@ export class UniversalActionEngine {
               ts: Date.now(),
             };
           });
+          this.emitToolAction({
+            userId: task.userId,
+            taskId: task.taskId,
+            stepId: step.id,
+            toolId: step.toolId,
+            scope: step.permissionScope,
+            riskLevel: step.permissionLevel,
+            outcome: "completed",
+            durationMs: Date.now() - stepWallStart,
+            detail: verification.evidence,
+            ts: Date.now(),
+          });
           return;
         }
 
-        // Failure handling & recovery classification
+        // Failure handling & bounded self-healing recovery classification (max 3 total attempts)
         const failureClass: UaeFailureClass = execResult.disconnected
           ? "agent_disconnected"
           : step.mutating
@@ -1349,6 +1717,9 @@ export class UniversalActionEngine {
             reason: `Bounded retry ${attempt}/${maxAttempts - 1} for read-only step.`,
             ts: Date.now(),
           });
+          if (this.retryBackoffMs > 0) {
+            await new Promise((r) => setTimeout(r, this.retryBackoffMs * attempt));
+          }
           continue;
         }
 
@@ -1375,6 +1746,18 @@ export class UniversalActionEngine {
           ctx.failedOperations = ctx.failedOperations.slice(0, 15);
           ctx.recoveryState = "failed";
         });
+        this.emitToolAction({
+          userId: task.userId,
+          taskId: task.taskId,
+          stepId: step.id,
+          toolId: step.toolId,
+          scope: step.permissionScope,
+          riskLevel: step.permissionLevel,
+          outcome: "failed",
+          durationMs: Date.now() - stepWallStart,
+          detail: step.error,
+          ts: Date.now(),
+        });
         return;
       } catch (err) {
         clearTimeout(timer);
@@ -1396,6 +1779,18 @@ export class UniversalActionEngine {
         if (parentSignal.aborted) {
           step.status = "cancelled";
           step.finishedAt = Date.now();
+          this.emitToolAction({
+            userId: task.userId,
+            taskId: task.taskId,
+            stepId: step.id,
+            toolId: step.toolId,
+            scope: step.permissionScope,
+            riskLevel: step.permissionLevel,
+            outcome: "cancelled",
+            durationMs: Date.now() - stepWallStart,
+            detail: step.error,
+            ts: Date.now(),
+          });
           return;
         }
         if (!step.mutating && attempt < maxAttempts) {
@@ -1406,11 +1801,26 @@ export class UniversalActionEngine {
             reason: `Retrying read-only step after: ${step.error}`,
             ts: Date.now(),
           });
+          if (this.retryBackoffMs > 0) {
+            await new Promise((r) => setTimeout(r, this.retryBackoffMs * attempt));
+          }
           continue;
         }
         step.status = "failed";
         step.finishedAt = Date.now();
         task.errors.push(`${step.label}: ${step.error}`);
+        this.emitToolAction({
+          userId: task.userId,
+          taskId: task.taskId,
+          stepId: step.id,
+          toolId: step.toolId,
+          scope: step.permissionScope,
+          riskLevel: step.permissionLevel,
+          outcome: "failed",
+          durationMs: Date.now() - stepWallStart,
+          detail: step.error,
+          ts: Date.now(),
+        });
         return;
       }
     }

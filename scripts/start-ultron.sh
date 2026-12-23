@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Unified Ultron local stack launcher (Ubuntu GNOME Wayland / X11)
 # - Never prints or modifies .env, ~/.config/ultron/secrets.env, or openultron-ydotoold.service
-# - Usage:
-#     ./scripts/start-ultron.sh         # local dev mode (ULTRON_REQUIRE_AUTH=0)
-#     ./scripts/start-ultron.sh --auth  # strict auth mode (ULTRON_REQUIRE_AUTH=1)
+# Usage:
+#   ./scripts/start-ultron.sh                   # local dev mode + hardware layer (when GUI present)
+#   ./scripts/start-ultron.sh --auth            # strict auth mode (ULTRON_REQUIRE_AUTH=1)
+#   ./scripts/start-ultron.sh --headless        # skip GUI overlay & audio/evdev hardware daemons
+#   ./scripts/start-ultron.sh --no-hardware     # alias to skip all Phase 4/5 hardware daemons
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -13,15 +15,25 @@ AGENT_PORT="${ULTRON_AGENT_PORT:-47821}"
 SERVER_PORT="${ULTRON_PORT:-${PORT:-3000}}"
 SERVER_HOST="${ULTRON_HOST:-127.0.0.1}"
 REQUIRE_AUTH=0
+HEADLESS=0
+NO_HARDWARE=0
 
 for arg in "$@"; do
   case "$arg" in
     --auth)
       REQUIRE_AUTH=1
       ;;
+    --headless)
+      HEADLESS=1
+      ;;
+    --no-hardware)
+      NO_HARDWARE=1
+      ;;
     -h|--help)
-      echo "Usage: $0 [--auth]"
-      echo "  --auth   Enable strict authentication (ULTRON_REQUIRE_AUTH=1)"
+      echo "Usage: $0 [--auth] [--headless] [--no-hardware]"
+      echo "  --auth         Enable strict authentication (ULTRON_REQUIRE_AUTH=1)"
+      echo "  --headless     Run headless without starting GUI overlay/hardware daemons"
+      echo "  --no-hardware  Disable overlay, hardware_override, and barge_in helpers"
       exit 0
       ;;
     *)
@@ -188,8 +200,62 @@ else
   fi
 fi
 
+# 3. Start Wayland Hardware & Portal helper layer unless --headless / --no-hardware
+start_helper() {
+  local name="$1" pidfile="$2" logfile="$3"
+  shift 3
+  if [[ -f "$pidfile" ]]; then
+    local existing
+    existing="$(tr -d '[:space:]' < "$pidfile" 2>/dev/null || true)"
+    if [[ "$existing" =~ ^[0-9]+$ ]] && kill -0 "$existing" 2>/dev/null; then
+      echo "[ultron] ${name} already running (PID ${existing})"
+      return 0
+    fi
+  fi
+  : > "$logfile"
+  chmod 600 "$logfile" 2>/dev/null || true
+  nohup "$@" >>"$logfile" 2>&1 &
+  echo $! > "$pidfile"
+  echo "[ultron] Started ${name} (PID $!)"
+}
+
+if [[ "$NO_HARDWARE" -eq 1 ]]; then
+  echo "[ultron] Hardware layer disabled (--no-hardware); skipping overlay, evdev override, and barge-in."
+else
+  # Non-blocking AT-SPI & Wayland Portal capability probe
+  "$PYTHON_BIN" "${ROOT_DIR}/local_agent/atspi_bridge.py" --probe >/dev/null 2>&1 && \
+    echo "[ultron] AT-SPI bridge probe complete (read-only)." || true
+  "$PYTHON_BIN" "${ROOT_DIR}/local_agent/wayland_portal_bridge.py" --probe >/dev/null 2>&1 && \
+    echo "[ultron] Wayland portal probe complete." || true
+
+  if [[ "$HEADLESS" -eq 1 || ( -z "${WAYLAND_DISPLAY:-}" && -z "${DISPLAY:-}" ) ]]; then
+    echo "[ultron] Headless mode detected (--headless or no display); skipping GUI/hardware background daemons."
+  else
+    start_helper \
+      "overlay_renderer" \
+      "${RUN_DIR}/overlay_renderer.pid" \
+      "${RUN_DIR}/overlay_renderer.log" \
+      env ULTRON_BASE_URL="http://127.0.0.1:${SERVER_PORT}" \
+      "$PYTHON_BIN" "${ROOT_DIR}/local_agent/overlay_renderer.py" --url "http://127.0.0.1:${SERVER_PORT}"
+
+    start_helper \
+      "hardware_override" \
+      "${RUN_DIR}/hardware_override.pid" \
+      "${RUN_DIR}/hardware_override.log" \
+      env ULTRON_BASE_URL="http://127.0.0.1:${SERVER_PORT}" ULTRON_AGENT_URL="http://${AGENT_HOST}:${AGENT_PORT}" YDOTOOL_SOCKET="$YDOTOOL_SOCKET" \
+      "$PYTHON_BIN" "${ROOT_DIR}/local_agent/hardware_override.py" --watch --backend-url "http://127.0.0.1:${SERVER_PORT}" --agent-url "http://${AGENT_HOST}:${AGENT_PORT}"
+
+    start_helper \
+      "barge_in_listener" \
+      "${RUN_DIR}/barge_in_listener.pid" \
+      "${RUN_DIR}/barge_in_listener.log" \
+      env ULTRON_BASE_URL="http://127.0.0.1:${SERVER_PORT}" ULTRON_AGENT_URL="http://${AGENT_HOST}:${AGENT_PORT}" \
+      "$PYTHON_BIN" "${ROOT_DIR}/local_agent/barge_in_listener.py" --watch --backend-url "http://127.0.0.1:${SERVER_PORT}" --agent-url "http://${AGENT_HOST}:${AGENT_PORT}"
+  fi
+fi
+
 # Never keep raw token in exported env longer than needed
-unset AGENT_TOKEN
+unset AGENT_TOKEN ULTRON_AGENT_TOKEN
 
 C1="$(check_http_status "http://127.0.0.1:${SERVER_PORT}/v1/companion/status")"
 C2="$(check_http_status "http://127.0.0.1:${SERVER_PORT}/api/skydive/status")"

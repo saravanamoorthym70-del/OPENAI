@@ -38,11 +38,17 @@ export function createVoiceBridgeRouter(deps: VoiceRouterDeps): Router {
       if (!res.writableEnded) ac.abort();
     });
 
+    const pacingMode =
+      body.pacingMode === "deliberate" || body.pacingMode === "high_speed" || body.pacingMode === "balanced"
+        ? body.pacingMode
+        : undefined;
+
     const out = await deps.bridge.processTurn({
       userId,
       transcript,
       conversationId: typeof body.conversationId === "string" ? body.conversationId : undefined,
       interactionMode: mode,
+      pacingMode,
       languageOverride: parseLanguageOpt(body.language),
       projectId: deps.getProjectId?.(req),
       autoStartUae: body.autoStart !== false,

@@ -36,7 +36,31 @@ export function createUaeRouter(deps: UaeRouterDeps): Router {
   });
 
   router.get("/context", (req: Request, res: Response) => {
-    return res.json({ ok: true, context: deps.engine.getContext(getUserId(req)) });
+    const userId = getUserId(req);
+    return res.json({
+      ok: true,
+      context: deps.engine.getContext(userId),
+      overlay: deps.engine.getUserOverlay(userId),
+    });
+  });
+
+  router.get("/pacing", (req: Request, res: Response) => {
+    const userId = getUserId(req);
+    return res.json({
+      ok: true,
+      pacingMode: deps.engine.getPacingMode(userId),
+      supportedModes: ["deliberate", "balanced", "high_speed"],
+    });
+  });
+
+  router.post("/pacing", (req: Request, res: Response) => {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const mode = body.mode ?? body.pacingMode;
+    if (mode !== "deliberate" && mode !== "balanced" && mode !== "high_speed") {
+      return res.status(400).json({ ok: false, error: "mode must be 'deliberate', 'balanced', or 'high_speed'." });
+    }
+    const context = deps.engine.setPacingMode(getUserId(req), mode);
+    return res.json({ ok: true, pacingMode: context.pacingMode, context });
   });
 
   router.get("/tasks", (req: Request, res: Response) => {
@@ -45,9 +69,15 @@ export function createUaeRouter(deps: UaeRouterDeps): Router {
   });
 
   router.get("/tasks/:taskId", (req: Request, res: Response) => {
-    const task = deps.engine.getTask(String(req.params.taskId || ""), getUserId(req));
+    const userId = getUserId(req);
+    const taskId = String(req.params.taskId || "");
+    const task = deps.engine.getTask(taskId, userId);
     if (!task) return res.status(404).json({ ok: false, error: "Task not found." });
-    return res.json({ ok: true, task });
+    return res.json({
+      ok: true,
+      task,
+      overlay: deps.engine.getTaskOverlay(taskId, userId),
+    });
   });
 
   router.post("/plan", (req: Request, res: Response) => {
@@ -66,7 +96,11 @@ export function createUaeRouter(deps: UaeRouterDeps): Router {
     const source = body.source === "voice" || body.source === "text" ? body.source : "api";
     const autoStart = body.autoStart !== false;
     const explicitSteps = Array.isArray(body.steps) ? (body.steps as PlannedStepSeed[]) : undefined;
-    const created = deps.engine.createTask({ userId, projectId, goal, source, autoStart, explicitSteps });
+    const pacingMode =
+      body.pacingMode === "deliberate" || body.pacingMode === "balanced" || body.pacingMode === "high_speed"
+        ? body.pacingMode
+        : undefined;
+    const created = deps.engine.createTask({ userId, projectId, goal, source, autoStart, explicitSteps, pacingMode });
     if (!created.ok) return res.status(400).json(created);
     return res.status(created.duplicate ? 200 : 201).json(created);
   });

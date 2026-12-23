@@ -760,6 +760,7 @@ async function startServer() {
     memoryStore,
     auditLogger,
     transcriptDedupWindowMs: 4_000,
+    onClipboardSync: (text) => companion.syncClipboard(text),
     executeDesktopTool: async (tool, args) => {
       if (!companion.isLocalAgentConnected()) {
         return {
@@ -770,22 +771,17 @@ async function startServer() {
           detail: 'Local Linux desktop agent is not connected.',
         };
       }
-      const commandText =
-        typeof args.command === 'string' && args.command.trim()
-          ? args.command.trim()
-          : typeof args.app === 'string' && args.app.trim()
-            ? `open ${args.app.trim()}`
-            : typeof args.text === 'string' && args.text.trim()
-              ? `${tool} ${args.text.trim()}`
-              : tool;
-      const report = await companion.executeVoiceDesktopCommand(commandText);
-      return {
-        ok: report.ok && report.executed,
-        executed: report.executed,
-        verified: report.verified,
-        detail: report.reply || (report.executed ? `Executed ${tool}.` : `Desktop tool ${tool} did not execute.`),
-        data: report,
-      };
+      if (typeof args.command === 'string' && args.command.trim()) {
+        const report = await companion.executeVoiceDesktopCommand(args.command.trim());
+        return {
+          ok: report.ok && report.executed,
+          executed: report.executed,
+          verified: report.verified,
+          detail: report.reply || (report.executed ? `Executed ${tool}.` : `Desktop tool ${tool} did not execute.`),
+          data: report,
+        };
+      }
+      return companion.executeDesktopToolDirect(tool, args);
     },
     getVisualObservation: () => {
       const screen = companion.getScreenStatus();
@@ -864,6 +860,9 @@ async function startServer() {
   });
 
   reliabilityEngine.setProviderDiagnosticsGetter(() => readinessEngine.getLastProviderDiagnostics());
+  uaeEngine.setToolActionListener((event) => {
+    reliabilityEngine.recordToolAction(event);
+  });
 
   const voiceBridge = new VoiceIntelligenceBridge({
     uaeEngine,
@@ -3076,7 +3075,9 @@ async function startServer() {
 
   const cleanupEngineering = () => {
     engineeringRuntime.bridge.close();
+    uaeEngine.stopAllUsers();
     terminalExecutor.cancelAllForUser();
+    void companion.triggerGlobalStop('Server shutdown');
   };
   process.once('SIGTERM', cleanupEngineering);
   process.once('SIGINT', cleanupEngineering);
@@ -3085,6 +3086,7 @@ async function startServer() {
   const urdieRuntime = createUrdieRuntime({
     getUserId,
     auditLogger,
+    getVisualOverlay: (userId) => uaeEngine.getUserOverlay(userId),
     localAgent: {
       isConnected: () => companion.isLocalAgentConnected(),
       executeAction: async (action, mappedCoords) => {

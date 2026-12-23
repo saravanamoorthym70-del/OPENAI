@@ -7,12 +7,17 @@ import {
   type UrdieLocalAgentExecutor,
 } from './urdieEngine.ts';
 import type { AuditLogger } from './security.ts';
+import {
+  DEFAULT_NORMALIZED_BOUNDS,
+  type UaeVisualOverlayPayload,
+} from './universalActionEngine.ts';
 
 export interface UrdieRouterDeps {
   getUserId: (req: Request) => string;
   auditLogger?: AuditLogger;
   localAgent?: UrdieLocalAgentExecutor;
   onEmergencyStop?: (userId: string, reason: string) => Promise<void> | void;
+  getVisualOverlay?: (userId: string) => UaeVisualOverlayPayload;
 }
 
 export function createUrdieRuntime(deps: UrdieRouterDeps) {
@@ -38,11 +43,23 @@ export function createUrdieRuntime(deps: UrdieRouterDeps) {
   router.get('/environment', (req: Request, res: Response) => {
     const force = req.query.refresh === '1';
     const report = auditUrdieEnvironment(force);
+    const userId = deps.getUserId(req);
+    const overlay: UaeVisualOverlayPayload = deps.getVisualOverlay
+      ? deps.getVisualOverlay(userId)
+      : {
+          activeWindow: null,
+          screenResolution: null,
+          normalizedBounds: { ...DEFAULT_NORMALIZED_BOUNDS },
+          targetBoxes: [],
+          highlightLabels: [],
+          pendingConfirmations: [],
+        };
     res.json({
       ok: true,
       protocol_version: URDIE_PROTOCOL_VERSION,
       verbs: URDIE_ACTION_VERBS,
       report,
+      overlay,
     });
   });
 

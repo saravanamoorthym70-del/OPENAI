@@ -175,25 +175,51 @@ test("TerminalExecutor redacts secrets in stdout and strips secret env vars, enf
     assert.ok(!echoSecret.stdout.includes("sk-abcdefghijklmnop1234"));
     assert.ok(echoSecret.stdout.includes("[REDACTED"));
 
-    // Grant dev mutate so we can test sleep timeout & cancellation cleanly
+    // Grant dev mutate; inline node -e remains strictly gated with per-action approval_required
     assert.equal(pm.grantScope({ userId: "alice", role: "user", scope: "terminal.dev_mutate" }).ok, true);
-    const timedOut = await executor.execute({
+    const nodeEvalGated = await executor.execute({
       userId: "alice",
       command: "node",
       args: ["-e", "setTimeout(() => {}, 10000)"],
       cwd: root,
       timeoutMs: 600,
     });
+    assert.equal(nodeEvalGated.ok, false);
+    assert.equal(nodeEvalGated.outcome, "approval_required");
+
+    // Verify timeout enforcement with explicit per-action approval token
+    assert.ok(nodeEvalGated.approval?.id);
+    const decidedTimeout = executor.decideApproval({ userId: "alice", approvalId: nodeEvalGated.approval.id, decision: "approve" });
+    assert.equal(decidedTimeout.ok, true);
+    const timedOut = await executor.execute({
+      userId: "alice",
+      command: "node",
+      args: ["-e", "setTimeout(() => {}, 10000)"],
+      cwd: root,
+      timeoutMs: 600,
+      approvalId: nodeEvalGated.approval.id,
+    });
     assert.equal(timedOut.ok, false);
     assert.equal(timedOut.outcome, "timed_out");
 
-    // Cancellation via cancelAllForUser
+    // Verify cancellation via cancelAllForUser with explicit per-action approval token
+    const cancelGate = await executor.execute({
+      userId: "alice",
+      command: "node",
+      args: ["-e", "setTimeout(() => {}, 10000)"],
+      cwd: root,
+      timeoutMs: 10_000,
+    });
+    assert.equal(cancelGate.outcome, "approval_required");
+    assert.ok(cancelGate.approval?.id);
+    assert.equal(executor.decideApproval({ userId: "alice", approvalId: cancelGate.approval.id, decision: "approve" }).ok, true);
     const runningPromise = executor.execute({
       userId: "alice",
       command: "node",
       args: ["-e", "setTimeout(() => {}, 10000)"],
       cwd: root,
       timeoutMs: 10_000,
+      approvalId: cancelGate.approval.id,
     });
     await new Promise((r) => setTimeout(r, 150));
     const cancelledCount = executor.cancelAllForUser("alice");

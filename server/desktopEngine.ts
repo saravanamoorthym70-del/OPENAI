@@ -141,6 +141,8 @@ export class VisualContextStore {
     maxX: 1000,
     maxY: 1000,
   };
+  private clipboardPreview: string | null = null;
+  private clipboardUpdatedAt: number | null = null;
   public maxAgeMs = DEFAULT_FRAME_MAX_AGE_MS;
 
   ingestFrame(params: {
@@ -272,12 +274,31 @@ export class VisualContextStore {
         : null;
   }
 
+  updateClipboard(text: string | null): void {
+    if (typeof text === "string" && text.trim()) {
+      this.clipboardPreview = redactSecrets(text).slice(0, 500);
+      this.clipboardUpdatedAt = Date.now();
+    } else {
+      this.clipboardPreview = null;
+      this.clipboardUpdatedAt = null;
+    }
+  }
+
+  getClipboardPreview(): { preview: string | null; updatedAt: number | null } {
+    return {
+      preview: this.clipboardPreview,
+      updatedAt: this.clipboardUpdatedAt,
+    };
+  }
+
   getFrameMetadata() {
     return {
       activeWindow: this.activeWindow,
       width: this.frameWidth,
       height: this.frameHeight,
       normalizedBounds: { ...this.normalizedBounds },
+      clipboardPreview: this.clipboardPreview,
+      clipboardUpdatedAt: this.clipboardUpdatedAt,
     };
   }
 
@@ -295,6 +316,7 @@ export class VisualContextStore {
       width: this.frameWidth,
       height: this.frameHeight,
       normalizedBounds: { ...this.normalizedBounds },
+      clipboardPreview: this.clipboardPreview,
     };
   }
 
@@ -311,6 +333,8 @@ export class VisualContextStore {
     this.frameWidth = null;
     this.frameHeight = null;
     this.normalizedBounds = { minX: 0, minY: 0, maxX: 1000, maxY: 1000 };
+    this.clipboardPreview = null;
+    this.clipboardUpdatedAt = null;
   }
 }
 

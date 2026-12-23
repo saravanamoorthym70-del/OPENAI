@@ -46,6 +46,9 @@ stop_by_pattern() {
 }
 
 stop_pid_file "server.ts" "${RUN_DIR}/server.pid"
+stop_pid_file "overlay_renderer" "${RUN_DIR}/overlay_renderer.pid"
+stop_pid_file "hardware_override" "${RUN_DIR}/hardware_override.pid"
+stop_pid_file "barge_in_listener" "${RUN_DIR}/barge_in_listener.pid"
 stop_pid_file "local_agent" "${RUN_DIR}/local_agent.pid"
 
 # Fallback for instances started outside start-ultron.sh (never match notify-send)
@@ -70,7 +73,11 @@ stop_pid_list() {
   done
 }
 
-stop_pid_list "server.ts" "node .*OpenUltron-Complete-Source.*server\\.ts|tsx .*server\\.ts"
+stop_pid_list "server.ts" "node .*server\\.ts([[:space:]]|$)|tsx .*server\\.ts([[:space:]]|$)"
+stop_pid_list "overlay_renderer" "python.*local_agent/overlay_renderer\\.py"
+stop_pid_list "hardware_override" "python.*local_agent/hardware_override\\.py"
+stop_pid_list "barge_in_listener" "python.*local_agent/barge_in_listener\\.py"
+stop_pid_list "wayland_portal_bridge" "python.*local_agent/wayland_portal_bridge\\.py"
 stop_pid_list "local_agent" "python.*local_agent/ultron_linux_agent\\.py"
 
 echo "[ultron] Ultron services stopped (openultron-ydotoold.service untouched)."

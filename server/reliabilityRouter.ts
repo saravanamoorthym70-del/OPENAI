@@ -35,6 +35,12 @@ export function createReliabilityRouter(deps: ReliabilityRouterDeps): Router {
     return res.json({ ok: true, ...deps.reliability.getHistory(getUserId(req), limit) });
   });
 
+  router.get("/audit", (req: Request, res: Response) => {
+    const limit = Number(req.query.limit) || 50;
+    const entries = deps.reliability.getActionAudit(getUserId(req), limit);
+    return res.json({ ok: true, redacted: true, count: entries.length, entries });
+  });
+
   router.get("/tasks/:taskId", (req: Request, res: Response) => {
     const out = deps.reliability.getTaskReliability(String(req.params.taskId || ""), getUserId(req));
     return res.status(out.ok ? 200 : 404).json(out);

@@ -44,6 +44,11 @@ try:
 except ImportError:  # pragma: no cover - direct script execution from repo root
     from local_agent.wake_word import WakeWordEngine
 
+try:
+    from wayland_portal_bridge import WaylandPortalBridge, detect_portal_capabilities
+except ImportError:  # pragma: no cover - direct script execution from repo root
+    from local_agent.wayland_portal_bridge import WaylandPortalBridge, detect_portal_capabilities
+
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 47821
 MAX_BODY_BYTES = 1_048_576  # 1 MiB
@@ -114,6 +119,7 @@ ALLOWED_TOOLS = {
     "list_services",
     "get_installed_apps",
     "run_terminal_command",
+    "run_command",
 }
 
 PROTECTED_PROCESS_NAMES = {
@@ -400,6 +406,41 @@ def resolve_confined_home_path(raw_path: str, home_dir: Path | None = None) -> P
     return resolved
 
 
+def _is_protected_secret_name(name: str) -> bool:
+    low = name.strip().lower()
+    return (
+        low == ".env"
+        or low.startswith(".env.")
+        or low in ("secrets.env", "agent-pairing.json", "openultron-ydotoold.service")
+    )
+
+
+def ensure_unprotected_path(resolved: Path, home_dir: Path | None = None) -> Path:
+    """Block read/write/command access to ULTRON protected code, services, and secrets (HTTP 403)."""
+    home = (home_dir or Path.home()).resolve()
+    paths_to_check = [resolved]
+    try:
+        paths_to_check.append(resolved.relative_to(home))
+    except ValueError:
+        pass
+
+    for path_obj in paths_to_check:
+        parts = path_obj.parts
+        for idx in range(len(parts) - 1):
+            if parts[idx] == "src" and parts[idx + 1] == "ultron":
+                raise PermissionError("LEVEL 3 RESTRICTED: Access to protected path 'src/ultron/' is permanently blocked.")
+            if parts[idx] == "scripts" and parts[idx + 1] == "start-ultron-linux.sh":
+                raise PermissionError("LEVEL 3 RESTRICTED: Access to protected launcher 'scripts/start-ultron-linux.sh' is blocked.")
+        for part in parts:
+            if part in (".ssh", ".gnupg") or _is_protected_secret_name(part):
+                raise PermissionError(f"LEVEL 3 RESTRICTED: Access to protected path '{part}' is permanently blocked.")
+
+    raw_str = str(resolved).lower()
+    if raw_str.startswith("/etc/shadow") or raw_str.startswith("/etc/sudoers"):
+        raise PermissionError("LEVEL 3 RESTRICTED: Access to system credential files is permanently blocked.")
+    return resolved
+
+
 def _normalize_query(text: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\u0b80-\u0bff\s]+", " ", text.lower())).strip()
 
@@ -468,6 +509,13 @@ class AgentState:
         self._last_agent_pointer: tuple[int, int] | None = None
         self._last_agent_pointer_ts = 0.0
         self._queued_hid_actions: deque[str] = deque(maxlen=32)
+        self.portal_bridge = WaylandPortalBridge(on_revoke_fallback=self._revoke_hid_fallback)
+
+    def _revoke_hid_fallback(self, _reason: str = "Portal revoke") -> None:
+        with self.lock:
+            self._queued_hid_actions.clear()
+            self._last_agent_pointer = None
+        self._release_stuck_inputs()
 
     def _resolve_action_speed(self) -> str:
         current = getattr(self, "action_speed", None)
@@ -791,6 +839,8 @@ class AgentState:
         digest = hashlib.sha256(raw).hexdigest()
         now = time.time()
         buffered_bytes = raw if len(raw) <= MAX_BUFFERED_FRAME_BYTES else b""
+        sw, sh, _ = self.get_screen_resolution()
+        safe_win = redact_secrets(active_window)[:160] if active_window else None
         with self.lock:
             self.frame_seq += 1
             entry = {
@@ -799,7 +849,10 @@ class AgentState:
                 "sha256": digest,
                 "bytes_len": len(raw),
                 "image_buffered": bool(buffered_bytes),
-                "active_window": redact_secrets(active_window)[:160] if active_window else None,
+                "active_window": safe_win,
+                "screen_width": sw,
+                "screen_height": sh,
+                "normalized_bounds": {"minX": 0, "minY": 0, "maxX": 1000, "maxY": 1000},
                 "_bytes": buffered_bytes,
             }
             if len(self.frame_buffer) == self.frame_buffer.maxlen and self.frame_buffer:
@@ -812,6 +865,11 @@ class AgentState:
             self._frame_buffer_bytes += len(buffered_bytes)
             self.last_frame_sha256 = digest
             self.last_frame_ts = now
+            self.portal_bridge.update_frame_metadata(
+                active_window=safe_win,
+                screen_width=sw,
+                screen_height=sh,
+            )
             return {k: v for k, v in entry.items() if k != "_bytes"}
 
     def get_frame_buffer_metadata(self, include_latest_image: bool = False) -> dict[str, Any]:
@@ -1124,6 +1182,7 @@ class AgentState:
             except Exception:
                 pass
         released_inputs = self._release_stuck_inputs()
+        portal_revocation = self.portal_bridge.revoke_session(reason, invoke_fallback=False)
         wake_status = self.wake_word.reset_to_off(reason)
         return {
             "ok": True,
@@ -1134,6 +1193,8 @@ class AgentState:
             "cleared_hid_actions": cleared_hid,
             "frame_stream_stopped": stream_was_active,
             "inputs_released": released_inputs,
+            "portal_revoked": bool(portal_revocation.get("portal_revoked", True)),
+            "portal": portal_revocation,
             "wake_word": wake_status,
             "reason": redact_secrets(reason),
         }
@@ -1254,6 +1315,8 @@ class AgentState:
             "pacing_modes": ["deliberate", "balanced", "high_speed"],
             "frame_stream_active": self.frame_stream_active,
             "frame_buffer_size": len(self.frame_buffer),
+            "portal": self.portal_bridge.get_status(),
+            "portal_capabilities": detect_portal_capabilities(),
             "wake_word": self.wake_word.get_status(),
             "allowlisted_operations": sorted(ALLOWED_TOOLS),
         }
@@ -2019,11 +2082,20 @@ class AgentState:
             digest = hashlib.sha256(raw).hexdigest()
             self.last_frame_ts = time.time()
             self.last_frame_sha256 = digest
+            sw, sh, _ = self.get_screen_resolution()
+            self.portal_bridge.update_frame_metadata(
+                active_window=active_window,
+                screen_width=sw,
+                screen_height=sh,
+            )
 
             payload: dict[str, Any] = {
                 "ok": True,
                 "verified": True,
                 "active_window": active_window,
+                "screen_width": sw,
+                "screen_height": sh,
+                "normalized_bounds": {"minX": 0, "minY": 0, "maxX": 1000, "maxY": 1000},
                 "backend": getattr(self, "_last_capture_backend", "screen-capture"),
                 "frame_sha256": digest,
                 "ocr_available": bool(tesseract_bin),
@@ -2508,6 +2580,23 @@ class AgentState:
                         raise InterruptedError("drag_and_drop cancelled by priority Stop.")
 
             try:
+                if self.portal_bridge.is_portal_input_ready():
+                    _ensure_not_cancelled()
+                    portal_drag = self.portal_bridge.dispatch_pointer_drag(
+                        from_x=fx, from_y=fy, to_x=tx, to_y=ty
+                    )
+                    if portal_drag and portal_drag.get("ok"):
+                        return {
+                            "ok": True,
+                            "verified": True,
+                            "status": "completed",
+                            "backend": portal_drag["backend"],
+                            "from": {"x": fx, "y": fy},
+                            "to": {"x": tx, "y": ty},
+                            "normalized": is_norm,
+                            "screen": screen_source,
+                            "message": f"Dragged from ({fx}, {fy}) to ({tx}, {ty}) via {portal_drag['backend']}.",
+                        }
                 if self._prefer_ydotool() or (shutil.which("ydotool") and not shutil.which("xdotool")):
                     yd_env = self._ydotool_env()
                     cmds = [
@@ -2570,7 +2659,9 @@ class AgentState:
 
         if tool in ("move_mouse", "click_element", "double_click_element", "right_click_element", "mouse_move", "mouse_click", "mouse_double_click", "mouse_right_click"):
             is_double = tool in ("double_click_element", "mouse_double_click")
-            is_right = tool in ("right_click_element", "mouse_right_click")
+            req_button = str(args.get("button", "")).strip().lower()
+            is_right = tool in ("right_click_element", "mouse_right_click") or req_button == "right"
+            is_middle = req_button == "middle" and not (is_double or is_right)
             is_move_only = tool in ("move_mouse", "mouse_move")
             is_relative = is_move_only and bool(args.get("relative"))
             at_current = bool(args.get("atCurrentPointer")) and not is_move_only
@@ -2683,6 +2774,31 @@ class AgentState:
                     raise RuntimeError(err.strip() or f"Command {' '.join(cmd[:2])} exited with status {rc}.")
 
             try:
+                if self.portal_bridge.is_portal_input_ready():
+                    portal_backend = self.portal_bridge.active_backend
+                    if not at_current and ix is not None and iy is not None:
+                        move_res = self.portal_bridge.dispatch_pointer_move(px=ix, py=iy)
+                        if move_res:
+                            portal_backend = move_res["backend"]
+                    if not is_move_only:
+                        btn_name = "right" if is_right else ("middle" if is_middle else "left")
+                        click_res = self.portal_bridge.dispatch_pointer_click(
+                            button=btn_name,
+                            repeat=2 if is_double else 1,
+                        )
+                        if click_res:
+                            portal_backend = click_res["backend"]
+                    pos_label = "at current pointer position" if at_current else f"at ({ix}, {iy}){f' [{screen_info}]' if screen_info else ''}"
+                    return {
+                        "ok": True,
+                        "verified": True,
+                        "status": "completed",
+                        "backend": portal_backend,
+                        **({"button": "middle"} if is_middle else {}),
+                        **({"x": ix, "y": iy} if ix is not None and iy is not None else {}),
+                        "message": f"Executed {tool} {pos_label} via {portal_backend}.",
+                    }
+
                 if self._prefer_ydotool() or (shutil.which("ydotool") and not shutil.which("xdotool")):
                     yd_env = self._ydotool_env()
                     speed = self._action_speed_profile()
@@ -2695,6 +2811,8 @@ class AgentState:
                             _exec_pointer_checked(["ydotool", "click", "--repeat", "2", "0xC0"], timeout=3.0, env=yd_env)
                         elif is_right:
                             _exec_pointer_checked(["ydotool", "click", "0xC1"], timeout=3.0, env=yd_env)
+                        elif is_middle:
+                            _exec_pointer_checked(["ydotool", "click", "0xC2"], timeout=3.0, env=yd_env)
                         else:
                             _exec_pointer_checked(["ydotool", "click", "0xC0"], timeout=3.0, env=yd_env)
                         if speed["click_delay_s"] > 0:
@@ -2707,6 +2825,7 @@ class AgentState:
                         "backend": "ydotool",
                         "action_speed": self._resolve_action_speed(),
                         "ydotool_socket": self.ydotool_socket,
+                        **({"button": "middle"} if is_middle else {}),
                         **({"x": ix, "y": iy} if ix is not None and iy is not None else {}),
                         "message": f"Executed {tool} {pos_label} via ydotool.",
                     }
@@ -2719,6 +2838,8 @@ class AgentState:
                             _exec_pointer_checked(["xdotool", "click", "--repeat", "2", "1"], timeout=3.0)
                         elif is_right:
                             _exec_pointer_checked(["xdotool", "click", "3"], timeout=3.0)
+                        elif is_middle:
+                            _exec_pointer_checked(["xdotool", "click", "2"], timeout=3.0)
                         else:
                             _exec_pointer_checked(["xdotool", "click", "1"], timeout=3.0)
                     pos_label = "at current pointer position" if at_current else f"at ({ix}, {iy}){f' [{screen_info}]' if screen_info else ''}"
@@ -2727,6 +2848,7 @@ class AgentState:
                         "verified": True,
                         "status": "completed",
                         "backend": "xdotool",
+                        **({"button": "middle"} if is_middle else {}),
                         **({"x": ix, "y": iy} if ix is not None and iy is not None else {}),
                         "message": f"Executed {tool} {pos_label} via xdotool.",
                     }
@@ -2752,6 +2874,18 @@ class AgentState:
                 steps = max(1, min(10, abs(int(round(dy))) // 100 or 1))
 
             btn_map = {"up": "4", "down": "5", "left": "6", "right": "7"}
+            if self.portal_bridge.is_portal_input_ready():
+                axis_dy = float(-steps if direction == "up" else (steps if direction == "down" else 0))
+                axis_dx = float(steps if direction == "right" else (-steps if direction == "left" else 0))
+                portal_scroll = self.portal_bridge.dispatch_pointer_scroll(dx=axis_dx, dy=axis_dy)
+                if portal_scroll and portal_scroll.get("ok"):
+                    return {
+                        "ok": True,
+                        "verified": True,
+                        "status": "completed",
+                        "backend": portal_scroll["backend"],
+                        "message": f"Scrolled {direction} {steps} step(s) via {portal_scroll['backend']}.",
+                    }
             if self._prefer_ydotool() or (shutil.which("ydotool") and not shutil.which("xdotool")):
                 if direction in ("up", "down"):
                     wheel_y = str(-steps if direction == "down" else steps)
@@ -2831,6 +2965,18 @@ class AgentState:
                 cleaned.append(k)
             combo = "+".join(cleaned)
             try:
+                if self.portal_bridge.is_portal_input_ready():
+                    codes = [YDOTOOL_EVDEV_CODES.get(k.lower()) for k in cleaned]
+                    if all(c is not None for c in codes):
+                        portal_keys = self.portal_bridge.dispatch_keycodes([int(c) for c in codes if c is not None])
+                        if portal_keys and portal_keys.get("ok"):
+                            return {
+                                "ok": True,
+                                "verified": True,
+                                "status": "completed",
+                                "backend": portal_keys["backend"],
+                                "message": f"Sent key combination {combo} via {portal_keys['backend']}.",
+                            }
                 if self._prefer_ydotool() or (shutil.which("ydotool") and not shutil.which("xdotool")):
                     codes = [YDOTOOL_EVDEV_CODES.get(k.lower()) for k in cleaned]
                     if all(c is not None for c in codes):
@@ -2992,7 +3138,9 @@ class AgentState:
             return {"ok": True, "verified": True, "documents": docs, "message": f"Found {len(docs)} recent document(s)."}
 
         if tool == "open_document":
-            target = resolve_confined_home_path(str(args.get("path", "")), self.home_dir)
+            target = ensure_unprotected_path(
+                resolve_confined_home_path(str(args.get("path", "")), self.home_dir), self.home_dir
+            )
             if not target.exists():
                 raise FileNotFoundError(f"Document does not exist: {target}")
             if not shutil.which("xdg-open"):
@@ -3009,7 +3157,9 @@ class AgentState:
             return {"ok": True, "verified": True, "message": "Locked desktop session via loginctl."}
 
         if tool == "read_file":
-            target = resolve_confined_home_path(str(args.get("path", "")), self.home_dir)
+            target = ensure_unprotected_path(
+                resolve_confined_home_path(str(args.get("path", "")), self.home_dir), self.home_dir
+            )
             if not target.exists() or not target.is_file():
                 raise FileNotFoundError(f"File does not exist: {target}")
             size_bytes = target.stat().st_size
@@ -3029,7 +3179,9 @@ class AgentState:
             }
 
         if tool == "create_file":
-            target = resolve_confined_home_path(str(args.get("path", "")), self.home_dir)
+            target = ensure_unprotected_path(
+                resolve_confined_home_path(str(args.get("path", "")), self.home_dir), self.home_dir
+            )
             content = str(args.get("content", ""))
             if len(content.encode("utf-8")) > MAX_READ_FILE_BYTES or "\x00" in content:
                 raise ValueError(f"File content must be UTF-8 text up to {MAX_READ_FILE_BYTES} bytes without null bytes.")
@@ -3057,12 +3209,18 @@ class AgentState:
             }
 
         if tool == "move_file":
-            source = resolve_confined_home_path(str(args.get("source", "")), self.home_dir)
-            destination = resolve_confined_home_path(str(args.get("destination", "")), self.home_dir)
+            source = ensure_unprotected_path(
+                resolve_confined_home_path(str(args.get("source", "")), self.home_dir), self.home_dir
+            )
+            destination = ensure_unprotected_path(
+                resolve_confined_home_path(str(args.get("destination", "")), self.home_dir), self.home_dir
+            )
             if not source.exists():
                 raise FileNotFoundError(f"Source does not exist: {source}")
             final_dest = destination / source.name if destination.is_dir() else destination
-            final_dest = resolve_confined_home_path(str(final_dest), self.home_dir)
+            final_dest = ensure_unprotected_path(
+                resolve_confined_home_path(str(final_dest), self.home_dir), self.home_dir
+            )
             overwrite = bool(args.get("overwrite", False))
             if final_dest.exists() and not overwrite:
                 raise FileExistsError(f"Destination already exists: {final_dest}. Explicit overwrite approval is required.")
@@ -3078,13 +3236,17 @@ class AgentState:
             }
 
         if tool == "rename_file":
-            source = resolve_confined_home_path(str(args.get("path", "")), self.home_dir)
+            source = ensure_unprotected_path(
+                resolve_confined_home_path(str(args.get("path", "")), self.home_dir), self.home_dir
+            )
             if not source.exists():
                 raise FileNotFoundError(f"File does not exist: {source}")
             new_name = str(args.get("newName", "")).strip()
             if not new_name or "/" in new_name or "\\" in new_name or "\x00" in new_name or new_name in (".", ".."):
                 raise ValueError("rename_file.newName must be a single valid filename without path separators.")
-            destination = resolve_confined_home_path(str(source.parent / new_name), self.home_dir)
+            destination = ensure_unprotected_path(
+                resolve_confined_home_path(str(source.parent / new_name), self.home_dir), self.home_dir
+            )
             overwrite = bool(args.get("overwrite", False))
             if destination.exists() and not overwrite:
                 raise FileExistsError(f"Target name already exists: {destination}. Explicit overwrite approval is required.")
@@ -3099,7 +3261,9 @@ class AgentState:
             }
 
         if tool == "delete_file":
-            target = resolve_confined_home_path(str(args.get("path", "")), self.home_dir)
+            target = ensure_unprotected_path(
+                resolve_confined_home_path(str(args.get("path", "")), self.home_dir), self.home_dir
+            )
             if not target.exists():
                 raise FileNotFoundError(f"File does not exist: {target}")
             if shutil.which("gio"):
@@ -3110,15 +3274,26 @@ class AgentState:
             raise RuntimeError("Safe deletion requires 'gio trash' so files are recoverable from Trash.")
 
         if tool == "list_directory":
-            target = resolve_confined_home_path(str(args.get("path", "") or str(self.home_dir)), self.home_dir)
+            target = ensure_unprotected_path(
+                resolve_confined_home_path(str(args.get("path", "") or str(self.home_dir)), self.home_dir),
+                self.home_dir,
+            )
             if not target.is_dir():
                 raise NotADirectoryError(f"Directory does not exist: {target}")
             limit = max(1, min(200, int(args.get("limit", 100))))
-            include_hidden = bool(args.get("includeHidden", False))
+            include_hidden = bool(args.get("includeHidden", args.get("showHidden", False)))
             entries: list[dict[str, Any]] = []
             for child in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+                if _is_protected_secret_name(child.name):
+                    continue
                 if not include_hidden and child.name.startswith("."):
                     continue
+                if child.is_symlink():
+                    try:
+                        resolved_child = child.resolve()
+                        ensure_unprotected_path(resolved_child, self.home_dir)
+                    except (PermissionError, ValueError, OSError):
+                        continue
                 try:
                     st = child.stat()
                     entries.append({
@@ -3138,7 +3313,10 @@ class AgentState:
             query = str(args.get("query", "")).strip().lower()
             if not query:
                 raise ValueError("search_files.query is required.")
-            base = resolve_confined_home_path(str(args.get("path", "") or str(self.home_dir)), self.home_dir)
+            base = ensure_unprotected_path(
+                resolve_confined_home_path(str(args.get("path", "") or str(self.home_dir)), self.home_dir),
+                self.home_dir,
+            )
             if not base.is_dir():
                 raise NotADirectoryError(f"Directory does not exist: {base}")
             limit = max(1, min(100, int(args.get("limit", 30))))
@@ -3146,8 +3324,12 @@ class AgentState:
             for root, dirs, files in os.walk(base):
                 dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("node_modules", ".git", "__pycache__", ".venv")]
                 for fname in files:
+                    if fname.startswith(".") or _is_protected_secret_name(fname):
+                        continue
+                    full = Path(root) / fname
+                    if full.is_symlink():
+                        continue
                     if query in fname.lower():
-                        full = Path(root) / fname
                         try:
                             st = full.stat()
                             matches.append({"name": fname, "path": str(full), "size": st.st_size})
@@ -3160,13 +3342,19 @@ class AgentState:
             return {"ok": True, "verified": True, "query": query, "matches": matches, "count": len(matches)}
 
         if tool == "make_directory":
-            target = resolve_confined_home_path(str(args.get("path", "")), self.home_dir)
+            target = ensure_unprotected_path(
+                resolve_confined_home_path(str(args.get("path", "")), self.home_dir), self.home_dir
+            )
             target.mkdir(parents=True, exist_ok=True)
             return {"ok": True, "verified": target.is_dir(), "path": str(target), "message": f"Created directory '{target}'."}
 
         if tool == "copy_file":
-            source = resolve_confined_home_path(str(args.get("source", "")), self.home_dir)
-            destination = resolve_confined_home_path(str(args.get("destination", "")), self.home_dir)
+            source = ensure_unprotected_path(
+                resolve_confined_home_path(str(args.get("source", "")), self.home_dir), self.home_dir
+            )
+            destination = ensure_unprotected_path(
+                resolve_confined_home_path(str(args.get("destination", "")), self.home_dir), self.home_dir
+            )
             overwrite = bool(args.get("overwrite", False))
             if not source.is_file():
                 raise FileNotFoundError(f"Source file does not exist: {source}")
@@ -3201,12 +3389,33 @@ class AgentState:
             scope = str(args.get("scope", "user")).strip().lower()
             if scope not in ("user", "system"):
                 raise ValueError("list_services.scope must be 'user' or 'system'.")
+            if not shutil.which("systemctl"):
+                return {
+                    "ok": True,
+                    "verified": False,
+                    "available": False,
+                    "scope": scope,
+                    "services": [],
+                    "count": 0,
+                    "message": "systemctl is not installed in this environment.",
+                }
             cmd = ["systemctl"]
             if scope == "user":
                 cmd.append("--user")
             cmd.extend(["list-units", "--type=service", "--no-pager", "--no-legend", "--plain"])
             rc, out, err = self.run_cmd(cmd, timeout=5.0)
             if rc != 0:
+                lower_err = (err or "").lower()
+                if any(s in lower_err for s in ("not been booted with systemd", "failed to connect", "no such file")):
+                    return {
+                        "ok": True,
+                        "verified": False,
+                        "available": False,
+                        "scope": scope,
+                        "services": [],
+                        "count": 0,
+                        "message": redact_secrets(err.strip()) or "systemd user bus unavailable.",
+                    }
                 raise RuntimeError(err.strip() or f"Failed to list {scope} services.")
             limit = max(1, min(100, int(args.get("limit", 40))))
             services: list[dict[str, str]] = []
@@ -3220,7 +3429,7 @@ class AgentState:
                         "sub": parts[3],
                         "description": parts[4] if len(parts) > 4 else "",
                     })
-            return {"ok": True, "verified": True, "scope": scope, "services": services, "count": len(services)}
+            return {"ok": True, "verified": True, "available": True, "scope": scope, "services": services, "count": len(services)}
 
         if tool == "get_installed_apps":
             limit = max(1, min(200, int(args.get("limit", 100))))
@@ -3248,33 +3457,73 @@ class AgentState:
             items = list(apps.values())
             return {"ok": True, "verified": True, "apps": items, "count": len(items)}
 
-        if tool == "run_terminal_command":
+        if tool in ("run_terminal_command", "run_command"):
             argv_raw = args.get("argv")
+            if argv_raw is None and isinstance(args.get("command"), str) and args.get("command", "").strip():
+                extra_args = args.get("args")
+                if extra_args is not None and not isinstance(extra_args, list):
+                    raise ValueError(f"{tool}.args must be a list of strings.")
+                argv_raw = [args["command"].strip(), *(extra_args or [])]
             if not isinstance(argv_raw, list) or not argv_raw or len(argv_raw) > 64:
-                raise ValueError("run_terminal_command.argv must be a non-empty list of up to 64 strings.")
+                raise ValueError(f"{tool}.argv must be a non-empty list of up to 64 strings.")
             argv = [str(t) for t in argv_raw]
             if any(not t or "\x00" in t for t in argv):
-                raise ValueError("run_terminal_command.argv contains empty or invalid arguments.")
+                raise ValueError(f"{tool}.argv contains empty or invalid arguments.")
             bin_name = Path(argv[0]).name.lower()
+            rest = [a.lower() for a in argv[1:]]
             joined = " ".join(argv)
-            # Defense-in-depth Level 3 hard blocks on the agent side too
-            if bin_name in ("sh", "bash", "zsh", "dash", "fish") and "-c" in argv:
-                raise ValueError("LEVEL 3 RESTRICTED: Shell -c wrapper is permanently blocked.")
-            if re.search(
+            # Defense-in-depth Level 3 hard blocks on the agent side
+            if bin_name in ("sh", "bash", "zsh", "dash", "fish") and any(
+                a == "-c" or (a.startswith("-") and "c" in a[1:]) for a in rest
+            ):
+                raise PermissionError("LEVEL 3 RESTRICTED: Shell -c wrapper is permanently blocked.")
+            if bin_name in ("env", "printenv"):
+                raise PermissionError("LEVEL 3 RESTRICTED: Environment dump commands are permanently blocked.")
+            if bin_name.startswith("mkfs") or bin_name in (
+                "fdisk", "parted", "wipefs", "dd", "shred", "sudo", "su",
+                "pkexec", "doas", "visudo", "passwd", "usermod", "insmod", "rmmod", "modprobe",
+            ) or re.search(
                 r"\b(mkfs|fdisk|parted|wipefs|dd|shred|sudo|su|pkexec|doas|visudo|passwd|usermod|insmod|rmmod|modprobe|ufw\s+disable|iptables)\b",
                 joined,
                 re.IGNORECASE,
             ):
-                raise ValueError(f"LEVEL 3 RESTRICTED: Command '{bin_name}' is permanently blocked.")
-            if re.search(r"(/etc/shadow|/etc/sudoers|\.ssh/id_|\.gnupg/|secrets\.env|agent-pairing\.json|\.env\b)", joined, re.IGNORECASE):
-                raise ValueError("LEVEL 3 RESTRICTED: Access to credential or secret paths is blocked.")
+                raise PermissionError(f"LEVEL 3 RESTRICTED: Command '{bin_name}' is permanently blocked.")
+            if bin_name == "git":
+                if ("reset" in rest and "--hard" in rest) or (
+                    "push" in rest and any(f in rest for f in ("--force", "-f", "--force-with-lease"))
+                ) or "-c" in rest:
+                    raise PermissionError("LEVEL 3 RESTRICTED: Destructive or config-override git command is blocked.")
+            if bin_name == "find" and any(f in rest for f in ("-exec", "-execdir", "-ok", "-okdir", "-delete")):
+                raise PermissionError("LEVEL 3 RESTRICTED: find -exec/-delete is permanently blocked.")
+            if bin_name == "chmod" and any(
+                re.match(r"^(?:[246]7\d\d|777)$", a) or "+s" in a for a in rest
+            ):
+                raise PermissionError("LEVEL 3 RESTRICTED: Privileged/world-writable chmod is permanently blocked.")
+            if bin_name == "systemctl" and any(v in rest for v in ("disable", "mask", "stop")):
+                raise PermissionError("LEVEL 3 RESTRICTED: systemctl disable/mask/stop is permanently blocked.")
+            if re.search(r"(/etc/shadow|/etc/sudoers|\.ssh/id_|\.gnupg/|secrets\.env|agent-pairing\.json|openultron-ydotoold\.service|(?<![A-Za-z0-9_])\.env\b)", joined, re.IGNORECASE):
+                raise PermissionError("LEVEL 3 RESTRICTED: Access to credential or secret paths is blocked.")
             if bin_name == "rm" and any(re.match(r"^-[a-z]*r[a-z]*f|^-[a-z]*f[a-z]*r|--no-preserve-root", t) for t in argv):
-                raise ValueError("LEVEL 3 RESTRICTED: Recursive forced rm is permanently blocked.")
+                raise PermissionError("LEVEL 3 RESTRICTED: Recursive forced rm is permanently blocked.")
 
             cwd_raw = str(args.get("cwd", "") or str(self.home_dir))
-            cwd_path = resolve_confined_home_path(cwd_raw, self.home_dir)
+            cwd_path = ensure_unprotected_path(resolve_confined_home_path(cwd_raw, self.home_dir), self.home_dir)
             if not cwd_path.is_dir():
                 raise NotADirectoryError(f"Working directory does not exist: {cwd_path}")
+
+            # Resolve symlink/path arguments so symlinked secret files (e.g., innocent.txt -> .env) are also caught -> 403
+            for tok in argv[1:]:
+                if tok.startswith("-") and "=" not in tok:
+                    continue
+                candidate = Path(tok) if Path(tok).is_absolute() else (cwd_path / tok)
+                try:
+                    resolved_tok = candidate.resolve()
+                    ensure_unprotected_path(resolved_tok, self.home_dir)
+                except PermissionError:
+                    raise
+                except OSError:
+                    pass
+
             timeout_s = max(1.0, min(60.0, float(args.get("timeoutSec", 15.0))))
             resolved_bin = shutil.which(argv[0])
             if not resolved_bin:
@@ -3711,6 +3960,7 @@ def make_handler(state: AgentState) -> type[BaseHTTPRequestHandler]:
                         "frame_stream_active": state.frame_stream_active,
                         "frame_buffer_size": len(state.frame_buffer),
                         "last_abort_signal": state.last_abort_signal,
+                        "portal": state.portal_bridge.get_status(),
                         "wake_word": state.wake_word.get_status(),
                         "generation": state.cancel_generation,
                         "timestamp": int(time.time()),
@@ -3720,6 +3970,17 @@ def make_handler(state: AgentState) -> type[BaseHTTPRequestHandler]:
                 return
             if path == "/v1/capabilities":
                 self._send_cors_and_json(HTTPStatus.OK, state.probe_capabilities(), origin)
+                return
+            if path == "/v1/portal/status":
+                self._send_cors_and_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "bridge": state.portal_bridge.get_status(),
+                        "capabilities": detect_portal_capabilities(),
+                    },
+                    origin,
+                )
                 return
             if path == "/v1/pacing":
                 mode = state._resolve_action_speed()
@@ -3866,6 +4127,25 @@ def make_handler(state: AgentState) -> type[BaseHTTPRequestHandler]:
                 self._send_cors_and_json(HTTPStatus.OK, result, origin)
                 return
 
+            if path == "/v1/portal/session":
+                try:
+                    result = state.portal_bridge.start_or_restore_session()
+                    self._send_cors_and_json(HTTPStatus.OK, result, origin)
+                except Exception as exc:
+                    self._send_cors_and_json(
+                        HTTPStatus.UNPROCESSABLE_ENTITY,
+                        {"ok": False, "error": redact_secrets(str(exc))},
+                        origin,
+                    )
+                return
+
+            if path == "/v1/portal/revoke":
+                reason = str(body.get("reason", "API portal revoke")).strip() or "API portal revoke"
+                clear_tok = bool(body.get("clear_restore_token", False))
+                result = state.portal_bridge.revoke_session(reason, clear_restore_token=clear_tok)
+                self._send_cors_and_json(HTTPStatus.OK, result, origin)
+                return
+
             if path in ("/vision/capture", "/v1/vision/capture"):
                 mode = str(body.get("mode", "full")).strip() or "full"
                 lang = str(body.get("lang", "eng+tam")).strip() or "eng+tam"
@@ -3899,6 +4179,12 @@ def make_handler(state: AgentState) -> type[BaseHTTPRequestHandler]:
                 try:
                     result = state.execute_tool(tool, args)
                     self._send_cors_and_json(HTTPStatus.OK, result, origin)
+                except PermissionError as exc:
+                    self._send_cors_and_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"ok": False, "error": redact_secrets(str(exc))},
+                        origin,
+                    )
                 except ValueError as exc:
                     self._send_cors_and_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}, origin)
                 except InterruptedError as exc:

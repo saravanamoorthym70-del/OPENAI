@@ -116,3 +116,11 @@ Generated directly from runtime inspection of `UniversalToolRegistry` (`server/u
 ## Reconciled Canonical Alias Mapping
 
 All 12 aliases are preserved for backward compatibility and inherit domain, scope, permission level, risk level, mutability, and reversibility from their canonical entry (`TOOL_CANONICAL_ALIASES` in `server/universalToolRegistry.ts`). Destructive/sensitive aliases (`mouse_click`, `mouse_double_click`, `mouse_right_click`, `run_command`) remain strictly Level 2.
+
+## Consolidated v3 Runtime Extensions
+
+- **Adaptive Pacing Modes**: `deliberate`, `balanced` (default), and `high_speed` via `GET/POST /v1/uae/pacing`, `POST /v1/voice/turn`, and voice commands (`"switch to deliberate mode"`, `"use high speed mode"`).
+- **Mid-Task Barge-In Steering**: Issuing a new actionable voice turn while a previous UAE task is `queued` or `running` cleanly cancels the prior task and marks `barge_in_redirected: true`.
+- **Bounded Closed-Loop Self-Correction**: Read-only tools retry up to 3 total attempts (`1 + maxReadOnlyRetries`) with exponential backoff; mutating tools never auto-retry (`mutation_uncertain`).
+- **Read-Only Overlay & Redacted Action Audit**: `GET /v1/uae/context`, `GET /v1/uae/tasks/:taskId`, and `GET /v1/realtime/environment` emit `overlay` metadata (`0..1000` `normalizedBounds`, `targetBoxes`, `pendingConfirmations`); `GET /v1/reliability/audit` exposes the user-isolated, secret-redacted 200-entry action ring buffer.
+

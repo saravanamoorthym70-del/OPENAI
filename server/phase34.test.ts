@@ -127,48 +127,59 @@ describe("Phase 3 — EN/Tamil/Tanglish voice approval parser", () => {
   });
 
   it("confirms and executes pending proposed YouTube action via 'yes' / 'ok' / 'aamam'", async () => {
-    let gen = 1;
-    const runtime = createCompanionRuntime({
-      getInterruptGeneration: () => gen,
-      bumpInterruptGeneration: () => ++gen,
-      recordUltronAction: () => {},
-    });
-
-    const convId = "yt-confirm-test";
-    for (const confirmPhrase of ["yes", "ok", "aamam"]) {
-      runtime.setPendingProposedAction(convId, {
-        tool: "open_url",
-        args: {
-          url: "https://www.youtube.com/results?search_query=tamil+song",
-          query: "tamil song",
-          service: "youtube",
-        },
-        intentSummary: 'Play "tamil song" on YouTube',
-        requiresConfirmation: false,
-        riskTier: "auto",
-        riskCategory: "navigate",
+    const prevDisable = process.env.ULTRON_DISABLE_PERSISTED_PAIRING;
+    const prevUrl = process.env.ULTRON_AGENT_URL;
+    process.env.ULTRON_DISABLE_PERSISTED_PAIRING = "1";
+    delete process.env.ULTRON_AGENT_URL;
+    try {
+      let gen = 1;
+      const runtime = createCompanionRuntime({
+        getInterruptGeneration: () => gen,
+        bumpInterruptGeneration: () => ++gen,
+        recordUltronAction: () => {},
       });
 
-      const resolved = await runtime.resolvePendingApprovalByVoice(confirmPhrase, undefined, {
-        conversationId: convId,
+      const convId = "yt-confirm-test";
+      for (const confirmPhrase of ["yes", "ok", "aamam"]) {
+        runtime.setPendingProposedAction(convId, {
+          tool: "open_url",
+          args: {
+            url: "https://www.youtube.com/results?search_query=tamil+song",
+            query: "tamil song",
+            service: "youtube",
+          },
+          intentSummary: 'Play "tamil song" on YouTube',
+          requiresConfirmation: false,
+          riskTier: "auto",
+          riskCategory: "navigate",
+        });
+
+        const resolved = await runtime.resolvePendingApprovalByVoice(confirmPhrase, undefined, {
+          conversationId: convId,
+        });
+        assert.equal(resolved.matched, true, `Expected matched for "${confirmPhrase}"`);
+        assert.equal(resolved.decision, "approve");
+        assert.equal(resolved.tool, "open_url");
+        assert.equal(resolved.status, "local_agent_disconnected");
+        assert.match(resolved.reply || "", /youtube\.com\/results\?search_query=tamil\+song/);
+        assert.equal(runtime.getPendingProposedAction(convId), null);
+      }
+
+      // Fallback extraction directly from previousAssistantMessage also works when store is empty
+      const resolvedFromHistory = await runtime.resolvePendingApprovalByVoice("yeah", undefined, {
+        conversationId: "fresh-conv",
+        previousAssistantMessage: "Would you like me to open your default browser to YouTube and search for 'aeroplane from scene'?",
       });
-      assert.equal(resolved.matched, true, `Expected matched for "${confirmPhrase}"`);
-      assert.equal(resolved.decision, "approve");
-      assert.equal(resolved.tool, "open_url");
-      assert.equal(resolved.status, "local_agent_disconnected");
-      assert.match(resolved.reply || "", /youtube\.com\/results\?search_query=tamil\+song/);
-      assert.equal(runtime.getPendingProposedAction(convId), null);
+      assert.equal(resolvedFromHistory.matched, true);
+      assert.equal(resolvedFromHistory.decision, "approve");
+      assert.equal(resolvedFromHistory.tool, "open_url");
+      assert.match(String(resolvedFromHistory.args?.url || ""), /aeroplane%20from%20scene/);
+    } finally {
+      if (prevDisable === undefined) delete process.env.ULTRON_DISABLE_PERSISTED_PAIRING;
+      else process.env.ULTRON_DISABLE_PERSISTED_PAIRING = prevDisable;
+      if (prevUrl === undefined) delete process.env.ULTRON_AGENT_URL;
+      else process.env.ULTRON_AGENT_URL = prevUrl;
     }
-
-    // Fallback extraction directly from previousAssistantMessage also works when store is empty
-    const resolvedFromHistory = await runtime.resolvePendingApprovalByVoice("yeah", undefined, {
-      conversationId: "fresh-conv",
-      previousAssistantMessage: "Would you like me to open your default browser to YouTube and search for 'aeroplane from scene'?",
-    });
-    assert.equal(resolvedFromHistory.matched, true);
-    assert.equal(resolvedFromHistory.decision, "approve");
-    assert.equal(resolvedFromHistory.tool, "open_url");
-    assert.match(String(resolvedFromHistory.args?.url || ""), /aeroplane%20from%20scene/);
   });
 });
 

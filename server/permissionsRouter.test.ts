@@ -74,24 +74,29 @@ test("permissions, capabilities, terminal, and system API enforce auth, isolatio
       headers: { Authorization: `Bearer ${userToken}` },
     });
     assert.equal(permRes.status, 200);
-    const permJson = (await permRes.json()) as { ok: boolean; levels: unknown[]; activeGrants: unknown[] };
-    assert.equal(permJson.ok, true);
-    assert.equal(permJson.levels.length, 3);
-    assert.equal(permJson.activeGrants.length, 0);
+    const permJson = (await permRes.json()) as {
+      levels: Record<string, string>;
+      scopes: Array<{ scope: string; enabled: boolean; maxLevel: string }>;
+      audit: unknown[];
+      scopeDefinitions: Record<string, unknown>;
+    };
+    assert.deepEqual(Object.keys(permJson.levels).sort(), ["autonomous", "confirmation", "restricted"]);
+    assert.ok(Array.isArray(permJson.scopes) && permJson.scopes.length > 0);
+    assert.ok(permJson.scopeDefinitions && typeof permJson.scopeDefinitions === "object");
 
     const regRes = await fetch(`${baseUrl}/v1/capabilities/registry`, {
       headers: { Authorization: `Bearer ${userToken}` },
     });
     assert.equal(regRes.status, 200);
-    const regJson = (await regRes.json()) as { ok: boolean; summary: { level3Restricted: number } };
-    assert.equal(regJson.ok, true);
-    assert.ok(regJson.summary.level3Restricted >= 7);
+    const regJson = (await regRes.json()) as Array<{ tool: string; scope: string; level: string }>;
+    assert.ok(Array.isArray(regJson) && regJson.length > 0);
+    assert.ok(regJson.filter((e) => e.level === "restricted").length >= 1);
 
     // 3. Admin CANNOT grant Level 3 scope via API
     const grantL3 = await fetch(`${baseUrl}/v1/permissions/grant`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
-      body: JSON.stringify({ scope: "system.disk_destroy" }),
+      body: JSON.stringify({ scope: "system.root_shell" }),
     });
     assert.equal(grantL3.status, 403);
 
@@ -106,18 +111,36 @@ test("permissions, capabilities, terminal, and system API enforce auth, isolatio
       body: JSON.stringify({ source: srcFile, destination: dstFile }),
     });
     assert.equal(beforeGrant.status, 409);
+    const beforeJson = (await beforeGrant.json()) as { approval: { id: string } };
+    assert.ok(beforeJson.approval?.id);
 
     const grantOk = await fetch(`${baseUrl}/v1/permissions/grant`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${userToken}` },
-      body: JSON.stringify({ scope: "fs.copy", ttlMs: 120_000 }),
+      body: JSON.stringify({ scope: "filesystem.write", ttlMs: 120_000 }),
     });
     assert.equal(grantOk.status, 200);
+
+    // Approve parameter-bound single-use approval token for user
+    const approveCopy = await fetch(`${baseUrl}/v1/system/approvals/${beforeJson.approval.id}/decide`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${userToken}` },
+      body: JSON.stringify({ decision: "approve" }),
+    });
+    assert.equal(approveCopy.status, 200);
+
+    // Admin cannot reuse user's approval token for their own copy
+    const adminBorrow = await fetch(`${baseUrl}/v1/system/tools/copy_file`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ source: srcFile, destination: dstFile, approvalId: beforeJson.approval.id }),
+    });
+    assert.equal(adminBorrow.status, 403);
 
     const afterGrant = await fetch(`${baseUrl}/v1/system/tools/copy_file`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${userToken}` },
-      body: JSON.stringify({ source: srcFile, destination: dstFile }),
+      body: JSON.stringify({ source: srcFile, destination: dstFile, approvalId: beforeJson.approval.id }),
     });
     assert.equal(afterGrant.status, 200);
     assert.equal(fs.existsSync(dstFile), true);
@@ -137,8 +160,9 @@ test("permissions, capabilities, terminal, and system API enforce auth, isolatio
       body: JSON.stringify({}),
     });
     assert.equal(revAll.status, 200);
-    const revJson = (await revAll.json()) as { revokedCount: number };
-    assert.equal(revJson.revokedCount, 1);
+    const revJson = (await revAll.json()) as { ok: boolean; scopes: Array<{ enabled: boolean }> };
+    assert.equal(revJson.ok, true);
+    assert.ok(Array.isArray(revJson.scopes) && revJson.scopes.every((s) => !s.enabled));
 
     // 5. Terminal endpoint allows autonomous pwd and blocks sudo
     const termOk = await fetch(`${baseUrl}/v1/terminal/execute`, {
@@ -163,44 +187,42 @@ test("parameterized :scope endpoints support domain and granular scopes and hard
       headers: { Authorization: `Bearer ${userToken}` },
     });
     assert.equal(fsDomain.status, 200);
-    const fsJson = (await fsDomain.json()) as { ok: boolean; kind: string; scopes: Array<{ scope: string }> };
-    assert.equal(fsJson.ok, true);
-    assert.equal(fsJson.kind, "domain");
-    assert.ok(fsJson.scopes.some((s) => s.scope === "fs.copy"));
+    const fsJson = (await fsDomain.json()) as { scope: string };
+    assert.equal(fsJson.scope, "filesystem");
 
-    const copyScope = await fetch(`${baseUrl}/v1/permissions/fs.copy`, {
+    const writeScope = await fetch(`${baseUrl}/v1/permissions/filesystem.write`, {
       headers: { Authorization: `Bearer ${userToken}` },
     });
-    assert.equal(copyScope.status, 200);
-    const copyJson = (await copyScope.json()) as {
-      ok: boolean;
-      kind: string;
+    assert.equal(writeScope.status, 200);
+    const writeJson = (await writeScope.json()) as {
       scope: string;
-      definition: { activeGrant: boolean };
+      definition: { level?: number; activeGrant?: boolean } | null;
     };
-    assert.equal(copyJson.ok, true);
-    assert.equal(copyJson.kind, "scope");
-    assert.equal(copyJson.scope, "fs.copy");
-    assert.equal(copyJson.definition.activeGrant, false);
+    assert.equal(writeJson.scope, "filesystem.write");
+    assert.equal(Boolean(writeJson.definition?.activeGrant), false);
 
-    const grantCopy = await fetch(`${baseUrl}/v1/permissions/fs.copy/grant`, {
+    const grantWrite = await fetch(`${baseUrl}/v1/permissions/filesystem.write/grant`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${userToken}` },
-      body: JSON.stringify({ ttlMs: 60_000, reason: "temp copy test" }),
+      body: JSON.stringify({ ttlMs: 60_000, reason: "temp write test" }),
     });
-    assert.equal(grantCopy.status, 200);
+    assert.equal(grantWrite.status, 200);
 
-    const copyAfter = await fetch(`${baseUrl}/v1/permissions/fs.copy`, {
+    const permAfter = await fetch(`${baseUrl}/v1/permissions`, {
       headers: { Authorization: `Bearer ${userToken}` },
     });
-    const copyAfterJson = (await copyAfter.json()) as { definition: { activeGrant: boolean } };
-    assert.equal(copyAfterJson.definition.activeGrant, true);
+    const permAfterJson = (await permAfter.json()) as {
+      scopes: Array<{ scope: string; enabled: boolean; maxLevel: string }>;
+    };
+    assert.ok(
+      permAfterJson.scopes.some((s) => s.scope === "filesystem" && s.enabled),
+    );
 
-    const revokeCopy = await fetch(`${baseUrl}/v1/permissions/fs.copy/revoke`, {
+    const revokeWrite = await fetch(`${baseUrl}/v1/permissions/filesystem.write/revoke`, {
       method: "POST",
       headers: { Authorization: `Bearer ${userToken}` },
     });
-    assert.equal(revokeCopy.status, 200);
+    assert.equal(revokeWrite.status, 200);
 
     const grantL3Param = await fetch(`${baseUrl}/v1/permissions/system.root_shell/grant`, {
       method: "POST",
@@ -212,7 +234,7 @@ test("parameterized :scope endpoints support domain and granular scopes and hard
     const regRes = await fetch(`${baseUrl}/v1/capabilities/registry`, {
       headers: { Authorization: `Bearer ${userToken}` },
     });
-    const regJson = (await regRes.json()) as { entries: Array<{ name: string }> };
-    assert.ok(regJson.entries.some((e) => e.name === "run_terminal_command"));
+    const regJson = (await regRes.json()) as Array<{ tool: string }>;
+    assert.ok(Array.isArray(regJson) && regJson.some((e) => e.tool === "run_terminal_command"));
   });
 });

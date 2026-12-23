@@ -5,7 +5,12 @@ import { redactSecrets } from "./safety.ts";
 import type { PermissionManager } from "./permissionManager.ts";
 import type { PersistentMemoryStore } from "./memoryStore.ts";
 import type { AuditLogger } from "./security.ts";
-import type { UaeTaskRecord, UaeTaskStep, UniversalActionEngine } from "./universalActionEngine.ts";
+import type {
+  UaeTaskRecord,
+  UaeTaskStep,
+  UaeToolActionEvent,
+  UniversalActionEngine,
+} from "./universalActionEngine.ts";
 import type { ProviderDiagnosticResult } from "./readinessEngine.ts";
 
 export type FailureCategory =
@@ -130,6 +135,10 @@ export interface HealthReport {
     totalMemoryMb: number;
     diskFreeMb: number | null;
   };
+}
+
+export interface ActionAuditEntry extends UaeToolActionEvent {
+  id: string;
 }
 
 export interface ReliabilityEngineDeps {
@@ -537,6 +546,8 @@ export class ReliabilityEngine {
   }> = [];
   private readonly maxRecoveryAttempts: number;
   private readonly recoveryTimeoutMs: number;
+  private readonly actionAuditBuffer: ActionAuditEntry[] = [];
+  private readonly maxActionAuditEntries = 200;
   private detailedProviderGetter: (() => ProviderDiagnosticResult[] | null) | undefined;
 
   constructor(deps: ReliabilityEngineDeps) {
@@ -548,6 +559,35 @@ export class ReliabilityEngine {
 
   setProviderDiagnosticsGetter(getter: () => ProviderDiagnosticResult[] | null): void {
     this.detailedProviderGetter = getter;
+  }
+
+  recordToolAction(event: UaeToolActionEvent): ActionAuditEntry {
+    const entry: ActionAuditEntry = {
+      id: `aud_${crypto.randomBytes(5).toString("hex")}`,
+      userId: event.userId,
+      taskId: event.taskId,
+      stepId: event.stepId,
+      toolId: event.toolId,
+      scope: event.scope,
+      riskLevel: event.riskLevel,
+      outcome: event.outcome,
+      durationMs: Math.max(0, Math.round(event.durationMs)),
+      detail: redactSecrets(String(event.detail || "")).slice(0, 260),
+      ts: event.ts || Date.now(),
+    };
+    this.actionAuditBuffer.unshift(entry);
+    if (this.actionAuditBuffer.length > this.maxActionAuditEntries) {
+      this.actionAuditBuffer.length = this.maxActionAuditEntries;
+    }
+    return entry;
+  }
+
+  getActionAudit(userId: string, limit = 50): ActionAuditEntry[] {
+    const bounded = Math.max(1, Math.min(this.maxActionAuditEntries, Math.floor(limit || 50)));
+    return this.actionAuditBuffer
+      .filter((entry) => entry.userId === userId)
+      .slice(0, bounded)
+      .map((entry) => ({ ...entry }));
   }
 
   private getDiskFreeMb(): number | null {

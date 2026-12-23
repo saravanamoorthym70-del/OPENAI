@@ -466,7 +466,10 @@ function matchMixedTask(
   if (openAndDoMatch?.[1] && openAndDoMatch?.[2]) {
     const openPart = openAndDoMatch[1].trim();
     const restPart = openAndDoMatch[2].trim();
-    if (/^youtube$/i.test(openPart) && /^(?:play|search|find|look\s+up)\b/i.test(restPart)) {
+    if (
+      /^youtube(?:\s+(?:in|on|using|via)\s+(?:the\s+)?(?:google\s+chrome|chrome|firefox|mozilla\s+firefox|brave|edge|browser))?$/i.test(openPart) &&
+      /^(?:play|stream|put\s+on|search|find|look\s+up)\b/i.test(restPart)
+    ) {
       return null;
     }
     const openCmd = parseDesktopVoiceCommand(`open ${openPart}`);
@@ -527,8 +530,36 @@ function matchMixedTask(
     }
   }
 
-  // Pattern 6: Cross-app YouTube + VS Code / notes / file creation
-  if (/\byoutube\b/i.test(lower) && /\b(?:vs\s*code|vscode|notes?|file)\b/i.test(lower)) {
+  // Pattern 5b: "Prepare my workspace and open VS Code"
+  if (/\bprepare\s+(?:my\s+)?workspace\b/i.test(lower) && /\bopen\s+(?:vs\s*code|vscode|terminal|editor|code)\b/i.test(lower)) {
+    const openMatch = text.match(/\bopen\s+([a-zA-Z0-9 ._-]+)$/i);
+    const appTarget = openMatch?.[1]?.trim() || "VS Code";
+    const openCmd = parseDesktopVoiceCommand(`open ${appTarget}`);
+    return makeClassification({
+      intent: "mixed_task",
+      confidence: 0.92,
+      reason: `Workspace preparation combined with opening ${appTarget}.`,
+      language,
+      planSteps: [
+        { id: "step_1", kind: "developer", description: "Check repository status and branch" },
+        { id: "step_2", kind: "developer", description: "List relevant workspace files" },
+        {
+          id: "step_3",
+          kind: "desktop",
+          description: openCmd?.intentSummary || `Open ${appTarget}`,
+          desktopCommand: openCmd ?? undefined,
+          requiresConfirmation: openCmd?.requiresConfirmation ?? false,
+        },
+      ],
+    });
+  }
+
+  // Pattern 6: Cross-app YouTube + VS Code / notes / file creation (do NOT catch pure YouTube play/open in Chrome)
+  if (
+    /\byoutube\b/i.test(lower) &&
+    /\b(?:vs\s*code|vscode|notes?|file)\b/i.test(lower) &&
+    !/^(?:please\s+)?(?:open|launch|go\s+to)\s+youtube(?:\s+(?:in|on|using|via)\s+(?:the\s+)?(?:google\s+chrome|chrome|firefox|browser))?\s+and\s+(?:play|stream|search)\b/i.test(lower)
+  ) {
     const createNotes = /\b(?:create|write|make|save)\b/i.test(lower);
     return makeClassification({
       intent: "mixed_task",
@@ -716,7 +747,7 @@ export function classifyIntent(
     /\b(?:youtube|google|github|amazon|wikipedia|gmail|whatsapp|chatgpt|spotify\s+web|reddit|stackoverflow|linkedin|instagram|facebook|netflix|notion|figma|claude|gemini|perplexity|huggingface|npmjs|pypi)\b/i.test(
       lower,
     ) ||
-    /^(?:please\s+)?(?:play|stream|put\s+on|go\s+to|visit|navigate\s+to)\s+/i.test(lower) ||
+    /^(?:(?:please|pls|konjam|machan|hey|ok(?:ay)?|hi)\s+)*(?:play|stream|put\s+on|go\s+to|visit|navigate\s+to)\s+/i.test(lower) ||
     /https?:\/\//i.test(lower) ||
     /\.(?:com|org|net|io|dev|ai|app|edu|gov|in|co|me|tv|xyz|info|uk|de|fr|jp|cc|gg|so|tech|cloud|site|online|store|news|wiki)\b/i.test(lower)
   ) {
@@ -956,7 +987,7 @@ export function groundingBoxToOverlayAnnotation(
 }
 
 const HIGH_RISK_ACTION_RE =
-  /\b(rm\s+-rf|rm\s+-r|delete\s+(?:the\s+|this\s+|all\s+)?(?:file|folder|directory|message|email|record|data|account|it)|remove\s+(?:the\s+|this\s+|all\s+)?(?:file|folder|directory|app|package)s?|erase\s+|empty\s+trash|trash\s+(?:the\s+|this\s+)?|wipe\s+(?:disk|drive|my|all)|format\s+(?:usb|disk|drive|partition)|shutdown|reboot|poweroff|send\s+(?:the\s+|this\s+|a\s+)?(?:email|mail|message|reply|dm|text|it)|(?:hit|press|click)\s+send|email\s+\w+|submit\s+(?:the\s+|this\s+)?(?:form|order|payment|application|it)|purchase\b|buy\s+|checkout|place\s+(?:the\s+)?order|pay\s+(?:now|for|with|the\s+)|complete\s+(?:the\s+)?payment|confirm\s+(?:the\s+)?(?:payment|order|purchase|delete|send)|wire\s+\$?\d|transfer\s+(?:money|funds)|overwrite\b|replace\s+(?:the\s+)?file|run\s+(?:shell|bash|sudo|command|this\s+script)|execute\s+(?:bash|shell|script|command)|sudo\s+|chmod\s+|curl\b[^|\n]*\|\s*(?:ba)?sh|git\s+push\s+--force|git\s+reset\s+--hard|apt\s+(?:install|remove|purge)|dpkg\s+-i|killall\b|drop\s+table|truncate\s+)\b/i;
+  /\b(rm\s+-rf|rm\s+-r|delete\s+(?:the\s+|this\s+|all\s+|my\s+)?(?:files?|folders?|director(?:y|ies)|messages?|emails?|records?|data|accounts?|it)|remove\s+(?:the\s+|this\s+|all\s+|my\s+)?(?:files?|folders?|director(?:y|ies)|apps?|packages?)|erase\s+|empty\s+trash|trash\s+(?:the\s+|this\s+)?|wipe\s+(?:the\s+)?(?:disk|drive|my|all)|format\s+(?:the\s+|this\s+|my\s+)?(?:usb|disk|drive|partition)|shutdown|reboot|poweroff|send\s+(?:the\s+|this\s+|a\s+)?(?:email|mail|message|reply|dm|text|it)|(?:hit|press|click)\s+send|email\s+\w+|submit\s+(?:the\s+|this\s+)?(?:form|order|payment|application|it)|purchase\b|buy\s+|checkout|place\s+(?:the\s+)?order|pay\s+(?:now|for|with|the\s+)|complete\s+(?:the\s+)?payment|confirm\s+(?:the\s+)?(?:payment|order|purchase|delete|send)|wire\s+\$?\d|transfer\s+(?:money|funds)|overwrite\b|replace\s+(?:the\s+)?file|run\s+(?:shell|bash|sudo|command|this\s+script)|execute\s+(?:bash|shell|script|command)|sudo\s+|chmod\s+|curl\b[^|\n]*\|\s*(?:ba)?sh|git\s+push\s+--force|git\s+reset\s+--hard|apt\s+(?:install|remove|purge)|dpkg\s+-i|killall\b|drop\s+table|truncate\s+)\b/i;
 
 export function isHighRiskActionPhrase(text: string): boolean {
   if (!text || typeof text !== "string") return false;

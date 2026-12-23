@@ -14,11 +14,14 @@ import {
   type ParsedDesktopVoiceCommand,
 } from "./voiceCommandRouter.ts";
 import { redactSecrets } from "./safety.ts";
-import type {
-  UaeApprovalRecord,
-  UaeTaskRecord,
-  UaeTaskStep,
-  UniversalActionEngine,
+import {
+  normalizeUaePacingMode,
+  parseUaePacingCommand,
+  type UaeApprovalRecord,
+  type UaePacingMode,
+  type UaeTaskRecord,
+  type UaeTaskStep,
+  type UniversalActionEngine,
 } from "./universalActionEngine.ts";
 import type { HealthReport, ReliabilityEngine } from "./reliabilityEngine.ts";
 import type { ProviderDiagnosticResult, ReadinessEngine } from "./readinessEngine.ts";
@@ -60,6 +63,7 @@ export interface UnifiedVoiceContext {
   } | null;
   currentApplicationContext: string | null;
   interactionMode: VoiceInteractionMode;
+  pacingMode: UaePacingMode;
   languagePreference: DetectedLanguage;
   previousUserMessage?: string;
   previousAssistantMessage?: string;
@@ -105,6 +109,7 @@ export interface UnifiedVoiceResponse {
   conversationId: string;
   context: UnifiedVoiceContext;
   stop_speech?: boolean;
+  barge_in_redirected?: boolean;
   duplicate?: boolean;
   suppressedReason?: string;
   plan?: UaeTaskStep[];
@@ -189,7 +194,11 @@ export class VoiceIntelligenceBridge {
   getOrCreateContext(
     userId: string,
     conversationId?: string,
-    defaults?: { interactionMode?: VoiceInteractionMode; languagePreference?: DetectedLanguage },
+    defaults?: {
+      interactionMode?: VoiceInteractionMode;
+      languagePreference?: DetectedLanguage;
+      pacingMode?: UaePacingMode;
+    },
   ): UnifiedVoiceContext {
     const cid =
       conversationId?.trim() ||
@@ -208,6 +217,7 @@ export class VoiceIntelligenceBridge {
         lastRecoveryResult: null,
         currentApplicationContext: null,
         interactionMode: defaults?.interactionMode ?? "voice",
+        pacingMode: defaults?.pacingMode ?? this.deps.uaeEngine.getPacingMode(userId),
         languagePreference: defaults?.languagePreference ?? "en-IN",
         updatedAt: Date.now(),
       };
@@ -215,6 +225,7 @@ export class VoiceIntelligenceBridge {
     } else {
       if (defaults?.interactionMode) ctx.interactionMode = defaults.interactionMode;
       if (defaults?.languagePreference) ctx.languagePreference = defaults.languagePreference;
+      if (defaults?.pacingMode) ctx.pacingMode = defaults.pacingMode;
     }
     this.latestConversationByUser.set(userId, cid);
     this.syncContextFromEngines(ctx);
@@ -223,6 +234,7 @@ export class VoiceIntelligenceBridge {
 
   private syncContextFromEngines(ctx: UnifiedVoiceContext): void {
     const uaeCtx = this.deps.uaeEngine.getContext(ctx.userId);
+    ctx.pacingMode = uaeCtx.pacingMode;
     if (uaeCtx.currentApp && !ctx.currentApplicationContext) {
       ctx.currentApplicationContext = uaeCtx.currentApp;
     }
@@ -375,6 +387,7 @@ export class VoiceIntelligenceBridge {
     transcript: string;
     conversationId?: string;
     interactionMode?: VoiceInteractionMode;
+    pacingMode?: UaePacingMode;
     languageOverride?: DetectedLanguage;
     projectId?: string;
     signal?: AbortSignal;
@@ -383,9 +396,13 @@ export class VoiceIntelligenceBridge {
     const rawText = String(params.transcript || "");
     const recognizedText = redactSecrets(normalizeVoiceTranscript(rawText));
     const detectedLang = params.languageOverride || detectLanguage(rawText);
+    if (params.pacingMode) {
+      this.deps.uaeEngine.setPacingMode(params.userId, normalizeUaePacingMode(params.pacingMode));
+    }
     const ctx = this.getOrCreateContext(params.userId, params.conversationId, {
       interactionMode: params.interactionMode ?? "voice",
       languagePreference: detectedLang,
+      pacingMode: params.pacingMode ? normalizeUaePacingMode(params.pacingMode) : undefined,
     });
 
     // Optional live window context refresh (safe, never stores screenshots)
@@ -803,6 +820,27 @@ export class VoiceIntelligenceBridge {
       }
     }
 
+    // 3b. ADAPTIVE PACING MODE COMMANDS ("switch to deliberate mode", "use high speed mode")
+    const requestedPacing = parseUaePacingCommand(recognizedText);
+    if (requestedPacing) {
+      this.deps.uaeEngine.setPacingMode(params.userId, requestedPacing);
+      ctx.pacingMode = requestedPacing;
+      return buildResp({
+        ok: true,
+        detected_intent: "PACING_MODE_UPDATED",
+        routing_target: "uae",
+        task_id: ctx.currentTaskId,
+        execution_status: "completed",
+        permission_status: "not_required",
+        verification_status: "verified",
+        spoken_response: localizedMessage(detectedLang, {
+          en: `Switched execution pacing to ${requestedPacing.replace("_", " ")} mode.`,
+          ta: `செயல் வேகம் ${requestedPacing} நிலைக்கு மாற்றப்பட்டது.`,
+          tanglish: `Execution pacing ${requestedPacing} mode-ku maathitten.`,
+        }),
+      });
+    }
+
     // 4. INTERRUPTED MUTATING TRANSCRIPT & RAPID DUPLICATE TRANSCRIPT SUPPRESSION
     const normalizedLower = recognizedText.toLowerCase();
     const interruptedMut = this.interruptedMutatingTranscripts.get(`${params.userId}:${normalizedLower}`);
@@ -930,12 +968,24 @@ export class VoiceIntelligenceBridge {
     }
 
     // 6c. ACTIONABLE EXECUTION -> UAE ORCHESTRATION (multi-step, desktop, developer, screen, web research)
+    // Mid-task barge-in steering: if an active UAE task is currently running/queued, cancel it cleanly first.
+    let bargeInRedirected = false;
+    if (ctx.currentTaskId) {
+      const activePrev = this.deps.uaeEngine.getTask(ctx.currentTaskId, params.userId);
+      if (activePrev && (activePrev.status === "running" || activePrev.status === "queued")) {
+        this.deps.uaeEngine.stopTask(activePrev.taskId, params.userId);
+        await this.deps.onStopSpeech?.(params.userId, `Barge-in redirected by new command (${activePrev.taskId})`);
+        bargeInRedirected = true;
+      }
+    }
+
     const handoff = this.shouldHandoffToUae(recognizedText, intent);
     const created = this.deps.uaeEngine.createTask({
       userId: params.userId,
       projectId: params.projectId || "global",
       goal: recognizedText,
       source: params.interactionMode === "voice" || params.interactionMode === "skydive" ? "voice" : "text",
+      pacingMode: ctx.pacingMode,
       autoStart: false,
     });
 
@@ -1037,6 +1087,7 @@ export class VoiceIntelligenceBridge {
       execution_status: finalTask.status,
       permission_status: permissionStatus,
       verification_status: verificationStatus,
+      barge_in_redirected: bargeInRedirected || undefined,
       plan: finalTask.steps,
       pendingApprovals,
       task: finalTask,

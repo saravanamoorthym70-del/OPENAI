@@ -102,7 +102,13 @@ export interface CompanionRuntime {
     screenWidth?: number;
     screenHeight?: number;
     normalizedBounds: { minX: number; minY: number; maxX: number; maxY: number };
+    clipboardPreview?: string | null;
   };
+  syncClipboard: (text: string | null) => void;
+  executeDesktopToolDirect: (
+    tool: string,
+    args: Record<string, unknown>,
+  ) => Promise<{ ok: boolean; executed: boolean; verified: boolean; detail: string; data?: unknown; disconnected?: boolean }>;
   getActiveAiProvider: () => Promise<{
     provider: "gemini" | "nvidia" | "omniroute" | "ollama" | "unconfigured";
     activeProvider: string;
@@ -253,7 +259,7 @@ interface LocalAgentConfig {
 export interface CompanionRouterDeps {
   getInterruptGeneration: () => number;
   bumpInterruptGeneration: () => number;
-  recordUltronAction: (tool: string, args: Record<string, unknown>, result: string, channel?: string) => void;
+  recordUltronAction?: (tool: string, args: Record<string, unknown>, result: string, channel?: string) => void;
   getUserId?: (req: Request) => string;
   circuitBreaker?: {
     isOpen: (service: "omniroute" | "gemini" | "nvidia" | "ollama" | "local_agent") => boolean;
@@ -382,6 +388,7 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
   let pairingPersisted = false;
 
   const loadPersistedPairing = (): { url: string; token: string } | null => {
+    if (process.env.ULTRON_DISABLE_PERSISTED_PAIRING === "1") return null;
     try {
       if (!fs.existsSync(pairingConfigPath)) return null;
       const parsed = JSON.parse(fs.readFileSync(pairingConfigPath, "utf8")) as {
@@ -678,7 +685,7 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
         sessionManager.setSessionState(mappedStatus === "permission_required" ? "permission_required" : "error", {
           error: errDetail,
         });
-        deps.recordUltronAction(tool, args, `FAILED: ${errDetail}`, "companion");
+        deps.recordUltronAction?.(tool, args, `FAILED: ${errDetail}`, "companion");
         return {
           status: mappedStatus,
           executed: false,
@@ -709,6 +716,22 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
             : typeof resp.data.activeWindow === "string"
               ? resp.data.activeWindow
               : undefined;
+        const rawBounds =
+          (resp.data.normalized_bounds as Record<string, unknown> | undefined) ??
+          (resp.data.normalizedBounds as Record<string, unknown> | undefined);
+        const frameBounds =
+          rawBounds &&
+          typeof rawBounds.minX === "number" &&
+          typeof rawBounds.minY === "number" &&
+          typeof rawBounds.maxX === "number" &&
+          typeof rawBounds.maxY === "number"
+            ? {
+                minX: rawBounds.minX,
+                minY: rawBounds.minY,
+                maxX: rawBounds.maxX,
+                maxY: rawBounds.maxY,
+              }
+            : undefined;
         sessionManager.visual.ingestFrame({
           imageDataUrl: typeof resp.data.imageDataUrl === "string" ? resp.data.imageDataUrl : undefined,
           frameSha256: typeof resp.data.frame_sha256 === "string" ? resp.data.frame_sha256 : undefined,
@@ -717,6 +740,7 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
           activeWindow: frameActiveWindow,
           width: frameWidth,
           height: frameHeight,
+          normalizedBounds: frameBounds,
         });
       } else if (tool === "read_ocr" && typeof resp.data?.ocrText === "string") {
         sessionManager.visual.updateOcrText(resp.data.ocrText);
@@ -725,6 +749,10 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
         Array.isArray(resp.data?.controls)
       ) {
         sessionManager.visual.updateAccessibilityNodes(resp.data.controls as AccessibilityNode[]);
+      } else if ((tool === "read_clipboard" || tool === "clipboard_read") && typeof resp.data?.text === "string") {
+        sessionManager.visual.updateClipboard(resp.data.text);
+      } else if ((tool === "write_clipboard" || tool === "clipboard_write") && typeof args.text === "string") {
+        sessionManager.visual.updateClipboard(args.text);
       }
 
       sessionManager.resume(true);
@@ -733,7 +761,7 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
           ? redactSecrets(resp.data.message)
           : `Executed and verified ${tool} via local Linux agent.`;
 
-      deps.recordUltronAction(tool, args, detail, "companion");
+      deps.recordUltronAction?.(tool, args, detail, "companion");
       return {
         status: "executed",
         executed: true,
@@ -2857,6 +2885,7 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
       screenWidth: meta.width ?? undefined,
       screenHeight: meta.height ?? undefined,
       normalizedBounds: meta.normalizedBounds,
+      clipboardPreview: meta.clipboardPreview ?? null,
     };
   };
 
@@ -3381,6 +3410,22 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
               : typeof visionRes.data.screen_height === "number"
                 ? visionRes.data.screen_height
                 : undefined;
+          const rawVisionBounds =
+            (visionRes.data.normalized_bounds as Record<string, unknown> | undefined) ??
+            (visionRes.data.normalizedBounds as Record<string, unknown> | undefined);
+          const vBounds =
+            rawVisionBounds &&
+            typeof rawVisionBounds.minX === "number" &&
+            typeof rawVisionBounds.minY === "number" &&
+            typeof rawVisionBounds.maxX === "number" &&
+            typeof rawVisionBounds.maxY === "number"
+              ? {
+                  minX: rawVisionBounds.minX,
+                  minY: rawVisionBounds.minY,
+                  maxX: rawVisionBounds.maxX,
+                  maxY: rawVisionBounds.maxY,
+                }
+              : undefined;
           sessionManager.visual.ingestFrame({
             imageDataUrl: capturedImageDataUrl,
             frameSha256: typeof visionRes.data.frame_sha256 === "string" ? visionRes.data.frame_sha256 : "vision",
@@ -3388,6 +3433,7 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
             activeWindow,
             width: vWidth,
             height: vHeight,
+            normalizedBounds: vBounds,
           });
         }
         const ocrFromVision =
@@ -3662,6 +3708,18 @@ export function createCompanionRuntime(deps: CompanionRouterDeps): CompanionRunt
       persisted: pairingPersisted,
     }),
     getScreenStatus,
+    syncClipboard: (text) => sessionManager.visual.updateClipboard(text),
+    executeDesktopToolDirect: async (tool, args) => {
+      const outcome = await executeOnLocalAgent(tool, args, deps.getInterruptGeneration());
+      return {
+        ok: outcome.executed && outcome.verified,
+        executed: outcome.executed,
+        verified: outcome.verified,
+        detail: outcome.detail,
+        data: outcome.result,
+        disconnected: outcome.status === "requires_local_agent",
+      };
+    },
     getActiveAiProvider,
     streamConversation,
     executeVoiceDesktopCommand,
