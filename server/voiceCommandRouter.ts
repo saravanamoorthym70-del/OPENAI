@@ -167,6 +167,39 @@ export function stripBrowserModifier(raw: string): string {
   return out;
 }
 
+export function extractBrowserModifier(raw: string): "chrome" | "firefox" | "brave" | "edge" | undefined {
+  const m = raw.trim().match(/(?:^|\s+)(?:in|on|using|via)\s+(?:the\s+)?(?:google\s+chrome|chrome|firefox|mozilla\s+firefox|brave|edge|browser)(?:\s+browser)?$/i);
+  if (!m) return undefined;
+  const mod = m[0].toLowerCase();
+  if (mod.includes("chrome")) return "chrome";
+  if (mod.includes("firefox")) return "firefox";
+  if (mod.includes("brave")) return "brave";
+  if (mod.includes("edge")) return "edge";
+  return undefined;
+}
+
+const GENERIC_PLAY_WORD_RE = /^(?:songs?|music|tracks?|tunes?)$/i;
+const LANG_OR_MOOD_SONG_RE =
+  /^(tamil|english|hindi|telugu|malayalam|kannada|punjabi|chill|lofi|lo-fi|party|melody|sad|love|kuthu|pop|rock|jazz|hip[\s-]?hop|classical|workout|study|ambient|trending|new|old|retro|instrumental|acoustic)\s+(?:songs?|music|tracks?|tunes?)$/i;
+
+export function cleanYouTubePlayQuery(rawQuery: string, autoplay: boolean): string {
+  let cleaned = stripBrowserModifier(stripConversationalFillers(rawQuery));
+  if (!autoplay) return cleaned;
+  // Strip leading generic quantifiers like "any ", "random ", "some " for playable song queries
+  const stripped = cleaned.replace(/^(?:(?:any|random|some)\s+)+/i, "").trim();
+  if (stripped) cleaned = stripped;
+  const aStripped = cleaned.replace(/^a\s+(?=(?:random|tamil|english|hindi|telugu|malayalam|kannada|punjabi|chill|lofi|lo-fi|party|melody|sad|love|kuthu|pop|rock|jazz|hip[\s-]?hop|classical|workout|study|ambient|trending|latest|new|old|retro|instrumental|acoustic|song|songs|music|track|tracks|tune|tunes)\b)/i, "").trim();
+  if (aStripped) cleaned = aStripped;
+  if (GENERIC_PLAY_WORD_RE.test(cleaned)) {
+    return "latest tamil hit songs";
+  }
+  const langMatch = cleaned.match(LANG_OR_MOOD_SONG_RE);
+  if (langMatch?.[1]) {
+    return `latest ${langMatch[1].toLowerCase()} hit songs`;
+  }
+  return cleaned;
+}
+
 export function resolveSiteOrDomainUrl(rawTarget: string): { url: string; label: string; service?: string } | null {
   const cleaned = stripBrowserModifier(stripConversationalFillers(rawTarget));
   if (!cleaned || /[\x00-\x1f"'`<>|;$]/.test(cleaned)) {
@@ -466,13 +499,21 @@ export function parseDesktopVoiceCommand(rawInput: string): ParsedDesktopVoiceCo
     rawQuery: string,
     verbLabel: string,
     autoplay = true,
+    browser?: "chrome" | "firefox" | "brave" | "edge",
   ): ParsedDesktopVoiceCommand => {
-    const cleanQuery = stripBrowserModifier(stripConversationalFillers(rawQuery));
+    const cleanQuery = cleanYouTubePlayQuery(rawQuery, autoplay);
     const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(cleanQuery)}`;
+    const browserSuffix = browser ? ` in ${browser.charAt(0).toUpperCase() + browser.slice(1)}` : "";
     return makeParsed(
       "open_url",
-      { url, query: cleanQuery, service: "youtube", ...(autoplay ? { autoplay: true } : {}) },
-      `${verbLabel} "${cleanQuery}" on YouTube`,
+      {
+        url,
+        query: cleanQuery,
+        service: "youtube",
+        ...(autoplay ? { autoplay: true } : {}),
+        ...(browser ? { browser } : {}),
+      },
+      `${verbLabel} "${cleanQuery}" on YouTube${browserSuffix}`,
     );
   };
 
@@ -481,30 +522,35 @@ export function parseDesktopVoiceCommand(rawInput: string): ParsedDesktopVoiceCo
 
   // Compound YouTube + play/search FIRST (allows optional browser modifier like "in chrome", "in firefox", "in browser")
   const ytOpenAndDoMatch = cleanText.match(
-    /^(?:please\s+)?(?:open|launch|go\s+to|visit)\s+(?:the\s+)?youtube(?:\s+(?:in|on|using|via)\s+(?:the\s+)?(?:google\s+chrome|chrome|firefox|mozilla\s+firefox|brave|edge|browser))?(?:\s+and)?\s+(?:search(?:\s+for)?|find|look\s+up|play|stream|put\s+on)\s+(?:the\s+)?(.+?)(?:\s+(?:in|on)\s+youtube)?$/i,
+    /^(?:please\s+)?(?:open|launch|go\s+to|visit)\s+(?:the\s+)?youtube(?:\s+((?:in|on|using|via)\s+(?:the\s+)?(?:google\s+chrome|chrome|firefox|mozilla\s+firefox|brave|edge|browser)))?(?:\s+and)?\s+(?:search(?:\s+for)?|find|look\s+up|play|stream|put\s+on)\s+(?:the\s+)?(.+?)(?:\s+(?:in|on)\s+youtube)?$/i,
   );
-  if (ytOpenAndDoMatch?.[1]?.trim()) {
-    const q = stripBrowserModifier(stripConversationalFillers(ytOpenAndDoMatch[1]));
+  if (ytOpenAndDoMatch?.[2]?.trim()) {
+    const prefixBrowser = ytOpenAndDoMatch[1] ? extractBrowserModifier(` ${ytOpenAndDoMatch[1]}`) : undefined;
+    const trailingBrowser = extractBrowserModifier(ytOpenAndDoMatch[2]);
+    const browser = trailingBrowser ?? prefixBrowser;
+    const q = stripBrowserModifier(stripConversationalFillers(ytOpenAndDoMatch[2]));
     if (q) {
       const isPlay = /\b(?:play|stream|put\s+on)\b/i.test(cleanText);
-      return makeYouTubeAction(q, isPlay ? "Open YouTube to play" : "Search YouTube for", isPlay);
+      return makeYouTubeAction(q, isPlay ? "Open YouTube to play" : "Search YouTube for", isPlay, browser);
     }
   }
 
   const ytPlayMatch = cleanText.match(
-    /^(?:please\s+)?(?:play|stream|put\s+on|listen\s+to)\s+(?:the\s+)?(.+?)\s+(?:in|on)\s+youtube(?:\s+(?:in|on|using|via)\s+(?:the\s+)?(?:google\s+chrome|chrome|firefox|browser))?$/i,
+    /^(?:please\s+)?(?:play|stream|put\s+on|listen\s+to)\s+(?:the\s+)?(.+?)\s+(?:in|on)\s+youtube(?:\s+(?:in|on|using|via)\s+(?:the\s+)?(?:google\s+chrome|chrome|firefox|mozilla\s+firefox|brave|edge|browser))?$/i,
   );
   if (ytPlayMatch?.[1]?.trim()) {
+    const browser = extractBrowserModifier(cleanText);
     const q = stripBrowserModifier(stripConversationalFillers(ytPlayMatch[1]));
-    if (q) return makeYouTubeAction(q, "Open YouTube to play", true);
+    if (q) return makeYouTubeAction(q, "Open YouTube to play", true, browser);
   }
 
   const ytSearchMatch = cleanText.match(
-    /^(?:please\s+)?(?:search(?:\s+for)?|find|look\s+up)\s+(.+?)\s+(?:in|on)\s+youtube$/i,
+    /^(?:please\s+)?(?:search(?:\s+for)?|find|look\s+up)\s+(.+?)\s+(?:in|on)\s+youtube(?:\s+(?:in|on|using|via)\s+(?:the\s+)?(?:google\s+chrome|chrome|firefox|mozilla\s+firefox|brave|edge|browser))?$/i,
   );
   if (ytSearchMatch?.[1]?.trim()) {
+    const browser = extractBrowserModifier(cleanText);
     const q = stripBrowserModifier(stripConversationalFillers(ytSearchMatch[1]));
-    if (q) return makeYouTubeAction(q, "Search YouTube for", false);
+    if (q) return makeYouTubeAction(q, "Search YouTube for", false, browser);
   }
 
   const ytTanglishMatch = cleanText.match(
@@ -520,10 +566,11 @@ export function parseDesktopVoiceCommand(rawInput: string): ParsedDesktopVoiceCo
       cleanText,
     )
   ) {
+    const browser = extractBrowserModifier(cleanText);
     return makeParsed(
       "open_url",
-      { url: "https://www.youtube.com", service: "youtube" },
-      "Open YouTube in default browser",
+      { url: "https://www.youtube.com", service: "youtube", ...(browser ? { browser } : {}) },
+      browser ? `Open YouTube in ${browser.charAt(0).toUpperCase() + browser.slice(1)}` : "Open YouTube in default browser",
     );
   }
 
@@ -561,12 +608,13 @@ export function parseDesktopVoiceCommand(rawInput: string): ParsedDesktopVoiceCo
 
   // 3d-0. Zero-question "play any song" / "play music" / "play a random <lang/mood> song" autoplay fast-path
   const genericPlayMatch = cleanText.match(
-    /^(?:please\s+)?(?:play|put\s+on|stream)\s+(?:(?:any|a|some|random)(?:\s+random)?\s+)?(?:(tamil|english|hindi|telugu|malayalam|kannada|punjabi|chill|lofi|lo-fi|party|melody|sad|love|kuthu|pop|rock|jazz|hip[\s-]?hop|classical|workout|study|ambient|trending|latest|new|old|retro|instrumental|acoustic)\s+)?(?:songs?|music|tracks?|tunes?)$/i,
+    /^(?:please\s+)?(?:play|put\s+on|stream)\s+(?:(?:any|a|some|random)(?:\s+random)?\s+)?(?:(tamil|english|hindi|telugu|malayalam|kannada|punjabi|chill|lofi|lo-fi|party|melody|sad|love|kuthu|pop|rock|jazz|hip[\s-]?hop|classical|workout|study|ambient|trending|latest|new|old|retro|instrumental|acoustic)\s+)?(?:songs?|music|tracks?|tunes?)(?:\s+(?:in|on|using|via)\s+(?:the\s+)?(?:google\s+chrome|chrome|firefox|mozilla\s+firefox|brave|edge|browser))?$/i,
   );
   if (genericPlayMatch) {
+    const browser = extractBrowserModifier(cleanText);
     const moodOrLang = genericPlayMatch[1]?.trim().toLowerCase();
     const query = moodOrLang ? `${moodOrLang} hit songs` : "latest tamil hit songs";
-    return makeYouTubeAction(query, "Open YouTube to play", true);
+    return makeYouTubeAction(query, "Open YouTube to play", true, browser);
   }
 
   // 3d. Bare "play <song/video query>" -> YouTube autoplay BEFORE generic open <site>/<app>
@@ -574,13 +622,14 @@ export function parseDesktopVoiceCommand(rawInput: string): ParsedDesktopVoiceCo
     /^(?:please\s+)?(?:play|put\s+on|stream)\s+(?:the\s+)?(.+?)$/i,
   );
   if (barePlayMatch?.[1]?.trim()) {
+    const browser = extractBrowserModifier(cleanText);
     const playTarget = stripBrowserModifier(stripConversationalFillers(barePlayMatch[1]));
     if (
       playTarget &&
       !/^(?:the\s+)?(?:music|media|song|video|audio|playback|pause|it|that|this|next|previous|prev)$/i.test(playTarget) &&
       !/^\/?\s*pause$/i.test(playTarget)
     ) {
-      return makeYouTubeAction(playTarget, "Open YouTube to play", true);
+      return makeYouTubeAction(playTarget, "Open YouTube to play", true, browser);
     }
   }
 
@@ -589,6 +638,7 @@ export function parseDesktopVoiceCommand(rawInput: string): ParsedDesktopVoiceCo
     /^(?:please\s+)?(?:go\s+to|visit|navigate\s+to|open|launch|start)\s+(?:the\s+)?(.+?)(?:\s+(?:website|site))?(?:\s+(?:in|on|using|via)\s+(?:the\s+)?(?:google\s+chrome|chrome|firefox|mozilla\s+firefox|brave|edge|browser))?$/i,
   );
   if (openSiteMatch?.[1]?.trim()) {
+    const browser = extractBrowserModifier(cleanText);
     const target = stripBrowserModifier(openSiteMatch[1].trim());
     if (/^(?:javascript|data|vbscript|file|ftp|about|chrome):/i.test(target)) {
       return null;
@@ -597,8 +647,14 @@ export function parseDesktopVoiceCommand(rawInput: string): ParsedDesktopVoiceCo
     if (resolvedSite) {
       return makeParsed(
         "open_url",
-        { url: resolvedSite.url, ...(resolvedSite.service ? { service: resolvedSite.service } : {}) },
-        `Open ${resolvedSite.label} in default browser`,
+        {
+          url: resolvedSite.url,
+          ...(resolvedSite.service ? { service: resolvedSite.service } : {}),
+          ...(browser ? { browser } : {}),
+        },
+        browser
+          ? `Open ${resolvedSite.label} in ${browser.charAt(0).toUpperCase() + browser.slice(1)}`
+          : `Open ${resolvedSite.label} in default browser`,
       );
     }
   }

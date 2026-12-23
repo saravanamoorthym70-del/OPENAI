@@ -60,6 +60,26 @@ try:
 except ImportError:  # pragma: no cover - direct script execution from repo root
     from local_agent.background_workers import BackgroundWorkerManager
 
+try:
+    from wake_word_listener import WakeWordListener
+except ImportError:  # pragma: no cover - direct script execution from repo root
+    from local_agent.wake_word_listener import WakeWordListener
+
+try:
+    from routine_engine import RoutineEngine
+except ImportError:  # pragma: no cover - direct script execution from repo root
+    from local_agent.routine_engine import RoutineEngine
+
+try:
+    from context_reader import get_screen_context, read_active_window_context, read_clipboard
+except ImportError:  # pragma: no cover - direct script execution from repo root
+    from local_agent.context_reader import get_screen_context, read_active_window_context, read_clipboard
+
+try:
+    from project_memory import ProjectMemoryStore
+except ImportError:  # pragma: no cover - direct script execution from repo root
+    from local_agent.project_memory import ProjectMemoryStore
+
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 47821
 MAX_BODY_BYTES = 1_048_576  # 1 MiB
@@ -526,6 +546,17 @@ class AgentState:
         self.portal_bridge = WaylandPortalBridge(on_revoke_fallback=self._revoke_hid_fallback)
         self.web_controller = WebController()
         self.workers = BackgroundWorkerManager(home_dir=self.home_dir)
+        self.wake_listener = WakeWordListener(
+            is_session_locked=lambda: bool(self.portal_bridge.session_locked),
+        )
+        self.routines = RoutineEngine(
+            home_dir=self.home_dir,
+            execute_tool=self.execute_tool,
+            workers_start=self.workers.start,
+            workers_stop=self.workers.stop,
+            cancel_event=self._cancel_event,
+        )
+        self.memory_store = ProjectMemoryStore(home_dir=self.home_dir)
 
     def _revoke_hid_fallback(self, _reason: str = "Portal revoke") -> None:
         with self.lock:
@@ -700,22 +731,126 @@ class AgentState:
             raise ValueError("open_url.url must include a host.")
         return cleaned
 
-    def _resolve_youtube_autoplay_url(self, query: str, fallback_url: str, timeout: float = 4.0) -> str:
-        """Best-effort lookup of the top YouTube video ID so play commands launch with autoplay=1."""
-        search_url = f"https://www.youtube.com/results?search_query={quote_plus(query)}"
+    def _resolve_youtube_autoplay_video(
+        self,
+        query: str,
+        fallback_url: str,
+        timeout: float = 5.0,
+    ) -> tuple[str, str | None, str | None]:
+        """Lookup the first real YouTube watch?v=<11-char-id> and title so play commands autoplay."""
+        cleaned_query = re.sub(r"^(?:(?:any|random)\s+)+", "", query.strip(), flags=re.IGNORECASE).strip() or query.strip()
+        search_url = f"https://www.youtube.com/results?search_query={quote_plus(cleaned_query)}"
         try:
             req = UrlRequest(
                 search_url,
-                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Ultron/1.0"},
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                    ),
+                    "Accept-Language": "en-US,en;q=0.9",
+                },
             )
             with urlopen(req, timeout=timeout) as resp:
-                html = resp.read(655_360).decode("utf-8", errors="ignore")
-            match = YOUTUBE_VIDEO_ID_RE.search(html)
+                html = resp.read(1_048_576).decode("utf-8", errors="ignore")
+            watch_match = re.search(r"watch\?v=([A-Za-z0-9_-]{11})", html)
+            json_match = YOUTUBE_VIDEO_ID_RE.search(html)
+            match = watch_match or json_match
             if match:
-                return f"https://www.youtube.com/watch?v={match.group(1)}&autoplay=1"
+                vid = match.group(1)
+                title: str | None = None
+                # Look near the matched videoId for its title text
+                window_start = max(0, match.start() - 120)
+                window = html[window_start : match.end() + 700]
+                t_match = re.search(
+                    r'"title"\s*:\s*\{\s*"runs"\s*:\s*\[\s*\{\s*"text"\s*:\s*"((?:\\.|[^"\\]){1,180})"',
+                    window,
+                ) or re.search(
+                    r'"title"\s*:\s*\{\s*"simpleText"\s*:\s*"((?:\\.|[^"\\]){1,180})"',
+                    window,
+                )
+                if t_match:
+                    raw_title = t_match.group(1)
+                    try:
+                        title = json.loads(f'"{raw_title}"').strip()
+                    except Exception:
+                        title = raw_title.strip()
+                    if title and len(title) > 120:
+                        title = title[:117].rstrip() + "..."
+                return f"https://www.youtube.com/watch?v={vid}&autoplay=1", vid, title
         except Exception:
             pass
-        return fallback_url
+        return fallback_url, None, None
+
+    def _resolve_youtube_autoplay_url(self, query: str, fallback_url: str, timeout: float = 5.0) -> str:
+        """Best-effort lookup of the top YouTube video ID so play commands launch with autoplay=1."""
+        resolved_url, _, _ = self._resolve_youtube_autoplay_video(query, fallback_url, timeout=timeout)
+        return resolved_url
+
+    def _select_browser_opener(self, browser: str | None) -> tuple[str, str]:
+        """Resolve an explicit allowlisted browser binary (e.g. google-chrome) or fall back safely."""
+        requested = re.sub(r"\s+", " ", (browser or "").strip().lower())
+        candidates_map: dict[str, tuple[str, ...]] = {
+            "chrome": ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"),
+            "google chrome": ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"),
+            "google-chrome": ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"),
+            "chromium": ("chromium", "chromium-browser", "google-chrome"),
+            "firefox": ("firefox",),
+            "mozilla firefox": ("firefox",),
+            "brave": ("brave-browser", "brave"),
+            "edge": ("microsoft-edge", "microsoft-edge-stable"),
+        }
+        if requested in candidates_map:
+            for cand in candidates_map[requested]:
+                binary = shutil.which(cand)
+                if binary:
+                    return binary, Path(binary).name
+        for cand in ("xdg-open", "google-chrome", "google-chrome-stable", "firefox", "chromium"):
+            binary = shutil.which(cand)
+            if binary:
+                return binary, Path(binary).name
+        raise RuntimeError("No browser opener (xdg-open, google-chrome, firefox, or chromium) is installed.")
+
+    def _is_media_playing(self, video_id: str | None = None) -> bool:
+        """Check Chrome CDP (127.0.0.1:9222) and playerctl MPRIS to see if playback already started."""
+        if shutil.which("playerctl"):
+            try:
+                rc, out, _ = self.run_cmd(["playerctl", "status"], timeout=1.0)
+                if rc == 0 and out.strip().lower() == "playing":
+                    return True
+            except Exception:
+                pass
+        try:
+            req = UrlRequest("http://127.0.0.1:9222/json/list", method="GET")
+            with urlopen(req, timeout=0.5) as resp:
+                tabs = json.loads(resp.read(65_536).decode("utf-8", errors="ignore"))
+            if isinstance(tabs, list):
+                for tab in tabs:
+                    if not isinstance(tab, dict):
+                        continue
+                    tab_url = str(tab.get("url") or "")
+                    if "youtube.com/watch" in tab_url and (not video_id or video_id in tab_url):
+                        # Only trust tab presence as loaded, not necessarily playing; leave nudge decision to caller
+                        return False
+        except Exception:
+            pass
+        return False
+
+    def _nudge_youtube_playback_if_needed(self, video_id: str | None = None, delay_s: float = 2.0) -> bool:
+        """Wait ~2s after opening a watch URL and send a single Space only if playback has not started."""
+        if self._cancel_event.wait(delay_s):
+            return False
+        if self._is_media_playing(video_id):
+            return False
+        if self.portal_bridge.session_locked:
+            return False
+        if self._prefer_ydotool():
+            rc, _, _ = self.run_cmd(["ydotool", "key", "57:1", "57:0"], timeout=2.0)
+            return rc == 0
+        if shutil.which("xdotool"):
+            rc, _, _ = self.run_cmd(["xdotool", "key", "space"], timeout=2.0)
+            return rc == 0
+        return False
 
     def _prefer_ydotool(self) -> bool:
         session = os.environ.get("XDG_SESSION_TYPE", "").lower()
@@ -1200,6 +1335,8 @@ class AgentState:
         released_inputs = self._release_stuck_inputs()
         portal_revocation = self.portal_bridge.revoke_session(reason, invoke_fallback=False)
         wake_status = self.wake_word.reset_to_off(reason)
+        wake_listener_stop = self.wake_listener.stop()
+        self.routines.abort()
         worker_stop = self.workers.stop()
         return {
             "ok": True,
@@ -1213,6 +1350,7 @@ class AgentState:
             "portal_revoked": bool(portal_revocation.get("portal_revoked", True)),
             "portal": portal_revocation,
             "wake_word": wake_status,
+            "wake_listener_stopped": bool(wake_listener_stop.get("stopped", True)),
             "workers_stopped": worker_stop.get("stopped", []),
             "reason": redact_secrets(reason),
         }
@@ -3125,18 +3263,23 @@ class AgentState:
             target_url = self._normalize_open_url(raw_target)
             parsed_url = urlparse(target_url)
             query = str(args.get("query", "")).strip()
+            if not query and "youtube.com" in (parsed_url.hostname or "") and parsed_url.query:
+                qs = parse_qs(parsed_url.query)
+                if qs.get("search_query"):
+                    query = str(qs["search_query"][0]).strip()
             autoplay = bool(args.get("autoplay"))
-            if autoplay and query and "youtube.com" in (parsed_url.hostname or "") and "/results" in parsed_url.path:
-                target_url = self._resolve_youtube_autoplay_url(query, target_url)
+            browser = str(args.get("browser", "")).strip() or None
+            video_id: str | None = None
+            video_title: str | None = None
+            is_youtube = "youtube.com" in (parsed_url.hostname or "")
+            if is_youtube and "/watch" in parsed_url.path and parsed_url.query:
+                qs = parse_qs(parsed_url.query)
+                if qs.get("v"):
+                    video_id = str(qs["v"][0]).strip() or None
+            if autoplay and is_youtube and not video_id and query:
+                target_url, video_id, video_title = self._resolve_youtube_autoplay_video(query, target_url, timeout=5.0)
                 parsed_url = urlparse(target_url)
-            opener = (
-                shutil.which("xdg-open")
-                or shutil.which("google-chrome")
-                or shutil.which("firefox")
-                or shutil.which("chromium")
-            )
-            if not opener:
-                raise RuntimeError("No browser opener (xdg-open, google-chrome, firefox, or chromium) is installed.")
+            opener, opener_name = self._select_browser_opener(browser)
             subprocess.Popen(
                 [opener, target_url],
                 shell=False,
@@ -3146,21 +3289,45 @@ class AgentState:
                 start_new_session=True,
                 env=self._gui_env(),
             )
-            if query and "youtube.com" in (parsed_url.hostname or ""):
+            browser_label = "Chrome" if "chrome" in opener_name.lower() or "chromium" in opener_name.lower() else opener_name
+            if autoplay and is_youtube and "/watch" in parsed_url.path:
+                if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+                    threading.Thread(
+                        target=self._nudge_youtube_playback_if_needed,
+                        args=(video_id, 2.0),
+                        name="ultron-yt-autoplay-nudge",
+                        daemon=True,
+                    ).start()
+                if video_title:
+                    msg = f"Playing '{video_title}' on YouTube in {browser_label} ({target_url})."
+                elif video_id:
+                    msg = f"Playing YouTube video {video_id} for '{query}' in {browser_label} ({target_url})."
+                else:
+                    msg = f"Playing YouTube video in {browser_label} ({target_url})."
+            elif query and is_youtube:
                 msg = (
-                    f"Opened YouTube video for '{query}' with autoplay."
-                    if "/watch" in parsed_url.path
-                    else f"Opened YouTube in default browser for '{query}'."
+                    f"Could not resolve a direct YouTube video for '{query}'; opened search results in {browser_label} ({target_url})."
+                    if autoplay
+                    else f"Opened YouTube search for '{query}' in {browser_label} ({target_url})."
                 )
             else:
-                msg = f"Opened URL '{target_url}' in default browser."
-            return {
+                msg = f"Opened URL '{target_url}' in {browser_label}."
+            result: dict[str, Any] = {
                 "ok": True,
                 "verified": True,
                 "url": target_url,
-                "opener": Path(opener).name,
+                "opener": opener_name,
+                "browser": browser or opener_name,
                 "message": msg,
             }
+            if video_id:
+                result["video_id"] = video_id
+                result["resolved"] = True
+            elif autoplay and is_youtube:
+                result["resolved"] = False
+            if video_title:
+                result["title"] = video_title
+            return result
 
         if tool == "find_recent_documents":
             query = str(args.get("query", "")).strip().lower()
@@ -4064,7 +4231,7 @@ def make_handler(state: AgentState) -> type[BaseHTTPRequestHandler]:
                 self.send_header("Access-Control-Allow-Origin", origin)
                 self.send_header("Vary", "Origin")
                 self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
             self.end_headers()
             self.wfile.write(body)
 
@@ -4162,6 +4329,67 @@ def make_handler(state: AgentState) -> type[BaseHTTPRequestHandler]:
                     origin,
                 )
                 return
+            if path == "/v1/wake/status":
+                self._send_cors_and_json(HTTPStatus.OK, state.wake_listener.get_status(), origin)
+                return
+            if path == "/v1/routines":
+                self._send_cors_and_json(HTTPStatus.OK, state.routines.list_routines(), origin)
+                return
+            if path == "/v1/context/clipboard":
+                qs = parse_qs(parsed_url.query)
+                try:
+                    max_c = int(qs.get("max_chars", ["8000"])[0])
+                except ValueError:
+                    max_c = 8000
+                self._send_cors_and_json(HTTPStatus.OK, {"ok": True, "clipboard": read_clipboard(max_chars=max_c)}, origin)
+                return
+            if path == "/v1/context/window":
+                qs = parse_qs(parsed_url.query)
+                try:
+                    max_c = int(qs.get("max_chars", ["8000"])[0])
+                except ValueError:
+                    max_c = 8000
+                self._send_cors_and_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "active_window": read_active_window_context(max_chars=max_c)},
+                    origin,
+                )
+                return
+            if path == "/v1/context/snapshot":
+                qs = parse_qs(parsed_url.query)
+                inc_clip = qs.get("include_clipboard", ["1"])[0] not in ("0", "false", "False")
+                inc_win = qs.get("include_window", ["1"])[0] not in ("0", "false", "False")
+                try:
+                    max_c = int(qs.get("max_chars", ["8000"])[0])
+                except ValueError:
+                    max_c = 8000
+                self._send_cors_and_json(
+                    HTTPStatus.OK,
+                    get_screen_context(include_clipboard=inc_clip, include_window=inc_win, max_chars=max_c),
+                    origin,
+                )
+                return
+            if path == "/v1/memory/recall":
+                qs = parse_qs(parsed_url.query)
+                q = qs.get("q", [""])[0]
+                proj = qs.get("project", [""])[0] or None
+                try:
+                    lim = int(qs.get("limit", ["5"])[0])
+                except ValueError:
+                    lim = 5
+                results = state.memory_store.recall(q, project=proj, limit=lim)
+                self._send_cors_and_json(HTTPStatus.OK, {"ok": True, "count": len(results), "results": results}, origin)
+                return
+            if path == "/v1/memory/recent":
+                qs = parse_qs(parsed_url.query)
+                proj = qs.get("project", [""])[0] or None
+                try:
+                    lim = int(qs.get("limit", ["10"])[0])
+                except ValueError:
+                    lim = 10
+                results = state.memory_store.list_recent(limit=lim, project=proj)
+                self._send_cors_and_json(HTTPStatus.OK, {"ok": True, "count": len(results), "results": results}, origin)
+                return
             if path == "/v1/pacing":
                 mode = state._resolve_action_speed()
                 self._send_cors_and_json(
@@ -4213,6 +4441,22 @@ def make_handler(state: AgentState) -> type[BaseHTTPRequestHandler]:
                         {"ok": False, "error": redact_secrets(str(exc))},
                         origin,
                     )
+                return
+            self._send_cors_and_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown endpoint."}, origin)
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            ok, origin = self._check_access()
+            if not ok:
+                return
+            path = urlparse(self.path).path
+            if path.startswith("/v1/memory/"):
+                raw_id = path[len("/v1/memory/") :].strip()
+                if not raw_id.isdigit():
+                    self._send_cors_and_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid memory entry id."}, origin)
+                    return
+                deleted = state.memory_store.forget(int(raw_id))
+                status = HTTPStatus.OK if deleted else HTTPStatus.NOT_FOUND
+                self._send_cors_and_json(status, {"ok": deleted, "id": int(raw_id)}, origin)
                 return
             self._send_cors_and_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown endpoint."}, origin)
 
@@ -4385,6 +4629,62 @@ def make_handler(state: AgentState) -> type[BaseHTTPRequestHandler]:
                     self._send_cors_and_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}, origin)
                 return
 
+            if path == "/v1/wake/start":
+                try:
+                    thr_raw = body.get("threshold")
+                    thr = float(thr_raw) if isinstance(thr_raw, (int, float)) else None
+                    result = state.wake_listener.start(threshold=thr)
+                    code = HTTPStatus.OK if result.get("ok") else HTTPStatus.SERVICE_UNAVAILABLE
+                    self._send_cors_and_json(code, result, origin)
+                except ValueError as exc:
+                    self._send_cors_and_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}, origin)
+                return
+
+            if path == "/v1/wake/stop":
+                result = state.wake_listener.stop()
+                self._send_cors_and_json(HTTPStatus.OK, result, origin)
+                return
+
+            if path == "/v1/routines/run":
+                try:
+                    rname = str(body.get("name") or "").strip()
+                    if not rname:
+                        raise ValueError("name is required.")
+                    result = state.routines.run_routine(rname)
+                    self._send_cors_and_json(HTTPStatus.OK, result, origin)
+                except PermissionError as exc:
+                    self._send_cors_and_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)}, origin)
+                except ValueError as exc:
+                    self._send_cors_and_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}, origin)
+                return
+
+            if path == "/v1/routines/save":
+                try:
+                    rname = str(body.get("name") or "").strip()
+                    steps = body.get("steps")
+                    desc = str(body.get("description") or "")
+                    result = state.routines.save_routine(rname, steps, description=desc)
+                    self._send_cors_and_json(HTTPStatus.OK, result, origin)
+                except PermissionError as exc:
+                    self._send_cors_and_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)}, origin)
+                except ValueError as exc:
+                    self._send_cors_and_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}, origin)
+                return
+
+            if path == "/v1/memory/remember":
+                try:
+                    title = str(body.get("title") or "")
+                    content = str(body.get("content") or "")
+                    project = str(body.get("project") or "default")
+                    tags = body.get("tags")
+                    entry_id = state.memory_store.remember(title=title, content=content, project=project, tags=tags)
+                    self._send_cors_and_json(HTTPStatus.OK, {"ok": True, "id": entry_id}, origin)
+                except PermissionError as exc:
+                    self._send_cors_and_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)}, origin)
+                except ValueError as exc:
+                    self._send_cors_and_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}, origin)
+                return
+
             if path in ("/vision/capture", "/v1/vision/capture"):
                 mode = str(body.get("mode", "full")).strip() or "full"
                 lang = str(body.get("lang", "eng+tam")).strip() or "eng+tam"
@@ -4543,6 +4843,8 @@ def main() -> None:
     print("=" * 68)
 
     def _handle_shutdown_signal(_signum: int, _frame: Any) -> None:
+        state.routines.abort()
+        state.wake_listener.stop()
         state.workers.stop()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
@@ -4558,9 +4860,12 @@ def main() -> None:
     except KeyboardInterrupt:
         print("\n[ultron-agent] Shutting down cleanly...")
     finally:
+        state.routines.abort()
+        state.wake_listener.stop()
         state.workers.stop()
         state.portal_bridge.stop_lock_watcher()
         state.stop_all("Agent shutdown")
+        state.memory_store.close()
         server.server_close()
 
 

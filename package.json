@@ -10,7 +10,8 @@
     "dev": "tsx server.ts",
     "build": "./frontend/node_modules/.bin/tsc --noEmit -p frontend/tsconfig.json && ./frontend/node_modules/.bin/vite build frontend",
     "start": "tsx server.ts",
-    "lint": "./frontend/node_modules/.bin/tsc --noEmit -p frontend/tsconfig.json"
+    "lint": "./frontend/node_modules/.bin/tsc --noEmit -p frontend/tsconfig.json",
+    "live-check": "bash scripts/ultron-live-check.sh"
   },
   "dependencies": {
     "@google/genai": "^3.11.1",

@@ -4,6 +4,7 @@ import { createRequire } from 'module';
 import { pathToFileURL } from 'url';
 import express, { type Request, type Response } from 'express';
 import { createCompanionRuntime } from './server/companionRouter.ts';
+import { createPhoneCompanionRouter, getLanCompanionUrl } from './server/phoneCompanion.ts';
 import { createSkydiveRouter } from './server/skydiveRouter.ts';
 import {
   DEFAULT_RESEARCH_TIMEOUT_MS,
@@ -3130,6 +3131,106 @@ async function startServer() {
   app.use('/v1/readiness', createReadinessRouter({ readiness: readinessEngine, getUserId }));
   app.use('/v1/voice', createVoiceBridgeRouter({ bridge: voiceBridge, getUserId }));
 
+  // Phone Companion Bridge (mobile remote over LAN/Tailscale; mutating APIs strictly behind authManager.middleware)
+  const fetchLocalAgentJson = async (agentPath: string, method: 'GET' | 'POST' = 'GET', body?: unknown) => {
+    const agentHost = process.env.ULTRON_AGENT_HOST || '127.0.0.1';
+    const agentPort = Number(process.env.ULTRON_AGENT_PORT || 47821);
+    const token = process.env.ULTRON_AGENT_TOKEN || '';
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    try {
+      const resp = await fetch(`http://${agentHost}:${agentPort}${agentPath}`, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(3000),
+      });
+      const json = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+      return { ok: resp.ok, status: resp.status, ...json };
+    } catch {
+      return { ok: false, status: 503, error: 'Local agent unreachable.' };
+    }
+  };
+
+  app.use(
+    '/companion',
+    createPhoneCompanionRouter({
+      authMiddleware: authManager.middleware,
+      getUserId,
+      getWorkersStatus: () => fetchLocalAgentJson('/v1/workers/status'),
+      getWorkersEvents: () => fetchLocalAgentJson('/v1/workers/events'),
+      listPendingApprovals: (userId) => {
+        const uaePending = uaeEngine
+          .listTasks(userId, 100)
+          .flatMap((t) =>
+            t.pendingApprovals
+              .filter((a) => a.status === 'pending' && a.userId === userId)
+              .map((a) => ({
+                id: a.id,
+                taskId: t.taskId,
+                toolId: a.toolId,
+                reason: a.reason,
+                status: a.status,
+                createdAt: a.createdAt,
+              })),
+          );
+        const legacy = pendingApprovals
+          .filter((a) => typeof a.userId === 'string' && a.userId === userId && a.status === 'pending')
+          .map((a) => ({
+            id: String(a.id || ''),
+            toolId: typeof a.tool === 'string' ? a.tool : undefined,
+            reason: typeof a.reason === 'string' ? a.reason : undefined,
+            status: String(a.status || 'pending'),
+          }));
+        return [...uaePending, ...legacy];
+      },
+      decideApproval: (userId, approvalId, decision) => {
+        for (const task of uaeEngine.listTasks(userId, 100)) {
+          const match = task.pendingApprovals.find((a) => a.id === approvalId && a.userId === userId);
+          if (match) {
+            const out = uaeEngine.decideApproval({ taskId: task.taskId, approvalId, userId, decision });
+            return {
+              ok: out.ok,
+              status: out.status,
+              approved: decision === 'approve' && out.ok,
+              denied: decision === 'reject' && out.ok,
+              error: out.error,
+            };
+          }
+        }
+        const entry = pendingApprovals.find(
+          (a) => String(a.id || '') === approvalId && typeof a.userId === 'string' && a.userId === userId,
+        );
+        if (entry) {
+          if (entry.status !== 'pending') {
+            return { ok: false, status: 409, error: 'Approval is no longer pending.' };
+          }
+          entry.status = decision === 'approve' ? 'approved' : 'rejected';
+          return { ok: true, status: 200, approved: decision === 'approve', denied: decision === 'reject' };
+        }
+        return { ok: false, status: 404, error: 'Pending approval not found for this user.' };
+      },
+      runRoutine: async (_userId, routineName) => {
+        const res = (await fetchLocalAgentJson('/v1/routines/run', 'POST', { name: routineName })) as {
+          ok: boolean;
+          status?: number;
+          error?: string;
+        };
+        return {
+          ok: Boolean(res.ok),
+          status: res.status || (res.ok ? 200 : 503),
+          detail: res.ok ? `Routine '${routineName}' finished.` : res.error || 'Routine failed.',
+        };
+      },
+      stopAll: async (userId) => {
+        uaeEngine.stopAll(userId);
+        terminalExecutor.cancelAllForUser(userId);
+        await companion.triggerGlobalStop('Phone Companion Stop All');
+        return { ok: true, detail: 'Stop All triggered.' };
+      },
+    }),
+  );
+
   // Lightweight deterministic multi-agent coordinator (Desktop delegates to shared UAE; Vision/Research/Engineering/Security/Memory coordinate read/context steps)
   const orchestrator = new MultiAgentOrchestrator({
     auditLogger,
@@ -3599,6 +3700,10 @@ async function startServer() {
 
   app.listen(PORT, HOST, () => {
     console.log(`Ultron web server listening on http://${HOST}:${PORT} (${IS_PROD ? 'production' : 'dev'})`);
+    const lanUrl = getLanCompanionUrl(PORT);
+    if (lanUrl) {
+      console.log(`Phone Companion remote: ${lanUrl}`);
+    }
   });
 }
 

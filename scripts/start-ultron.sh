@@ -2,10 +2,12 @@
 # Unified Ultron local stack launcher (Ubuntu GNOME Wayland / X11)
 # - Never prints or modifies .env, ~/.config/ultron/secrets.env, or openultron-ydotoold.service
 # Usage:
-#   ./scripts/start-ultron.sh                   # local dev mode + hardware layer (when GUI present)
-#   ./scripts/start-ultron.sh --auth            # strict auth mode (ULTRON_REQUIRE_AUTH=1)
-#   ./scripts/start-ultron.sh --headless        # skip GUI overlay & audio/evdev hardware daemons
-#   ./scripts/start-ultron.sh --no-hardware     # alias to skip all Phase 4/5 hardware daemons
+#   ./scripts/start-ultron.sh                          # local dev mode + hardware layer (when GUI present)
+#   ./scripts/start-ultron.sh --restart                # cleanly stop existing stack before starting fresh
+#   ./scripts/start-ultron.sh --with-chrome-cdp        # launch isolated Chrome on port 9222 if not listening
+#   ./scripts/start-ultron.sh --auth                   # strict auth mode (ULTRON_REQUIRE_AUTH=1)
+#   ./scripts/start-ultron.sh --headless               # skip GUI overlay & audio/evdev hardware daemons
+#   ./scripts/start-ultron.sh --no-hardware            # alias to skip all Phase 4/5 hardware daemons
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -14,12 +16,22 @@ AGENT_HOST="${ULTRON_AGENT_HOST:-127.0.0.1}"
 AGENT_PORT="${ULTRON_AGENT_PORT:-47821}"
 SERVER_PORT="${ULTRON_PORT:-${PORT:-3000}}"
 SERVER_HOST="${ULTRON_HOST:-127.0.0.1}"
+CDP_PORT="${ULTRON_CDP_PORT:-9222}"
+CHROME_USER_DATA_DIR="${ULTRON_CHROME_USER_DATA_DIR:-/tmp/ultron-chrome}"
 REQUIRE_AUTH=0
 HEADLESS=0
 NO_HARDWARE=0
+DO_RESTART=0
+WITH_CHROME_CDP=0
 
 for arg in "$@"; do
   case "$arg" in
+    --restart|-r)
+      DO_RESTART=1
+      ;;
+    --with-chrome-cdp)
+      WITH_CHROME_CDP=1
+      ;;
     --auth)
       REQUIRE_AUTH=1
       ;;
@@ -30,10 +42,12 @@ for arg in "$@"; do
       NO_HARDWARE=1
       ;;
     -h|--help)
-      echo "Usage: $0 [--auth] [--headless] [--no-hardware]"
-      echo "  --auth         Enable strict authentication (ULTRON_REQUIRE_AUTH=1)"
-      echo "  --headless     Run headless without starting GUI overlay/hardware daemons"
-      echo "  --no-hardware  Disable overlay, hardware_override, and barge_in helpers"
+      echo "Usage: $0 [--restart|-r] [--with-chrome-cdp] [--auth] [--headless] [--no-hardware]"
+      echo "  --restart, -r      Stop running Ultron services cleanly before starting fresh"
+      echo "  --with-chrome-cdp  Launch isolated Chrome with --remote-debugging-port=${CDP_PORT} (if not listening)"
+      echo "  --auth             Enable strict authentication (ULTRON_REQUIRE_AUTH=1)"
+      echo "  --headless         Run headless without starting GUI overlay/hardware daemons"
+      echo "  --no-hardware      Disable overlay, hardware_override, and barge_in helpers"
       exit 0
       ;;
     *)
@@ -42,6 +56,11 @@ for arg in "$@"; do
       ;;
   esac
 done
+
+if [[ "$DO_RESTART" -eq 1 ]]; then
+  echo "[ultron] Restart requested: stopping existing Ultron services..."
+  bash "${ROOT_DIR}/scripts/stop-ultron.sh"
+fi
 
 mkdir -p "$RUN_DIR"
 chmod 700 "$RUN_DIR" 2>/dev/null || true
@@ -109,9 +128,58 @@ check_http_status() {
   curl --silent --max-time 2 -o /dev/null -w '%{http_code}' "$url" 2>/dev/null || echo "000"
 }
 
+warn_if_stale_process() {
+  local label="$1" pidfile="$2" watch_dir="$3" extra_file="${4:-}"
+  "$PYTHON_BIN" - "$label" "$pidfile" "$watch_dir" "$extra_file" <<'PY' || true
+import os, sys, time
+from pathlib import Path
+
+label, pidfile, watch_dir, extra_file = sys.argv[1:5]
+pf = Path(pidfile)
+if not pf.is_file():
+    sys.exit(0)
+try:
+    pid = int(pf.read_text(encoding="utf-8").strip())
+    proc_mtime = os.stat(f"/proc/{pid}").st_mtime
+except Exception:
+    sys.exit(0)
+
+newest_mtime = 0.0
+newest_path = ""
+wdir = Path(watch_dir)
+if wdir.is_dir():
+    for root, dirs, files in os.walk(wdir):
+        dirs[:] = [d for d in dirs if d not in ("__pycache__", "node_modules", ".git")]
+        for fn in files:
+            if fn.endswith((".py", ".ts", ".js")):
+                fp = Path(root) / fn
+                try:
+                    mt = fp.stat().st_mtime
+                except OSError:
+                    continue
+                if mt > newest_mtime:
+                    newest_mtime = mt
+                    newest_path = str(fp)
+if extra_file:
+    ep = Path(extra_file)
+    if ep.is_file():
+        try:
+            mt = ep.stat().st_mtime
+            if mt > newest_mtime:
+                newest_mtime = mt
+                newest_path = str(ep)
+        except OSError:
+            pass
+
+if newest_mtime > proc_mtime + 1.0:
+    print(f"[ultron] WARN: Running {label} (PID {pid}) is older than {newest_path}. Run: bash scripts/start-ultron.sh --restart")
+PY
+}
+
 # 1. Start local desktop agent if not already healthy
 if agent_is_healthy; then
   echo "[ultron] Local agent already healthy on http://${AGENT_HOST}:${AGENT_PORT}"
+  warn_if_stale_process "local_agent (ultron_linux_agent.py)" "${RUN_DIR}/local_agent.pid" "${ROOT_DIR}/local_agent"
 else
   echo "[ultron] Starting local Linux desktop agent on http://${AGENT_HOST}:${AGENT_PORT}..."
   AGENT_LOG="${RUN_DIR}/local_agent.log"
@@ -155,6 +223,7 @@ server_is_ready() {
 
 if server_is_ready; then
   echo "[ultron] Web server already healthy on http://127.0.0.1:${SERVER_PORT}"
+  warn_if_stale_process "server.ts" "${RUN_DIR}/server.pid" "${ROOT_DIR}/server" "${ROOT_DIR}/server.ts"
 else
   echo "[ultron] Starting Ultron web server on http://${SERVER_HOST}:${SERVER_PORT} (ULTRON_REQUIRE_AUTH=${REQUIRE_AUTH})..."
   SERVER_LOG="${RUN_DIR}/server.log"
@@ -200,6 +269,55 @@ else
   fi
 fi
 
+# 2b. Optional isolated Chrome CDP launcher (never exits with "Opening in existing browser session.")
+cdp_is_listening() {
+  local code
+  code="$(curl --silent --max-time 1.5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${CDP_PORT}/json/version" 2>/dev/null || true)"
+  [[ "$code" == "200" ]]
+}
+
+if [[ "$WITH_CHROME_CDP" -eq 1 ]]; then
+  if cdp_is_listening; then
+    echo "[ultron] Isolated Chrome CDP already listening on http://127.0.0.1:${CDP_PORT}"
+  else
+    CHROME_BIN=""
+    for cand in google-chrome google-chrome-stable chromium chromium-browser; do
+      if command -v "$cand" >/dev/null 2>&1; then
+        CHROME_BIN="$(command -v "$cand")"
+        break
+      fi
+    done
+    if [[ -z "$CHROME_BIN" ]]; then
+      echo "[ultron] WARN: --with-chrome-cdp requested, but google-chrome/chromium was not found." >&2
+    else
+      mkdir -p "$CHROME_USER_DATA_DIR"
+      chmod 700 "$CHROME_USER_DATA_DIR" 2>/dev/null || true
+      CHROME_LOG="${RUN_DIR}/chrome_cdp.log"
+      : > "$CHROME_LOG"
+      chmod 600 "$CHROME_LOG" 2>/dev/null || true
+      echo "[ultron] Launching isolated Chrome CDP (${CHROME_BIN}) on port ${CDP_PORT} with ${CHROME_USER_DATA_DIR}..."
+      nohup "$CHROME_BIN" \
+        --remote-debugging-port="$CDP_PORT" \
+        --user-data-dir="$CHROME_USER_DATA_DIR" \
+        --no-first-run \
+        --no-default-browser-check \
+        about:blank >>"$CHROME_LOG" 2>&1 &
+      echo $! > "${RUN_DIR}/chrome_cdp.pid"
+      for _ in $(seq 1 20); do
+        if cdp_is_listening; then
+          break
+        fi
+        sleep 0.25
+      done
+      if cdp_is_listening; then
+        echo "[ultron] Isolated Chrome CDP ready on http://127.0.0.1:${CDP_PORT}"
+      else
+        echo "[ultron] WARN: Chrome launched but CDP port ${CDP_PORT} is not yet responding (see .ultron/chrome_cdp.log)." >&2
+      fi
+    fi
+  fi
+fi
+
 # 3. Start Wayland Hardware & Portal helper layer unless --headless / --no-hardware
 start_helper() {
   local name="$1" pidfile="$2" logfile="$3"
@@ -222,7 +340,6 @@ start_helper() {
 if [[ "$NO_HARDWARE" -eq 1 ]]; then
   echo "[ultron] Hardware layer disabled (--no-hardware); skipping overlay, evdev override, and barge-in."
 else
-  # Non-blocking AT-SPI & Wayland Portal capability probe
   "$PYTHON_BIN" "${ROOT_DIR}/local_agent/atspi_bridge.py" --probe >/dev/null 2>&1 && \
     echo "[ultron] AT-SPI bridge probe complete (read-only)." || true
   "$PYTHON_BIN" "${ROOT_DIR}/local_agent/wayland_portal_bridge.py" --probe >/dev/null 2>&1 && \
@@ -252,6 +369,42 @@ else
       env ULTRON_BASE_URL="http://127.0.0.1:${SERVER_PORT}" ULTRON_AGENT_URL="http://${AGENT_HOST}:${AGENT_PORT}" \
       "$PYTHON_BIN" "${ROOT_DIR}/local_agent/barge_in_listener.py" --watch --backend-url "http://127.0.0.1:${SERVER_PORT}" --agent-url "http://${AGENT_HOST}:${AGENT_PORT}"
   fi
+fi
+
+# 4. Print live status summary (never printing tokens/secrets)
+AUTH_HEADER=()
+if [[ -n "$AGENT_TOKEN" ]]; then
+  AUTH_HEADER=(-H "Authorization: Bearer ${AGENT_TOKEN}")
+fi
+
+PORTAL_SUMMARY="$(curl --silent --max-time 2 "${AUTH_HEADER[@]}" "http://${AGENT_HOST}:${AGENT_PORT}/v1/portal/status" 2>/dev/null || echo "")"
+WORKERS_SUMMARY="$(curl --silent --max-time 2 "${AUTH_HEADER[@]}" "http://${AGENT_HOST}:${AGENT_PORT}/v1/workers/status" 2>/dev/null || echo "")"
+
+"$PYTHON_BIN" - "$PORTAL_SUMMARY" "$WORKERS_SUMMARY" <<'PY' || true
+import json, sys
+p_raw, w_raw = sys.argv[1], sys.argv[2]
+if p_raw:
+    try:
+        p = json.loads(p_raw)
+        print(f"[ultron] /v1/portal/status  -> state={p.get('portal_state')}, authorized={p.get('portal_authorized', p.get('remote_desktop_authorized'))}, locked={p.get('session_locked')}, backend={p.get('active_backend', p.get('backend'))}")
+    except Exception:
+        print("[ultron] /v1/portal/status  -> unreachable or invalid JSON")
+else:
+    print("[ultron] /v1/portal/status  -> unavailable")
+if w_raw:
+    try:
+        w = json.loads(w_raw)
+        print(f"[ultron] /v1/workers/status -> running={w.get('running', [])}, queue_count={w.get('queue_count', 0)}")
+    except Exception:
+        print("[ultron] /v1/workers/status -> unreachable or invalid JSON")
+else:
+    print("[ultron] /v1/workers/status -> unavailable")
+PY
+
+if cdp_is_listening; then
+  echo "[ultron] Chrome CDP (:${CDP_PORT}) -> listening"
+else
+  echo "[ultron] Chrome CDP (:${CDP_PORT}) -> not running (use --with-chrome-cdp)"
 fi
 
 # Never keep raw token in exported env longer than needed

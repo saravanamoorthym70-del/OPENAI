@@ -618,7 +618,8 @@ test("Master Consolidation — Multilingual filler stripping, workspace prep & U
     assert.equal(cmd1.tool, "open_url");
     assert.equal(cmd1.args.service, "youtube");
     assert.equal(cmd1.args.autoplay, true);
-    assert.equal(cmd1.args.query, "any tamil song");
+    assert.equal(cmd1.args.query, "latest tamil hit songs");
+    assert.equal(cmd1.args.browser, "chrome");
     assert(!String(cmd1.args.query).toLowerCase().includes("no mor qns"));
 
     const cmd2 = parseDesktopVoiceCommand("konjam play ilaiyaraaja hits machan");
@@ -661,7 +662,8 @@ test("Master Consolidation — Multilingual filler stripping, workspace prep & U
     });
     assert.equal(skyYt.status, 200);
     assert.equal(skyYt.data.actions_taken?.[0]?.tool, "open_url");
-    assert.equal(skyYt.data.actions_taken?.[0]?.args?.query, "any tamil song");
+    assert.equal(skyYt.data.actions_taken?.[0]?.args?.query, "latest tamil hit songs");
+    assert.equal(skyYt.data.actions_taken?.[0]?.args?.browser, "chrome");
 
     const skyBadUrl = parseDesktopVoiceCommand("open javascript:alert(1)");
     assert.equal(skyBadUrl, null);

@@ -940,6 +940,12 @@ export function validateToolArguments(toolName: string, rawArgs: unknown): Valid
       if (typeof input.autoplay === "boolean") {
         out.autoplay = input.autoplay;
       }
+      if (typeof input.browser === "string") {
+        const b = input.browser.trim().toLowerCase();
+        if (["chrome", "google-chrome", "chromium", "firefox", "brave", "edge"].includes(b)) {
+          out.browser = b;
+        }
+      }
       return { ok: true, args: out };
     }
 

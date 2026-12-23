@@ -1971,6 +1971,8 @@ class TestUltronLinuxAgent(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertEqual(sorted(started["started"]), ["build_watcher", "downloads"])
 
+            # Allow worker thread to record initial baseline snapshot before writing completion file
+            time.sleep(0.1)
             # Write build completion status file
             status_file = proj / ".ultron-build-status.json"
             status_file.write_text(_json.dumps({"status": "ok", "errors": 0}), encoding="utf-8")
@@ -2002,6 +2004,256 @@ class TestUltronLinuxAgent(unittest.TestCase):
         ]
         self.assertEqual(worker_threads, [])
         self.assertEqual(self.state.workers.get_status()["running"], [])
+
+    def test_wake_word_listener_cooldown_lock_pause_and_stop(self) -> None:
+        from wake_word_listener import CHUNK_BYTES, WakeWordListener
+
+        clock_val = [10.0]
+        triggers: list[dict[str, object]] = []
+        locked = [True]
+        tts = [False]
+        frames = [b"\x00" * CHUNK_BYTES for _ in range(12)]
+        frame_idx = [0]
+
+        class _FakeModel:
+            def predict(self, _samples):
+                return {"hey_ultron": 0.92}
+
+        def _reader():
+            if frame_idx[0] >= len(frames):
+                return None
+            chunk = frames[frame_idx[0]]
+            frame_idx[0] += 1
+            return chunk
+
+        listener = WakeWordListener(
+            threshold=0.5,
+            cooldown_s=2.0,
+            is_session_locked=lambda: locked[0],
+            is_tts_speaking=lambda: tts[0],
+            on_wake=lambda evt: triggers.append(evt),
+            model_override=_FakeModel(),
+            frame_reader=_reader,
+            clock=lambda: clock_val[0],
+        )
+        # Verify HTTP status route
+        code, st_resp = self._request("/v1/wake/status", method="GET", token=self.token)
+        self.assertEqual(code, 200)
+        self.assertTrue(st_resp["ok"])
+
+        # Starts cleanly, pauses while session_locked=True
+        res = listener.start()
+        self.assertTrue(res["ok"])
+        time.sleep(0.08)
+        self.assertEqual(len(triggers), 0)
+        self.assertEqual(listener.get_status()["paused_reason"], "session_locked")
+
+        # Unlock -> first trigger fires, immediate second frame suppressed by 2s cooldown
+        locked[0] = False
+        deadline = time.time() + 1.0
+        while time.time() < deadline and len(triggers) == 0:
+            time.sleep(0.02)
+        self.assertEqual(len(triggers), 1)
+        self.assertEqual(triggers[0]["phrase"], "hey_ultron")
+        self.assertFalse(listener._emit_wake("hey_ultron", 0.95))  # within 2s cooldown
+        self.assertEqual(len(triggers), 1)
+
+        # Advance past cooldown -> triggers again
+        clock_val[0] = 13.0
+        self.assertTrue(listener._emit_wake("hey_ultron", 0.95))
+        self.assertEqual(len(triggers), 2)
+
+        # Clean stop leaves zero dangling wake-word threads
+        stop_res = listener.stop()
+        self.assertTrue(stop_res["stopped"])
+        wake_threads = [t.name for t in threading.enumerate() if t.is_alive() and t.name == "ultron-wake-word"]
+        self.assertEqual(wake_threads, [])
+
+    def test_routine_engine_validation_execution_and_abort(self) -> None:
+        from routine_engine import RoutineEngine
+
+        # List built-in routines over HTTP
+        code, listing = self._request("/v1/routines", method="GET", token=self.token)
+        self.assertEqual(code, 200)
+        names = {r["name"] for r in listing["routines"]}
+        self.assertTrue({"coding_mode", "study_mode", "wrap_up"}.issubset(names))
+
+        # Reject shell string and destructive/protected steps
+        for bad_steps, expected_code in (
+            ([{"action": "open_app", "app": "code", "cmd": "rm -rf /"}], 400),
+            ([{"action": "delete_file", "path": "foo.txt"}], 403),
+            ([{"action": "install_package", "package": "curl"}], 403),
+            ([{"action": "open_url", "url": "https://example.com/.env"}], 403),
+        ):
+            c_bad, _ = self._request(
+                "/v1/routines/save",
+                method="POST",
+                body={"name": "bad_routine", "steps": bad_steps},
+                token=self.token,
+            )
+            self.assertEqual(c_bad, expected_code)
+
+        # Save valid custom routine (mode 0600)
+        c_save, saved = self._request(
+            "/v1/routines/save",
+            method="POST",
+            body={
+                "name": "focus_test",
+                "description": "Test focus mode",
+                "steps": [
+                    {"action": "set_brightness", "level": 60},
+                    {"action": "open_app", "app": "code"},
+                ],
+            },
+            token=self.token,
+        )
+        self.assertEqual(c_save, 200)
+        self.assertTrue(saved["ok"])
+        self.assertEqual(oct(self.state.routines.config_path.stat().st_mode & 0o777), "0o600")
+
+        # Execute with mocked tool runner & verify abort stops remaining steps
+        ran: list[str] = []
+        engine = RoutineEngine(
+            home_dir=self.state.home_dir,
+            execute_tool=lambda tool, _args: (ran.append(tool) or {"ok": True, "message": f"{tool} ok"}),
+        )
+        full = engine.run_routine("focus_test")
+        self.assertTrue(full["ok"])
+        self.assertFalse(full["aborted"])
+        self.assertEqual(ran, ["set_brightness", "open_application"])
+
+        ran2: list[str] = []
+
+        def _abort_after_first(tool: str, _args: dict[str, object]) -> dict[str, object]:
+            ran2.append(tool)
+            engine2.abort()
+            return {"ok": True, "message": "done"}
+
+        engine2 = RoutineEngine(home_dir=self.state.home_dir, execute_tool=_abort_after_first)
+        aborted = engine2.run_routine("coding_mode")
+        self.assertFalse(aborted["ok"])
+        self.assertTrue(aborted["aborted"])
+        self.assertEqual(len(ran2), 1)
+        self.assertEqual(aborted["steps"][-1]["detail"], "Aborted by stop_all.")
+
+    def test_context_reader_redaction_truncation_and_atspi(self) -> None:
+        from context_reader import get_screen_context, read_active_window_context, read_clipboard
+
+        raw_clip = (
+            "OPENAI_API_KEY=sk-1234567890abcdefghijklmnop\n"
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abcdef123456\n"
+            "Gemini key AIzaSyD1234567890abcdefghijklmno\n"
+            + ("X" * 300)
+        )
+        clip = read_clipboard(
+            max_chars=240,
+            runner=lambda _argv, _timeout: (0, raw_clip, ""),
+            which_fn=lambda name: "/usr/bin/wl-paste" if name == "wl-paste" else None,
+        )
+        self.assertTrue(clip["available"])
+        self.assertTrue(clip["truncated"])
+        self.assertTrue(clip["redacted"])
+        self.assertLessEqual(len(clip["text"]), 260)
+        self.assertNotIn("sk-1234567890", clip["text"])
+        self.assertNotIn("eyJhbGciOiJIUzI1NiJ9", clip["text"])
+        self.assertNotIn("AIzaSyD1234567890", clip["text"])
+
+        win = read_active_window_context(
+            max_chars=500,
+            inspector=lambda **_kw: {
+                "available": True,
+                "active_window": {"app": "Code", "title": "server.ts - VS Code"},
+                "elements": [
+                    {"role": "text", "name": "TypeError: undefined is not a function", "focused": True},
+                    {"role": "button", "name": "Run Tests", "focused": False},
+                ],
+                "truncated": False,
+            },
+        )
+        self.assertTrue(win["available"])
+        self.assertEqual(win["app"], "Code")
+        self.assertIn("server.ts", win["title"])
+        self.assertEqual(win["focused"]["role"], "text")
+        self.assertIn("TypeError", win["text"])
+
+        snap = get_screen_context(
+            clipboard_reader=lambda _m: clip,
+            window_reader=lambda _m: win,
+        )
+        self.assertTrue(snap["ok"])
+        self.assertEqual(snap["active_window"]["app"], "Code")
+
+        # HTTP routes respond cleanly in headless mode
+        c_http, d_http = self._request("/v1/context/snapshot", method="GET", token=self.token)
+        self.assertEqual(c_http, 200)
+        self.assertTrue(d_http["ok"])
+
+    def test_project_memory_fts5_redaction_and_forget(self) -> None:
+        # 1. Remember entries (including a secret that must be redacted before persisting)
+        c1, r1 = self._request(
+            "/v1/memory/remember",
+            method="POST",
+            body={
+                "title": "Brightness Fix",
+                "content": "Use brightnessctl then GNOME D-Bus fallback; token Bearer supersecretvalue12345",
+                "project": "openultron",
+                "tags": ["ubuntu", "brightness"],
+            },
+            token=self.token,
+        )
+        self.assertEqual(c1, 200)
+        id1 = r1["id"]
+
+        c2, r2 = self._request(
+            "/v1/memory/remember",
+            method="POST",
+            body={
+                "title": "YouTube Autoplay",
+                "content": "Resolve watch?v id and launch google-chrome with AIzaSyAbcdef1234567890xyz",
+                "project": "openultron",
+                "tags": ["youtube", "chrome"],
+            },
+            token=self.token,
+        )
+        self.assertEqual(c2, 200)
+        id2 = r2["id"]
+        self.assertNotEqual(id1, id2)
+
+        # 2. FTS5 recall ranks brightness entry first and confirms secrets were masked
+        c_rec, rec = self._request(
+            "/v1/memory/recall?q=brightness+gnome&project=openultron&limit=5",
+            method="GET",
+            token=self.token,
+        )
+        self.assertEqual(c_rec, 200)
+        self.assertGreaterEqual(rec["count"], 1)
+        self.assertEqual(rec["results"][0]["title"], "Brightness Fix")
+        self.assertNotIn("supersecretvalue12345", rec["results"][0]["content"])
+        self.assertIn("[REDACTED_TOKEN]", rec["results"][0]["content"])
+
+        c_yt, yt_rec = self._request(
+            "/v1/memory/recall?q=youtube&limit=5",
+            method="GET",
+            token=self.token,
+        )
+        self.assertEqual(c_yt, 200)
+        self.assertNotIn("AIzaSyAbcdef1234567890xyz", yt_rec["results"][0]["content"])
+
+        # 3. Verify DB permissions are 0600
+        self.assertEqual(oct(self.state.memory_store.db_path.stat().st_mode & 0o777), "0o600")
+
+        # 4. Recent list & forget (DELETE)
+        c_recent, recent = self._request("/v1/memory/recent?limit=10", method="GET", token=self.token)
+        self.assertEqual(c_recent, 200)
+        self.assertEqual(recent["count"], 2)
+
+        c_del, d_del = self._request(f"/v1/memory/{id1}", method="DELETE", token=self.token)
+        self.assertEqual(c_del, 200)
+        self.assertTrue(d_del["ok"])
+
+        c_after, after = self._request("/v1/memory/recall?q=brightness", method="GET", token=self.token)
+        self.assertEqual(c_after, 200)
+        self.assertEqual(after["count"], 0)
 
 
 if __name__ == "__main__":
